@@ -43,3 +43,11 @@ def test_stub_declares_every_runtime_export() -> None:
         f"exported by _core but absent from _core.pyi: {sorted(missing)}. "
         "Add them to python/aethergraph/_core.pyi."
     )
+
+
+def test_linux_only_classes_are_exported_where_the_build_has_them() -> None:
+    import aethergraph
+
+    assert hasattr(aethergraph, "SharedFeatureStore") is _core.HAS_SHARED_STORE
+    assert hasattr(aethergraph, "PerfCounters") is _core.HAS_PERF_COUNTERS
+    assert all(hasattr(aethergraph, name) for name in aethergraph.__all__)

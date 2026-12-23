@@ -61,8 +61,8 @@ fn run_single(server: &str, iters: usize, batch: usize, warmup: usize) {
 
     // Byte-for-byte verification sweep.
     let nodes: Vec<usize> = (0..batch).collect();
-    client.gather(&nodes).expect("gather verify");
-    verify_slice(client.dst_slice(), &nodes, &schema);
+    let rows = client.gather(&nodes).expect("gather verify");
+    verify_slice(rows, &nodes, &schema);
     eprintln!("srd_client: verified {batch} nodes byte-for-byte");
 
     // Random-gather bench.
@@ -95,10 +95,9 @@ fn run_sharded(server: &str, iters: usize, batch: usize, warmup: usize, shards: 
     // Byte-for-byte verification sweep — each shard gets a distinct node
     // range so the per-shard dst slices can be verified independently.
     let nodes: Vec<usize> = (0..batch).collect();
-    client.gather(&nodes).expect("gather verify");
-    for sidx in 0..shards {
-        let slice = &nodes[sidx * per_shard..(sidx + 1) * per_shard];
-        verify_slice(client.shard_dst(sidx), slice, &schema);
+    let blocks = client.gather(&nodes).expect("gather verify");
+    for (rows, nodes) in blocks.into_iter().zip(nodes.chunks(per_shard)) {
+        verify_slice(rows, nodes, &schema);
     }
     eprintln!("srd_client: verified {batch} nodes byte-for-byte across {shards} shards");
 
@@ -136,22 +135,25 @@ fn sample(rng: &mut u64, n: usize, max_node: usize) -> Vec<usize> {
 
 #[cfg(all(target_os = "linux", feature = "efa"))]
 fn verify_slice(dst: &[u8], nodes: &[usize], schema: &aether_stream::feature_table::FeatureSchema) {
+    use aether_stream::rdma::layout::{RowState, SlotGeometry};
     let feat_dim = schema.feature_dim;
+    let geometry = SlotGeometry::from_schema(schema).expect("schema");
     for (i, &node) in nodes.iter().enumerate() {
         let slot_bytes = &dst[i * schema.slot_size..(i + 1) * schema.slot_size];
         let head = u64::from_le_bytes(slot_bytes[0..8].try_into().unwrap());
-        let tail = u64::from_le_bytes(
-            slot_bytes[schema.tail_offset_in_slot..schema.tail_offset_in_slot + 8]
-                .try_into()
-                .unwrap(),
+        assert_eq!(
+            geometry.classify(slot_bytes),
+            RowState::Stable,
+            "node {node}"
         );
-        assert_eq!(head, tail, "node {node}: torn (h={head} t={tail})");
         assert_eq!(head, 2, "node {node}: head should be 2 after one write");
         let feat_bytes = &slot_bytes
             [schema.feature_offset_in_slot..schema.feature_offset_in_slot + feat_dim * 4];
         let got: Vec<f32> = feat_bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         let want: Vec<f32> = (0..feat_dim)
             .map(|d| (node * 1000 + d) as f32 + 0.5)

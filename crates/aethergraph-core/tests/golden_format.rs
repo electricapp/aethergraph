@@ -1,134 +1,145 @@
-//! Golden-file regression tests for on-disk binary formats.
+//! Golden-file regression tests for the graph file formats.
 //!
-//! Pins the bit-level layout of every format we read or write so a silent
-//! drift (struct reorder, padding change, magic typo) fails CI on the
-//! first affected commit. When a format is intentionally evolved, the
-//! corresponding golden bytes in this file MUST be updated as part of the
-//! same commit — anyone reviewing the PR sees the byte diff directly.
-//!
-//! See `ARCH.md > Binary Formats` for the schema-evolution policy.
+//! Pins the exact bytes written and read, so a silent drift (field reorder,
+//! padding change, magic typo) fails CI on the first affected commit. See
+//! `ARCH.md > Binary Formats`.
 
-use std::io::Write;
+use aethergraph_core::{
+    EdgeList, Graph, GraphValidationMode, HeteroGraph, LoadOptions, graph_info, load_graph,
+    load_graph_with, load_hetero_graph, save_graph, save_graph_compressed, save_hetero_graph,
+};
+use std::path::Path;
 
-use aethergraph_core::{Graph, GraphValidationMode, load_graph_with_validation, save_graph};
+// 3 nodes, edges 0->1, 0->2, 1->2; weights 0.5, 1, 0.25; timestamps 1, -2, 3.5.
+const FLAT: &str = "485445410100000003000000000000000300000000000000000000006539ab71\
+                    0000000000000000020000000000000003000000000000000300000000000000\
+                    01000000020000000200000000000000";
+const FLAT_WEIGHTED: &str = "48544541010000000300000000000000030000000000000001000000a9102321\
+                             0000000000000000020000000000000003000000000000000300000000000000\
+                             010000000200000002000000000000000000003f0000803f0000803e00000000";
+const FLAT_TIMED: &str = "48544541010000000300000000000000030000000000000002000000d434c2c6\
+                          0000000000000000020000000000000003000000000000000300000000000000\
+                          01000000020000000200000000000000000000000000f03f00000000000000c0\
+                          0000000000000c40";
+const COMPRESSED: &str = "48544541010000000300000000000000030000000000000004000000f356e8de\
+                          0400000000000000030000000000000000000000000000000000000001000000\
+                          0000000069000000000000000300000000000000010000000100000000000000\
+                          0002000000000000000200";
+const COMPRESSED_WEIGHTED: &str = "4854454101000000030000000000000003000000000000000500000034e0cfd6\
+                                   0400000000000000030000000000000000000000000000000000000001000000\
+                                   0000000069000000000000000300000000000000010000000100000000000000\
+                                   00020000000000000002000000003f0000803f0000803e";
+const COMPRESSED_TIMED: &str = "485445410100000003000000000000000300000000000000060000008a5419f9\
+                                0400000000000000030000000000000000000000000000000000000001000000\
+                                0000000069000000000000000300000000000000010000000100000000000000\
+                                0002000000000000000200000000000000f03f00000000000000c00000000000\
+                                000c40";
+const HETERO: &str = "4145544848455447010000000200000001000000be5b87c10000000000000000\
+                      0000000000000000000000000000000000000000000000000000000000000000\
+                      0100000075020000000000000001000000690300000000000000000000000100\
+                      0000010000000400000062757973030000000000000000000000000000000000\
+                      0200000000000000020000000000000003000000000000000000000001000000\
+                      01000000000000000000003f0000803f0000803e00000000";
 
-/// Build a tiny 3-node / 3-edge unweighted graph deterministically.
-fn small_graph() -> Graph {
-    let edges = vec![(0u32, 1u32), (0, 2), (1, 2)];
-    Graph::from_edges(3, &edges, None).expect("build graph")
+fn bytes(hex: &str) -> Vec<u8> {
+    let digits: Vec<u32> = hex.chars().filter_map(|c| c.to_digit(16)).collect();
+    digits.chunks(2).map(|d| (d[0] * 16 + d[1]) as u8).collect()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn small_graph(weights: bool, timestamps: bool) -> Graph {
+    let list = EdgeList::new(
+        &[0, 0, 1],
+        &[1, 2, 2],
+        weights.then_some(&[0.5, 1.0, 0.25]),
+        timestamps.then_some(&[1.0, -2.0, 3.5]),
+    )
+    .unwrap();
+    Graph::from_edge_list(3, &list).unwrap()
+}
+
+/// `save` writes exactly `golden`, and `golden` loads back as `graph` with a
+/// verified checksum.
+fn assert_golden(graph: &Graph, save: fn(&Graph, &Path) -> anyhow::Result<()>, golden: &str) {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    save(graph, tmp.path()).unwrap();
+    assert_eq!(
+        hex(&std::fs::read(tmp.path()).unwrap()),
+        hex(&bytes(golden))
+    );
+    std::fs::write(tmp.path(), bytes(golden)).unwrap();
+    let full = LoadOptions {
+        validation: Some(GraphValidationMode::Full),
+        ..Default::default()
+    };
+    let loaded = load_graph_with(tmp.path(), full).unwrap();
+    assert_eq!(loaded.offsets(), graph.offsets());
+    assert_eq!(loaded.edges(), graph.edges());
+    assert_eq!(loaded.weights(), graph.weights());
+    assert_eq!(loaded.timestamps(), graph.timestamps());
 }
 
 #[test]
-fn graph_v1_roundtrip_matches_golden_bytes() {
-    // Step 1: build a small graph, write it to a temp file, read the file
-    // bytes back. We don't hardcode the entire file because the
-    // integrity_checksum32 field is allowed to be 0 OR a real checksum
-    // depending on the writer's current policy. Instead we pin the
-    // header layout PRECISELY and assert the body matches what we built.
-    let tmp = tempfile::NamedTempFile::new().expect("tempfile");
-    let path = tmp.path().to_path_buf();
-    let graph = small_graph();
-    save_graph(&graph, &path).expect("save");
-
-    let bytes = std::fs::read(&path).expect("read");
-    assert!(bytes.len() >= 32, "file too short for header");
-
-    // Magic + version are pinned forever (anything else is a v2).
-    let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
-    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    assert_eq!(magic, 0x4145_5448, "magic must remain 'AETH' (0x41455448)");
-    assert_eq!(version, 1, "current Graph format is v1; bump deliberately");
-
-    // Counts.
-    let num_nodes = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-    let num_edges = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
-    let has_weights = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
-    assert_eq!(num_nodes, 3);
-    assert_eq!(num_edges, 3);
-    assert_eq!(has_weights, 0);
-
-    // Offsets array (4 entries × 8 bytes for 3 nodes + 1 sentinel).
-    let body = &bytes[32..];
-    assert!(
-        body.len() >= 4 * 8 + 3 * 4,
-        "body too short for offsets+edges"
-    );
-    let offsets: Vec<u64> = (0..4)
-        .map(|i| {
-            let s = i * 8;
-            u64::from_le_bytes(body[s..s + 8].try_into().unwrap())
-        })
-        .collect();
-    assert_eq!(offsets, vec![0, 2, 3, 3], "CSR offsets for this graph");
-
-    // Edges array.
-    let edge_base = 4 * 8;
-    let edges: Vec<u32> = (0..3)
-        .map(|i| {
-            let s = edge_base + i * 4;
-            u32::from_le_bytes(body[s..s + 4].try_into().unwrap())
-        })
-        .collect();
-    assert_eq!(edges, vec![1, 2, 2], "CSR edges for this graph");
-
-    // Round-trip: loader must produce a structurally identical graph.
-    let loaded = load_graph_with_validation(&path, GraphValidationMode::Full).expect("load");
-    assert_eq!(loaded.num_nodes(), 3);
-    assert_eq!(loaded.num_edges(), 3);
-    assert_eq!(loaded.neighbors(0), &[1, 2]);
-    assert_eq!(loaded.neighbors(1), &[2]);
-    assert_eq!(loaded.neighbors(2), &[]);
+fn flat_files_match_golden_bytes() {
+    let save = |g: &Graph, p: &Path| save_graph(g, p);
+    assert_golden(&small_graph(false, false), save, FLAT);
+    assert_golden(&small_graph(true, false), save, FLAT_WEIGHTED);
+    assert_golden(&small_graph(false, true), save, FLAT_TIMED);
 }
 
 #[test]
-fn graph_loader_rejects_newer_version() {
-    // Write a synthetic file with version = 9999 and verify the loader
-    // refuses it rather than mis-parsing. Forward-compat policy: a wheel
-    // that knows version N must reject version N+1.
-    let tmp = tempfile::NamedTempFile::new().expect("tempfile");
-    let mut f = tmp.reopen().expect("reopen");
+fn compressed_files_match_golden_bytes() {
+    let save = |g: &Graph, p: &Path| save_graph_compressed(g, p);
+    assert_golden(&small_graph(false, false), save, COMPRESSED);
+    assert_golden(&small_graph(true, false), save, COMPRESSED_WEIGHTED);
+    assert_golden(&small_graph(false, true), save, COMPRESSED_TIMED);
+}
 
-    // 32-byte header with magic = AETH, version = 9999, plausible counts.
-    let mut hdr = [0u8; 32];
-    hdr[0..4].copy_from_slice(&0x4145_5448u32.to_le_bytes());
-    hdr[4..8].copy_from_slice(&9999u32.to_le_bytes());
-    hdr[8..16].copy_from_slice(&0u64.to_le_bytes()); // num_nodes
-    hdr[16..24].copy_from_slice(&0u64.to_le_bytes()); // num_edges
-    hdr[24..28].copy_from_slice(&0u32.to_le_bytes()); // has_weights
-    hdr[28..32].copy_from_slice(&0u32.to_le_bytes()); // checksum
-    f.write_all(&hdr).expect("write");
-
-    // A bogus offsets array (one u64 = 0) so the file isn't suspiciously short.
-    f.write_all(&0u64.to_le_bytes()).expect("write offsets");
-    drop(f);
-
-    let result = load_graph_with_validation(tmp.path(), GraphValidationMode::HeaderOnly);
-    assert!(
-        result.is_err(),
-        "loader must reject newer-than-known versions"
+/// 2 "u" and 3 "i" nodes, and a weighted relation 0->0, 1->0, 1->2.
+#[test]
+fn hetero_files_match_golden_bytes() {
+    let list = EdgeList::new(&[0, 1, 1], &[0, 0, 2], Some(&[0.5, 1.0, 0.25]), None).unwrap();
+    let graph = HeteroGraph::from_edge_lists(
+        vec![("u".into(), 2), ("i".into(), 3)],
+        vec![("u".into(), "buys".into(), "i".into(), list)],
+    )
+    .unwrap();
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    save_hetero_graph(&graph, tmp.path()).unwrap();
+    assert_eq!(
+        hex(&std::fs::read(tmp.path()).unwrap()),
+        hex(&bytes(HETERO))
     );
-    let err = format!("{}", result.unwrap_err());
-    assert!(
-        err.to_ascii_lowercase().contains("version"),
-        "error must mention version mismatch; got: {err}"
+    std::fs::write(tmp.path(), bytes(HETERO)).unwrap();
+    let loaded = load_hetero_graph(tmp.path()).unwrap();
+    assert_eq!(loaded.edge_type_names(), [("u", "buys", "i")]);
+    let buys = loaded.csr(0);
+    assert_eq!(
+        (buys.neighbors(0), buys.neighbors(1)),
+        (&[0][..], &[0, 2][..])
     );
+    assert_eq!(buys.weights(), Some(&[0.5, 1.0, 0.25][..]));
 }
 
 #[test]
-fn graph_loader_rejects_bad_magic() {
-    // Sanity check: corrupt magic must trip the header validator.
-    let tmp = tempfile::NamedTempFile::new().expect("tempfile");
-    let mut f = tmp.reopen().expect("reopen");
-    let mut hdr = [0u8; 32];
-    hdr[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes()); // not AETH
-    hdr[4..8].copy_from_slice(&1u32.to_le_bytes());
-    f.write_all(&hdr).expect("write");
-    drop(f);
-    let result = load_graph_with_validation(tmp.path(), GraphValidationMode::HeaderOnly);
-    assert!(result.is_err(), "loader must reject bad magic");
-    let err = format!("{}", result.unwrap_err());
-    assert!(
-        err.to_ascii_lowercase().contains("magic"),
-        "error must mention magic; got: {err}"
-    );
+fn other_versions_and_foreign_files_are_refused() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    for (at, value, want) in [
+        (4, 0u32, "version"),
+        (4, 2, "version"),
+        (0, 0xDEAD_BEEF, "magic"),
+    ] {
+        let mut file = bytes(FLAT);
+        file[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        std::fs::write(tmp.path(), &file).unwrap();
+        for err in [
+            load_graph(tmp.path()).unwrap_err(),
+            graph_info(tmp.path()).unwrap_err(),
+        ] {
+            assert!(format!("{err:#}").contains(want), "got: {err:#}");
+        }
+    }
 }

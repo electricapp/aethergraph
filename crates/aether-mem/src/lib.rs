@@ -5,6 +5,7 @@
 //! memory with external systems (mlock, CUDA, RDMA).
 
 mod fence;
+mod mapping;
 mod ring;
 
 pub mod hooks;

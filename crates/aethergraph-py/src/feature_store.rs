@@ -6,9 +6,25 @@ use aethergraph_core::{
     save_features as core_save_features, save_features_bf16 as core_save_features_bf16,
     save_features_f16 as core_save_features_f16,
 };
-use numpy::ndarray::{ArrayView1, ArrayView2};
-use numpy::{PyArray1, PyArray2, PyArrayMethods};
+use numpy::ndarray::{ArrayView1, ArrayView2, Dimension};
+use numpy::{PyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
+use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
+use std::path::{Path, PathBuf};
+
+use crate::error::NodeIds;
+
+/// Clear the array's WRITEABLE flag, so Python writes raise ValueError
+/// instead of faulting on read-only mapped pages.
+///
+/// Goes through numpy: rust-numpy only clears it under an exclusive borrow of
+/// the base object, which every view of one store shares.
+fn read_only<D: Dimension>(
+    array: Bound<'_, PyArray<f32, D>>,
+) -> PyResult<Bound<'_, PyArray<f32, D>>> {
+    array.call_method1("setflags", (false,))?;
+    Ok(array)
+}
 
 /// Python wrapper for FeatureStore (memory-mapped feature access).
 ///
@@ -61,10 +77,10 @@ impl PyFeatureStore {
     /// ```
     #[staticmethod]
     #[pyo3(signature = (path, telemetry=false))]
-    fn load(path: std::path::PathBuf, telemetry: bool) -> PyResult<Self> {
-        let mut inner = CoreFeatureStore::load(&path).map_err(|e| {
-            pyo3::exceptions::PyIOError::new_err(format!("Failed to load features: {e}"))
-        })?;
+    fn load(py: Python<'_>, path: PathBuf, telemetry: bool) -> PyResult<Self> {
+        let mut inner = py
+            .detach(|| CoreFeatureStore::load(&path))
+            .map_err(|e| PyOSError::new_err(format!("Failed to load features: {e}")))?;
 
         if telemetry {
             inner = inner.with_telemetry();
@@ -87,43 +103,52 @@ impl PyFeatureStore {
     /// - degrees: Optional per-node degrees driving retention
     /// - telemetry: Enable telemetry tracking (default: False)
     ///
-    /// Requires Linux with `vm.unprivileged_userfaultfd=1` or
-    /// CAP_SYS_PTRACE; raises OSError elsewhere, where `load` is the
-    /// fallback.
+    /// Requires Linux 5.11, or an older kernel with
+    /// `vm.unprivileged_userfaultfd=1` or CAP_SYS_PTRACE; raises OSError
+    /// elsewhere, where `load` is the fallback.
+    ///
+    /// Raises ValueError when `degrees` does not hold one entry per node.
+    ///
+    /// `get` returns a copy of the row, and `features()` raises: the pages
+    /// can fail to load after a view is handed out.
     #[cfg(all(target_os = "linux", feature = "uffd"))]
     #[staticmethod]
     #[pyo3(signature = (path, budget_pages, degrees=None, telemetry=false))]
     fn load_paged(
-        path: std::path::PathBuf,
+        py: Python<'_>,
+        path: PathBuf,
         budget_pages: usize,
-        degrees: Option<numpy::PyReadonlyArray1<'_, u32>>,
+        degrees: Option<PyReadonlyArray1<'_, u32>>,
         telemetry: bool,
     ) -> PyResult<Self> {
-        use aethergraph_core::{PageWeights, uffd_page_size};
+        use aethergraph_core::{PageWeights, parse_feature_header, uffd_page_size};
 
-        let weights = match &degrees {
-            Some(d) => {
-                let file = std::fs::File::open(&path).map_err(|e| {
-                    pyo3::exceptions::PyIOError::new_err(format!("Failed to open features: {e}"))
-                })?;
-                let header = aethergraph_core::parse_feature_header(&file).map_err(|e| {
-                    pyo3::exceptions::PyIOError::new_err(format!("Failed to read header: {e}"))
-                })?;
-                PageWeights::from_node_degrees(
-                    d.as_slice()?,
-                    header.features_start_offset,
-                    header.feature_size,
-                    uffd_page_size(),
-                )
-            }
-            None => PageWeights::default(),
-        };
-
-        let mut inner =
+        let failed = |e: anyhow::Error| PyOSError::new_err(format!("Failed to page features: {e}"));
+        let degrees = degrees.map(crate::error::copy_array1).transpose()?;
+        let mut inner = py.detach(|| {
+            let weights = match degrees {
+                None => PageWeights::default(),
+                Some(degrees) => {
+                    let file = std::fs::File::open(&path).map_err(|e| failed(e.into()))?;
+                    let header = parse_feature_header(&file).map_err(failed)?;
+                    if degrees.len() != header.num_nodes {
+                        return Err(PyValueError::new_err(format!(
+                            "degrees holds {} entries, the store has {} nodes",
+                            degrees.len(),
+                            header.num_nodes
+                        )));
+                    }
+                    PageWeights::from_node_degrees(
+                        &degrees,
+                        header.features_start_offset,
+                        header.feature_size,
+                        uffd_page_size(),
+                    )
+                }
+            };
             CoreFeatureStore::load_paged(&path, budget_pages, std::sync::Arc::new(weights))
-                .map_err(|e| {
-                    pyo3::exceptions::PyOSError::new_err(format!("Failed to page features: {e}"))
-                })?;
+                .map_err(failed)
+        })?;
 
         if telemetry {
             inner = inner.with_telemetry();
@@ -160,7 +185,8 @@ impl PyFeatureStore {
         self.inner.feature_dim()
     }
 
-    /// Get features for a single node (zero-copy).
+    /// Get features for a single node (zero-copy; copied for a store opened
+    /// with `load_paged`).
     ///
     /// # Returns
     /// Read-only numpy array of shape [feature_dim] (float32), viewing the
@@ -171,6 +197,20 @@ impl PyFeatureStore {
     /// features = store.get(node_id)  # shape: [768]
     /// ```
     fn get<'py>(slf: Bound<'py, Self>, node: NodeId) -> PyResult<Bound<'py, PyArray1<f32>>> {
+        let py = slf.py();
+        if slf.borrow().inner.is_paged() {
+            let this = slf.borrow();
+            let store = &this.inner;
+            // Without the GIL: this may wait on storage.
+            let row = py
+                .detach(|| {
+                    let mut row = vec![0f32; store.feature_dim()];
+                    store.get_into(node, &mut row).map(|()| row)
+                })
+                .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+            return read_only(PyArray1::from_vec(py, row));
+        }
+
         // Lift the (ptr, len) out of the borrow so we can move `slf` into the
         // numpy container after the borrow ends.
         let (ptr, len) = {
@@ -178,7 +218,7 @@ impl PyFeatureStore {
             let features = store
                 .inner
                 .get(node)
-                .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e}")))?;
+                .map_err(|e| PyValueError::new_err(format!("{e}")))?;
             (features.as_ptr(), features.len())
         };
 
@@ -188,56 +228,37 @@ impl PyFeatureStore {
         // PyFeatureStore so the mmap outlives the returned array.
         let view = unsafe { ArrayView1::from_shape_ptr(len, ptr) };
         // SAFETY: same backing mmap; `slf.into_any()` is the lifetime anchor.
-        let arr = unsafe { PyArray1::borrow_from_array(&view, slf.into_any()) };
-        // The backing mmap is read-only; clear the WRITEABLE flag so Python
-        // writes raise ValueError instead of faulting on the mapped pages.
-        arr.readwrite().make_nonwriteable();
-        Ok(arr)
+        read_only(unsafe { PyArray1::borrow_from_array(&view, slf.into_any()) })
     }
 
     /// Get features for multiple nodes in batch (optimized).
     ///
     /// # Arguments
-    /// - nodes: List or numpy array of node IDs. Accepts `int64` (PyTorch
-    ///   default index dtype) — values are bounds-checked and converted to
-    ///   `u32` by the core. Negative values or values exceeding `u32::MAX`
-    ///   raise `ValueError` rather than wrapping silently.
+    /// - nodes: List, integer numpy array, or CPU tensor of node IDs. An ID
+    ///   that is not a node of the store raises `ValueError`.
     ///
     /// # Returns
     /// numpy array of shape [len(nodes), feature_dim] (float32)
     ///
-    /// # Why i64 here when get() takes u32?
-    /// PyTorch's `Tensor` index dtype is `int64`. Batched ID arrays come from
-    /// PyG/PyTorch which already produce `int64`. Accepting `int64` here saves
-    /// a Python-side `.astype(np.uint32)`. The single-node `get()` is hand
-    /// indexed and `u32` is the more natural Pythonic choice there.
-    ///
     /// # Performance
     /// - Vectorized batch loading (better than individual gets)
     /// - ~1-10ms for 1000 nodes depending on cache hits
-    /// - Accepts numpy arrays directly (copied before detach for free-threaded safety)
     ///
     /// # Example
     /// ```python
     /// sampled_nodes = np.array([0, 10, 100, 1000], dtype=np.int64)
     /// batch = store.get_batch(sampled_nodes)  # shape: [4, feature_dim]
     /// ```
-    fn get_batch(&self, py: Python, nodes: numpy::PyReadonlyArray1<i64>) -> PyResult<Py<PyAny>> {
-        // Own NodeIds before detach: one pass from int64 (free-threaded
-        // safe) — no intermediate Vec<i64> then per-element TryInto.
-        let nodes_vec = crate::error::copy_node_ids_i64(nodes)?;
-        let num_nodes = nodes_vec.len();
-
-        let store = &self.inner;
-        let features = py
-            .detach(|| store.get_batch(&nodes_vec))
-            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e}")))?;
-
-        let feature_dim = self.inner.feature_dim();
-
-        let array = PyArray1::from_vec(py, features);
-        let reshaped = array.reshape([num_nodes, feature_dim])?;
-        Ok(reshaped.unbind().into_any())
+    fn get_batch<'py>(
+        &self,
+        py: Python<'py>,
+        nodes: NodeIds,
+    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let nodes = nodes.into_vec();
+        let rows = py
+            .detach(|| self.inner.get_batch(&nodes))
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        PyArray1::from_vec(py, rows).reshape([nodes.len(), self.inner.feature_dim()])
     }
 
     /// Get all features as a 2D array (zero-copy when possible).
@@ -248,6 +269,7 @@ impl PyFeatureStore {
     ///
     /// # Warning
     /// Only use this if features fit in RAM! For large graphs, use get_batch() instead.
+    /// Raises ValueError for a store opened with `load_paged`.
     ///
     /// # Example
     /// ```python
@@ -259,7 +281,7 @@ impl PyFeatureStore {
             let features = store
                 .inner
                 .features()
-                .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
             let num_nodes = store.inner.num_nodes();
             let feature_dim = store.inner.feature_dim();
             debug_assert_eq!(features.len(), num_nodes * feature_dim);
@@ -272,11 +294,7 @@ impl PyFeatureStore {
         // the mmap — alive for as long as Python holds the array.
         let view = unsafe { ArrayView2::from_shape_ptr((num_nodes, feature_dim), ptr) };
         // SAFETY: same backing mmap; `slf.into_any()` is the lifetime anchor.
-        let arr = unsafe { PyArray2::borrow_from_array(&view, slf.into_any()) };
-        // The backing mmap is read-only; clear the WRITEABLE flag so Python
-        // writes raise ValueError instead of faulting on the mapped pages.
-        arr.readwrite().make_nonwriteable();
-        Ok(arr)
+        read_only(unsafe { PyArray2::borrow_from_array(&view, slf.into_any()) })
     }
 
     fn __repr__(&self) -> String {
@@ -321,10 +339,22 @@ impl PyFeatureStore {
 #[pyfunction]
 #[pyo3(signature = (path, features, dtype="f32"))]
 fn save_features(
-    path: std::path::PathBuf,
-    features: numpy::PyReadonlyArray2<f32>,
+    py: Python<'_>,
+    path: PathBuf,
+    features: PyReadonlyArray2<f32>,
     dtype: &str,
 ) -> PyResult<()> {
+    let save: fn(&Path, &[f32], usize, usize) -> anyhow::Result<()> = match dtype {
+        "f32" => |path, rows, n, dim| core_save_features(path, rows, n, dim),
+        "f16" => |path, rows, n, dim| core_save_features_f16(path, rows, n, dim),
+        "bf16" => |path, rows, n, dim| core_save_features_bf16(path, rows, n, dim),
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unknown dtype {other:?}: expected \"f32\", \"f16\", or \"bf16\""
+            )));
+        }
+    };
+
     let features_array = features.as_array();
     let shape = features_array.shape();
     let num_nodes = shape[0];
@@ -339,21 +369,9 @@ fn save_features(
         None => features_array.iter().copied().collect(),
     };
 
-    let result = match dtype {
-        "f32" => core_save_features(&path, features_vec, num_nodes, feature_dim),
-        "f16" => core_save_features_f16(&path, &features_vec, num_nodes, feature_dim),
-        "bf16" => core_save_features_bf16(&path, &features_vec, num_nodes, feature_dim),
-        other => {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "unknown dtype {other:?}: expected \"f32\", \"f16\", or \"bf16\""
-            )));
-        }
-    };
-    result.map_err(|e| {
-        pyo3::exceptions::PyIOError::new_err(format!("Failed to save features: {e}"))
-    })?;
-
-    Ok(())
+    // The rows are ours now, so the write needs no GIL.
+    py.detach(|| save(&path, &features_vec, num_nodes, feature_dim))
+        .map_err(|e| PyOSError::new_err(format!("Failed to save features: {e}")))
 }
 
 /// Mutable feature data builder for incremental construction.
@@ -407,9 +425,10 @@ impl PyFeatureData {
 
     /// Get features for a node.
     fn get(&self, py: Python, node: NodeId) -> PyResult<Py<PyAny>> {
-        let features = self.inner.get(node).ok_or_else(|| {
-            pyo3::exceptions::PyValueError::new_err(format!("node {node} out of bounds"))
-        })?;
+        let features = self
+            .inner
+            .get(node)
+            .ok_or_else(|| PyValueError::new_err(format!("node {node} out of bounds")))?;
 
         Ok(PyArray1::from_slice(py, features).unbind().into_any())
     }
@@ -419,33 +438,34 @@ impl PyFeatureData {
     /// # Arguments
     /// - node: Node ID
     /// - features: numpy array of shape [feature_dim] (float32)
-    fn set(&mut self, node: NodeId, features: numpy::PyReadonlyArray1<f32>) -> PyResult<()> {
+    fn set(&mut self, node: NodeId, features: PyReadonlyArray1<f32>) -> PyResult<()> {
         let features_array = features.as_array();
 
         if features_array.len() != self.inner.feature_dim as usize {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            return Err(PyValueError::new_err(format!(
                 "feature dimension mismatch: expected {}, got {}",
                 self.inner.feature_dim,
                 features_array.len()
             )));
         }
 
-        let slot = self.inner.get_mut(node).ok_or_else(|| {
-            pyo3::exceptions::PyValueError::new_err(format!("node {node} out of bounds"))
-        })?;
+        let slot = self
+            .inner
+            .get_mut(node)
+            .ok_or_else(|| PyValueError::new_err(format!("node {node} out of bounds")))?;
 
-        slot.copy_from_slice(features_array.as_slice().ok_or_else(|| {
-            pyo3::exceptions::PyValueError::new_err("features array must be C-contiguous")
-        })?);
+        slot.copy_from_slice(
+            features_array
+                .as_slice()
+                .ok_or_else(|| PyValueError::new_err("features array must be C-contiguous"))?,
+        );
         Ok(())
     }
 
     /// Save to file.
-    fn save(&self, path: std::path::PathBuf) -> PyResult<()> {
-        core_save_feature_data(&path, &self.inner).map_err(|e| {
-            pyo3::exceptions::PyIOError::new_err(format!("Failed to save features: {e}"))
-        })?;
-        Ok(())
+    fn save(&self, py: Python<'_>, path: PathBuf) -> PyResult<()> {
+        py.detach(|| core_save_feature_data(&path, &self.inner))
+            .map_err(|e| PyOSError::new_err(format!("Failed to save features: {e}")))
     }
 
     fn __repr__(&self) -> String {

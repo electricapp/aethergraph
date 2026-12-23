@@ -72,13 +72,23 @@ unsafe impl Sync for MrPtr {}
 
 struct MrPtr(*mut IbvMr);
 
-// ibverbs access bits — defined here because the C header values are stable
-// since libibverbs 1.0 and we link the symbols directly.
-const IBV_ACCESS_LOCAL_WRITE: i32 = 0x01;
-const IBV_ACCESS_REMOTE_READ: i32 = 0x02;
+// `enum ibv_access_flags`: the one definition in the workspace, re-exported by
+// `aether-stream`, whose build asserts these values against <infiniband/verbs.h>.
+/// The HCA may write the region on behalf of this process.
+pub const IBV_ACCESS_LOCAL_WRITE: i32 = 1 << 0;
+/// Peers holding the rkey may write the region.
+pub const IBV_ACCESS_REMOTE_WRITE: i32 = 1 << 1;
+/// Peers holding the rkey may read the region.
+pub const IBV_ACCESS_REMOTE_READ: i32 = 1 << 2;
+/// Peers holding the rkey may issue atomics on the region.
+pub const IBV_ACCESS_REMOTE_ATOMIC: i32 = 1 << 3;
+/// On-demand paging: the MR faults pages as the HCA touches them instead of
+/// pinning the whole range at registration.
+pub const IBV_ACCESS_ON_DEMAND: i32 = 1 << 6;
+
 /// Local writes (so the HCA can DMA *into* this region) plus remote reads
 /// (so peers can RDMA-read it).
-const IBV_ACCESS_FLAGS: i32 = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ;
+const HOOK_ACCESS: i32 = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ;
 
 /// Registers memory with an InfiniBand HCA for RDMA access.
 ///
@@ -88,9 +98,9 @@ const IBV_ACCESS_FLAGS: i32 = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ;
 /// # Usage
 /// ```ignore
 /// let pd = /* obtain protection domain from ibverbs */;
-/// let hook = RdmaRegHook::new(pd);
-/// let ring = SharedMemoryRing::new(256, 4096, vec![Box::new(hook)]);
-/// // After construction, hook.rkey() returns the remote key
+/// let hook = Arc::new(RdmaRegHook::new(pd));
+/// let (ring, _) = SharedMemoryRing::new(256, 4096, vec![Box::new(Arc::clone(&hook))])?;
+/// // hook.rkey() is now the remote key to advertise
 /// ```
 pub struct RdmaRegHook {
     pd: *mut IbvPd,
@@ -140,8 +150,13 @@ impl RdmaRegHook {
 
 impl MemoryHook for RdmaRegHook {
     fn on_alloc(&self, ptr: *mut u8, size: usize) -> Result<(), HookError> {
+        // Plain data, so a poisoned lock still holds a valid registration.
+        let mut mr_slot = self.mr.lock().unwrap_or_else(|e| e.into_inner());
+        if mr_slot.is_some() {
+            return Err(HookError::new("hook already registers another region"));
+        }
         // SAFETY: pd is valid (caller invariant); ptr/size from ring allocation.
-        let mr = unsafe { ibv_reg_mr(self.pd, ptr as *mut libc::c_void, size, IBV_ACCESS_FLAGS) };
+        let mr = unsafe { ibv_reg_mr(self.pd, ptr as *mut libc::c_void, size, HOOK_ACCESS) };
 
         if mr.is_null() {
             #[cfg(feature = "tracing")]
@@ -152,16 +167,7 @@ impl MemoryHook for RdmaRegHook {
         #[cfg(feature = "tracing")]
         tracing::info!(size, "RDMA memory region registered");
 
-        // Recover from poison: dropping the freshly-registered MR here without
-        // storing it would leak the ibverbs registration. If a previous MR is
-        // still stored (poison left state behind), tear it down before
-        // overwriting so the old registration is not also leaked.
-        let mut guard = self.mr.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = guard.take() {
-            // SAFETY: prev was registered via ibv_reg_mr in a prior on_alloc.
-            unsafe { ibv_dereg_mr(prev.0) };
-        }
-        *guard = Some(MrPtr(mr));
+        *mr_slot = Some(MrPtr(mr));
         Ok(())
     }
 

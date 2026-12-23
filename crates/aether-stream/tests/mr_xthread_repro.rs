@@ -62,18 +62,18 @@ fn build_loopback() -> Loopback {
     let server_qp = RdmaQp::create(&server_ctx, &DEFAULT_QP_CAP).expect("server qp");
 
     let client_ctx = Arc::new(RdmaContext::open(64, ROCE_V2_GID_INDEX).expect("client open"));
-    let client_qp = Arc::new(RdmaQp::create(&client_ctx, &DEFAULT_QP_CAP).expect("client qp"));
-    server_qp
+    let client_qp = RdmaQp::create(&client_ctx, &DEFAULT_QP_CAP).expect("client qp");
+    let server_qp = server_qp
         .connect(&server_ctx, &client_qp.endpoint(&client_ctx))
         .expect("server connect");
-    client_qp
+    let client_qp = client_qp
         .connect(&client_ctx, &server_qp.endpoint(&server_ctx))
         .expect("client connect");
 
     Loopback {
         _server_ctx: server_ctx,
         client_ctx,
-        client_qp,
+        client_qp: Arc::new(client_qp),
         _server_qp: server_qp,
         _server_mr: server_mr,
         remote_addr: table.base_addr() + 3 * (schema.slot_size as u64),
@@ -84,13 +84,15 @@ fn build_loopback() -> Loopback {
     }
 }
 
-fn post_and_wait(qp: &RdmaQp, reads: &[RdmaRead], cq: *mut IbvCq) -> Result<(), String> {
+fn post_and_wait(qp: &RdmaQp, reads: &[RdmaRead]) -> Result<(), String> {
     qp.post_reads(reads)
         .map_err(|e| format!("post_reads: {e}"))?;
     let mut wcs = [IbvWc::default(); 8];
     let wc = loop {
-        // SAFETY: `cq` is the live CQ for this test harness.
-        let n = unsafe { RdmaQp::poll_cq_on(cq, &mut wcs) }.map_err(|e| format!("poll_cq: {e}"))?;
+        let n = qp
+            .send_cq()
+            .poll(&mut wcs)
+            .map_err(|e| format!("poll: {e}"))?;
         if n > 0 {
             break wcs[0];
         }
@@ -130,7 +132,6 @@ fn mr_on_main_post_on_worker() {
     eprintln!("[A] main-registered: buf_ptr={buf_ptr:p} lkey={lkey} len={buf_len}");
 
     // Hand everything to a worker thread via move.
-    let client_ctx = Arc::clone(&lb.client_ctx);
     let client_qp = Arc::clone(&lb.client_qp);
     let remote_addr = lb.remote_addr;
     let remote_rkey = lb.remote_rkey;
@@ -151,7 +152,7 @@ fn mr_on_main_post_on_worker() {
         eprintln!(
             "[A] worker posting: local_addr=0x{local_addr:x} lkey={lkey} remote=0x{remote_addr:x} rkey={remote_rkey} len={slot_size} table_base=0x{table_base:x}"
         );
-        post_and_wait(&client_qp, &[read], client_ctx.cq().as_ptr()).map_err(|e| format!("[A] {e}"))?;
+        post_and_wait(&client_qp, &[read]).map_err(|e| format!("[A] {e}"))?;
         Ok(buf.clone())
     })
     .join()
@@ -206,7 +207,7 @@ fn mr_on_worker_post_on_worker() {
             length: slot_size as u32,
         };
         eprintln!("[B] worker-registered: buf_ptr={buf_ptr:p} lkey={lkey} len={slot_size}");
-        post_and_wait(&client_qp, &[read], client_ctx.cq().as_ptr())?;
+        post_and_wait(&client_qp, &[read])?;
         let _ = mr;
         Ok(buf)
     })
@@ -259,7 +260,7 @@ fn mr_on_main_post_on_main() {
         "[C] all-main: buf_ptr={buf_ptr:p} lkey={lkey} len={}",
         lb.slot_size
     );
-    post_and_wait(&lb.client_qp, &[read], lb.client_ctx.cq().as_ptr()).expect("[C] post_and_wait");
+    post_and_wait(&lb.client_qp, &[read]).expect("[C] post_and_wait");
     let head = u64::from_le_bytes(buf[0..8].try_into().unwrap());
     assert_ne!(head, 0);
 }
@@ -309,7 +310,7 @@ fn mr_on_main_touched_by_worker_then_post_on_main() {
         length: lb.slot_size as u32,
     };
     eprintln!("[D] touch-by-worker-then-post-on-main");
-    post_and_wait(&lb.client_qp, &[read], lb.client_ctx.cq().as_ptr()).expect("[D] post_and_wait");
+    post_and_wait(&lb.client_qp, &[read]).expect("[D] post_and_wait");
     let head = u64::from_le_bytes(buf[0..8].try_into().unwrap());
     assert_ne!(head, 0);
 }

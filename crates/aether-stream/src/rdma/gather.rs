@@ -3,17 +3,21 @@
 //! tensors from sampled node IDs.
 //!
 //! This is the bridge between graph sampling (aethergraph-core) and
-//! feature serving (aether-stream). The prefetch thread in Python's
-//! NeighborLoader calls `gather()` inline after sampling — takes ~20μs.
+//! feature serving (aether-stream): the Python loader calls `gather()` with
+//! each sampled batch's node IDs, on the thread that asked for the batch.
 
+use crate::gpu::FeaturePool;
+use crate::gpu::driver::CallerContext;
 use crate::rdma::client::RdmaFeatureClient;
 use cudarc::driver::{CudaSlice, CudaStream, DevicePtr};
+use std::mem::ManuallyDrop;
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 /// VRAM holding one gathered batch.
 ///
-/// Complete when handed out: the copy into it has finished, so a consumer
-/// on any stream may read it. Freed stream-ordered behind everything
+/// Complete when handed out: the kernel that wrote it has finished, so a
+/// consumer on any stream may read it. Freed stream-ordered behind everything
 /// enqueued on the CUDA legacy default stream when it drops — the stream a
 /// framework consumer such as PyTorch computes on by default. A consumer on
 /// a non-blocking stream must synchronize that stream before releasing the
@@ -38,6 +42,8 @@ impl Drop for GatheredRows {
         let Some(slice) = self.slice.take() else {
             return;
         };
+        // Runs on whichever thread releases the tensor.
+        let _caller = CallerContext::save();
         // The allocation's stream may reuse it as soon as the free is
         // ordered; order the free after work consumers queued on the legacy
         // stream up to this moment. On failure, leak rather than free early.
@@ -58,11 +64,10 @@ impl Drop for GatheredRows {
 
 /// Feature tensor in VRAM, owned by this handle.
 ///
-/// The buffer is a fresh per-call allocation that the compacted validator
-/// output is copied into, so the tensor stays valid across subsequent
-/// `gather()` calls and after the [`RdmaFeatureGather`] drops — the VRAM is
-/// freed when the last clone of `buf` is dropped (see [`GatheredRows`] for
-/// the ordering).
+/// The buffer is a fresh per-call allocation the kernel compacts into, so
+/// the tensor stays valid across subsequent `gather()` calls and after the
+/// [`RdmaFeatureGather`] drops — the VRAM is freed when the last clone of
+/// `buf` is dropped (see [`GatheredRows`] for the ordering).
 #[derive(Debug, Clone)]
 pub struct OwnedGpuFeatures {
     /// Owned device buffer holding the tensor.
@@ -83,7 +88,7 @@ impl OwnedGpuFeatures {
     }
 }
 
-/// A batch of features living in the gather's [`crate::gpu::FeaturePool`].
+/// A batch of features living in the gather's [`FeaturePool`].
 ///
 /// Unlike [`OwnedGpuFeatures`], this **borrows** the pool's VRAM: the next
 /// [`RdmaFeatureGather::gather_pooled`] overwrites it. That is the whole
@@ -102,22 +107,37 @@ pub struct PooledGpuFeatures<'a> {
     pub feature_dim: usize,
     /// CUDA device ordinal.
     pub gpu_id: i32,
-    /// Generation stamped for this batch, when stamping is enabled.
+    /// The batch's generation: how many the pool has completed, this one
+    /// included. Peers reading a shared pool see the same number.
     pub generation: u64,
     _pool: std::marker::PhantomData<&'a ()>,
 }
 
 /// RDMA feature gather — connects to a remote FeatureTable and pulls
 /// features directly into VRAM for a batch of node IDs.
+///
+/// Every method leaves the calling thread's current CUDA device as it found
+/// it, whatever `gpu_id` this gathers on.
 pub struct RdmaFeatureGather {
-    client: RdmaFeatureClient,
+    /// Dropped by hand, with the caller's context saved.
+    client: ManuallyDrop<RdmaFeatureClient>,
     gpu_id: i32,
     /// Optional reusable output pool. When present,
     /// [`Self::gather_pooled`] writes batches here instead of allocating.
-    pool: Option<crate::gpu::FeaturePool>,
+    pool: Option<FeaturePool>,
     /// Side stream the staging tier's prefetches run on, so migrations
     /// overlap the gather instead of queueing behind it.
     prefetch_stream: Option<Arc<CudaStream>>,
+}
+
+impl Drop for RdmaFeatureGather {
+    fn drop(&mut self) {
+        let _caller = CallerContext::save();
+        self.pool = None;
+        self.prefetch_stream = None;
+        // SAFETY: dropped once, here, and not used afterwards.
+        unsafe { ManuallyDrop::drop(&mut self.client) };
+    }
 }
 
 impl RdmaFeatureGather {
@@ -135,23 +155,28 @@ impl RdmaFeatureGather {
         max_batch_nodes: usize,
         gid_index: u8,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let _caller = CallerContext::save();
         let client = RdmaFeatureClient::connect(server_addr, gpu_id, max_batch_nodes, gid_index)?;
         Ok(Self {
-            client,
+            client: ManuallyDrop::new(client),
             gpu_id: gpu_id as i32,
             pool: None,
             prefetch_stream: None,
         })
     }
 
-    /// Switch gathers onto a reusable [`crate::gpu::FeaturePool`] sized for
+    /// Switch gathers onto a reusable [`FeaturePool`] sized for
     /// `max_batch_nodes`.
     ///
     /// After this, [`Self::gather_pooled`] writes each batch into the same
     /// committed VRAM instead of allocating a fresh buffer per call — the
     /// allocator leaves the per-batch critical path entirely. `staging_rows`,
-    /// when non-zero, additionally attaches a managed-memory tier that
-    /// [`Self::prefetch_next`] migrates into ahead of the batch.
+    /// when non-zero, additionally attaches a managed-memory tier holding
+    /// nodes `0..staging_rows`: a pooled gather takes the rows it already
+    /// holds from there and fetches only the rest, and
+    /// [`Self::prefetch_next`] pages the next batch's held rows in early.
+    /// Held rows are served as first fetched until
+    /// [`Self::invalidate_staging`].
     ///
     /// The plain [`Self::gather`] keeps its owned-allocation behaviour, so
     /// enabling the pool never changes existing callers.
@@ -160,27 +185,36 @@ impl RdmaFeatureGather {
         max_batch_nodes: usize,
         staging_rows: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let _caller = CallerContext::save();
         let ctx = self.client.cuda_context().clone();
-        let device = self.gpu_id;
+        let device = ctx.cu_device();
         let row_bytes = self.client.feature_dim() * std::mem::size_of::<f32>();
 
-        let mut pool = crate::gpu::FeaturePool::reserve(&ctx, device, max_batch_nodes, row_bytes)?;
+        let mut pool = FeaturePool::reserve(&ctx, device, max_batch_nodes, row_bytes)?;
         // Commit the full batch width up front: the first gather would
         // otherwise grow mid-flight, which is exactly the allocator work
         // the pool exists to remove.
         pool.ensure_rows(max_batch_nodes)?;
         if staging_rows > 0 {
-            pool.with_staging(staging_rows)?;
+            pool.with_staging(staging_rows, self.client.validator().stream())?;
             self.prefetch_stream = Some(ctx.new_stream()?);
         }
         #[cfg(feature = "gdrcopy")]
         {
             // Best-effort: a host without gdrdrv still gets a working pool,
-            // just without CPU-side generation stamps.
+            // its stamps going through the driver.
             pool.enable_stamping()?;
         }
         self.pool = Some(pool);
         Ok(())
+    }
+
+    /// Forget every row the staging tier holds, so later batches fetch them
+    /// afresh. Call when the remote features have changed.
+    pub fn invalidate_staging(&mut self) {
+        if let Some(staging) = self.pool.as_mut().and_then(FeaturePool::staging_mut) {
+            staging.invalidate();
+        }
     }
 
     /// Migrate the rows the *next* batch will read onto the device.
@@ -189,6 +223,7 @@ impl RdmaFeatureGather {
     /// the migration overlaps compute. Returns `false` when no pool or no
     /// staging tier is attached.
     pub fn prefetch_next(&self, rows: &[u32]) -> Result<bool, Box<dyn std::error::Error>> {
+        let _caller = CallerContext::save();
         match (&self.pool, &self.prefetch_stream) {
             (Some(pool), Some(stream)) => Ok(pool.prefetch_next(rows, stream)?),
             _ => Ok(false),
@@ -199,15 +234,16 @@ impl RdmaFeatureGather {
     /// returning `(fd, bytes)`. Errors when no pool is attached.
     ///
     /// Pair with `SCM_RIGHTS` to hand a second worker the same physical
-    /// feature block — one copy per GPU rather than per process.
-    pub fn export_pool_fd(
-        &self,
-    ) -> Result<(std::os::unix::io::RawFd, usize), Box<dyn std::error::Error>> {
+    /// feature block — one copy per GPU rather than per process. The worker
+    /// reads it through a [`crate::gpu::PoolReader`], which rejects a batch
+    /// this gather was overwriting.
+    pub fn export_pool_fd(&mut self) -> Result<(OwnedFd, usize), Box<dyn std::error::Error>> {
+        let _caller = CallerContext::save();
         let pool = self
             .pool
-            .as_ref()
+            .as_mut()
             .ok_or("no feature pool attached; call enable_pool first")?;
-        Ok(pool.export_fd()?)
+        Ok(pool.export_fd(self.client.validator().stream())?)
     }
 
     /// Gather a batch into the pool, reusing its VRAM.
@@ -219,56 +255,23 @@ impl RdmaFeatureGather {
         &mut self,
         node_ids: &[u32],
     ) -> Result<PooledGpuFeatures<'_>, Box<dyn std::error::Error>> {
-        if self.pool.is_none() {
-            return Err("no feature pool attached; call enable_pool first".into());
-        }
-        self.client.gather(node_ids)?;
-
-        let num_nodes = node_ids.len();
-        let feature_dim = self.client.feature_dim();
-        let gpu_id = self.gpu_id;
-
-        let pool = self.pool.as_mut().expect("checked above");
-        pool.ensure_rows(num_nodes)?;
-
-        // Copy the validator's compacted output into the pool. Same
-        // device-to-device copy the owned path makes, minus the allocation
-        // that preceded it.
-        let stream = self.client.validator().stream();
-        let output = self.client.validator().output();
-        let src = output.slice(0..num_nodes * feature_dim);
-        let (src_ptr, _sync) = src.device_ptr(stream);
-        let bytes = num_nodes * feature_dim * std::mem::size_of::<f32>();
-        // A raw driver call acts on the thread's current context.
-        stream.context().bind_to_thread()?;
-        // SAFETY: `src_ptr` is `bytes` of valid device memory on this
-        // stream, and the pool has just been grown to hold `num_nodes`
-        // rows, so its destination range is mapped and writable.
-        let res = unsafe {
-            cudarc::driver::sys::cuMemcpyDtoDAsync_v2(
-                pool.rows_ptr(),
-                src_ptr,
-                bytes,
-                stream.cu_stream() as _,
-            )
-        };
-        if res != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
-            return Err(format!("cuMemcpyDtoDAsync failed: {res:?}").into());
-        }
-        // The rows must be in place before the batch is handed out — and
-        // before a generation stamp announces them.
-        stream.synchronize()?;
-
-        #[cfg(feature = "gdrcopy")]
-        let generation = pool.stamp_generation(stream)?.unwrap_or(0);
-        #[cfg(not(feature = "gdrcopy"))]
-        let generation = 0;
+        let _caller = CallerContext::save();
+        let pool = self
+            .pool
+            .as_mut()
+            .ok_or("no feature pool attached; call enable_pool first")?;
+        let client = &mut *self.client;
+        let feature_dim = client.feature_dim();
+        let stream = client.validator().stream().clone();
+        let generation = pool.gather(node_ids, &stream, |nodes, rows| {
+            client.gather_into(nodes, rows)
+        })?;
 
         Ok(PooledGpuFeatures {
             device_ptr: pool.rows_ptr(),
-            num_nodes,
+            num_nodes: node_ids.len(),
             feature_dim,
-            gpu_id,
+            gpu_id: self.gpu_id,
             generation,
             _pool: std::marker::PhantomData,
         })
@@ -276,36 +279,29 @@ impl RdmaFeatureGather {
 
     /// Gather features for a batch of node IDs into VRAM.
     ///
-    /// After seqlock validation, the compacted rows are copied
-    /// device-to-device out of the validator's reused output buffer into a
-    /// fresh per-call allocation, so the returned [`OwnedGpuFeatures`] owns
-    /// its VRAM outright. The copy has completed when this returns.
+    /// Seqlock validation compacts the rows straight into a fresh per-call
+    /// allocation, so the returned [`OwnedGpuFeatures`] owns its VRAM
+    /// outright. The rows are complete when this returns.
     pub fn gather(
         &mut self,
         node_ids: &[u32],
     ) -> Result<OwnedGpuFeatures, Box<dyn std::error::Error>> {
-        self.client.gather(node_ids)?;
-
-        let num_nodes = node_ids.len();
-        let feature_dim = self.client.feature_dim();
-        let stream = self.client.validator().stream();
-        let output = self.client.validator().output();
-        let buf = if num_nodes == 0 {
-            // A zero-length allocation is an error to the driver.
-            stream.alloc_zeros::<f32>(1)?
-        } else {
-            stream.clone_dtod(&output.slice(0..num_nodes * feature_dim))?
-        };
-        // Consumers read through a bare pointer on streams we cannot see;
-        // finish the copy before any of them can.
-        stream.synchronize()?;
-
+        let _caller = CallerContext::save();
+        let rows = self.client.gather(node_ids)?;
         Ok(OwnedGpuFeatures {
-            buf: Arc::new(GatheredRows { slice: Some(buf) }),
-            num_nodes,
-            feature_dim,
+            buf: Arc::new(GatheredRows { slice: Some(rows) }),
+            num_nodes: node_ids.len(),
+            feature_dim: self.client.feature_dim(),
             gpu_id: self.gpu_id,
         })
+    }
+
+    /// Refuse a table that lacks rows for some of the `num_nodes` nodes a
+    /// graph can sample. Checked once at connect, it fails the loader there
+    /// rather than on the first batch to draw a missing node.
+    pub fn require_nodes(&self, num_nodes: usize) -> Result<(), Box<dyn std::error::Error>> {
+        self.client.table().require_nodes(num_nodes as u64)?;
+        Ok(())
     }
 
     /// Feature dimension from the remote schema.

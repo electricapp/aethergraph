@@ -1,13 +1,13 @@
 //! Seqlock-protected SoA feature table in HugePage RAM.
 //!
-//! Each node gets a compact slot with head and tail version counters
-//! wrapping the feature vector. Writers bump head to odd, write features,
-//! then set tail and head to the next even version.
+//! Each node gets a compact slot: a version counter, the feature vector, and a
+//! stamp over both. Writers bump the version to odd, write features and stamp,
+//! then set the next even version.
 //!
-//! This head/tail layout is RDMA-safe under a two-snapshot protocol: a
-//! remote reader takes two complete one-sided reads of the slot and accepts
-//! a row only when both snapshots carry the same even version and identical
-//! payload bytes (see the RDMA reader contract on [`FeatureTable::read_node`]).
+//! A local reader re-loads the version after its copy. A remote one cannot, so
+//! it checks the stamp instead, which is sound for one one-sided READ of the
+//! slot however its bytes were ordered (see the RDMA reader contract on
+//! [`FeatureTable::read_node`]).
 //!
 //! This table is backed by its own [`SlotRegion`] (not the UMEM), addressed by
 //! node ID.
@@ -16,6 +16,7 @@
 
 use aether_mem::hooks::{MlockHook, NumaInterleaveHook};
 use aether_mem::{MemoryHook, SlotRegion};
+use aethergraph_core::{feature_payload_sum, feature_stamp};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -25,10 +26,10 @@ const FEATURE_OFFSET: usize = aethergraph_core::FEATURE_SLOT_HEAD_BYTES;
 
 /// Per-node slot layout:
 /// ```text
-/// [0..8]           head_version: AtomicU64 (odd=writing, even=ready, 0=uninit)
+/// [0..8]           head: AtomicU64, the version (odd=writing, even=ready, 0=uninit)
 /// [8..16]          pad
 /// [16..16+N]       features: [f32; feature_dim]   (N = feature_dim * 4)
-/// [16+N+P..24+N+P] tail_version: AtomicU64        (P = padding to 8-byte align)
+/// [16+N+P..24+N+P] tail: AtomicU64, the stamp     (P = padding to 8-byte align)
 /// ```
 ///
 /// Logical slot size = 24 + N + P. The pad after the head keeps the payload
@@ -36,9 +37,9 @@ const FEATURE_OFFSET: usize = aethergraph_core::FEATURE_SLOT_HEAD_BYTES;
 /// gather's `ld.global.cs.v4.f32` requires; the stride rounding absorbs it for
 /// every dim not already a multiple of 64, so it costs no DRAM.
 ///
-/// There is no inter-field cache-line padding: the head and tail counters sit
-/// directly around the feature payload so a single one-sided RDMA READ of the
-/// slot fetches both version stamps. The stored stride (`schema.slot_size`)
+/// There is no inter-field cache-line padding: head and tail sit directly
+/// around the feature payload so a single one-sided RDMA READ of the slot
+/// fetches all three. The stored stride (`schema.slot_size`)
 /// rounds the compact size up to a 64-byte cache line — the table registers
 /// one MR and addresses slots by offset, so page-strided slots would only
 /// waste DRAM on dead padding. The gather reads only the live prefix of each
@@ -47,7 +48,7 @@ pub struct FeatureTable {
     region: SlotRegion,
     node_count: usize,
     feature_dim: usize,
-    /// Byte offset from slot start to the tail_version field.
+    /// Byte offset from slot start to the tail.
     tail_offset: usize,
 }
 
@@ -61,37 +62,7 @@ pub struct FeatureSchema {
     pub tail_offset_in_slot: usize,
 }
 
-/// RAII guard armed during the odd-head window of a seqlock write. If the
-/// writer panics between `head→odd` and `head→even`, this guard's `Drop`
-/// poisons the slot to version 0 (even, uninitialized), releasing readers
-/// that would otherwise spin forever without publishing torn payload as a
-/// successful generation.
-///
-/// `disarmed = true` is set explicitly on the success path so the guard's
-/// Drop is a no-op (the writer already wrote the final even version).
-struct SeqlockWriteGuard<'a> {
-    head: &'a AtomicU64,
-    tail: &'a AtomicU64,
-    disarmed: bool,
-}
-
-impl Drop for SeqlockWriteGuard<'_> {
-    fn drop(&mut self) {
-        if self.disarmed {
-            return;
-        }
-        // We're unwinding from a panic between the head→odd RMW and
-        // head→even store. Poison the slot to version 0 (uninitialized):
-        // an even head releases readers from the spin-on-odd loop, but we
-        // must not publish the intended next version — that would mark a
-        // torn payload as a successful new generation. Version 0 makes
-        // `read_node` return false until a later successful write.
-        self.tail.store(0, Ordering::Release);
-        self.head.store(0, Ordering::Release);
-    }
-}
-
-/// Compute tail version offset for a given feature_dim.
+/// Compute the stamp's offset for a given feature_dim.
 ///
 /// tail_offset = `FEATURE_OFFSET` + feature_dim * 4, rounded up to 8-byte
 /// alignment for the `AtomicU64`.
@@ -106,75 +77,47 @@ fn compute_slot_size(feature_dim: usize) -> usize {
     aethergraph_core::feature_slot_size(feature_dim)
 }
 
-// The u64-packed volatile copies below assemble two adjacent f32s into one
-// word assuming the first element occupies the low half — little-endian
-// layout, like every other wire structure in this crate.
+// Two adjacent f32 lanes travel as one u64 word with the first in the low
+// half: little-endian layout, like every other wire structure in this crate.
 #[cfg(target_endian = "big")]
-compile_error!("feature_table's packed seqlock copies assume a little-endian target");
+compile_error!("feature_table's packed payload words assume a little-endian target");
 
-/// Volatile store of an owned f32 slice into a slot payload.
-///
-/// Only the slot side of the copy races (readers and the remote HCA pull
-/// it mid-write by design; the version checks arbitrate validity), so only
-/// the slot access is volatile — the source slice is exclusively owned.
-/// Pairs move as single 8-byte volatile stores: `FEATURE_OFFSET` is a
-/// multiple of 8 inside an aligned slot, so `dst` is 8-aligned, and
-/// halving the volatile-op count roughly halves the copy cost the
-/// element-wise version paid (volatile forbids the compiler from widening
-/// it).
-///
-/// # Safety
-/// `dst` must be valid for `src.len()` f32 writes and 8-byte aligned.
-#[inline]
-unsafe fn volatile_store_payload(src: &[f32], dst: *mut f32) {
-    let pairs = src.len() / 2;
-    let dst64 = dst as *mut u64;
-    for i in 0..pairs {
-        let lo = src[2 * i].to_bits() as u64;
-        let hi = src[2 * i + 1].to_bits() as u64;
-        // SAFETY: `i < pairs`, so the word lies within the payload.
-        let word = unsafe { dst64.add(i) };
-        // SAFETY: `dst` is valid and 8-aligned per the contract.
-        unsafe { word.write_volatile(lo | (hi << 32)) };
-    }
-    if src.len() % 2 == 1 {
-        let last = src.len() - 1;
-        // SAFETY: `last < src.len()`, within the payload.
-        let tail = unsafe { dst.add(last) } as *mut u32;
-        // SAFETY: a 4-byte access needs only 4-byte alignment, which every
-        // f32 lane of an 8-aligned payload has.
-        unsafe { tail.write_volatile(src[last].to_bits()) };
-    }
+/// One slot as the 64-bit words it is made of. Writers, local readers and the
+/// NIC race on all of them by design, so every CPU access is atomic; the
+/// payload's are relaxed and the versions arbitrate whether they count.
+struct Slot<'a> {
+    head: &'a AtomicU64,
+    /// Lane pairs. An odd `feature_dim` leaves the last word's high half zero:
+    /// it is the padding that 8-aligns the tail.
+    payload: &'a [AtomicU64],
+    tail: &'a AtomicU64,
 }
 
-/// Volatile load of a slot payload into an owned f32 slice. Mirror of
-/// [`volatile_store_payload`]: volatile on the racy slot side only, 8 bytes
-/// per operation.
-///
-/// # Safety
-/// `src` must be valid for `dst.len()` f32 reads and 8-byte aligned.
+/// `lanes` as the words a slot's payload holds: `lanes.len().div_ceil(2)` of
+/// them.
 #[inline]
-unsafe fn volatile_load_payload(src: *const f32, dst: &mut [f32]) {
-    let src64 = src as *const u64;
-    // `as_chunks_mut` carries the pair length in the type, so the two lane
-    // stores need no bounds check and the tail is what remains.
-    for (i, lanes) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-        // SAFETY: the chunk iterator yields one pair per 8-byte word of the
-        // payload, so `i` stays within it.
-        let p = unsafe { src64.add(i) };
-        // SAFETY: `src` is valid and 8-aligned per the contract.
-        let word = unsafe { p.read_volatile() };
-        lanes[0] = f32::from_bits(word as u32);
-        lanes[1] = f32::from_bits((word >> 32) as u32);
+fn payload_words(lanes: &[f32]) -> impl Iterator<Item = u64> {
+    let (pairs, odd) = lanes.as_chunks::<2>();
+    pairs
+        .iter()
+        .map(|[lo, hi]| u64::from(lo.to_bits()) | (u64::from(hi.to_bits()) << 32))
+        .chain(odd.iter().map(|lane| u64::from(lane.to_bits())))
+}
+
+/// Unpack a slot's payload; the inverse of [`payload_words`].
+#[inline]
+fn load_payload(src: &[AtomicU64], dst: &mut [f32]) {
+    let (pairs, odd) = dst.as_chunks_mut::<2>();
+    let odd_word = src.get(pairs.len());
+    for (word, lanes) in src.iter().zip(pairs) {
+        let bits = word.load(Ordering::Relaxed);
+        *lanes = [
+            f32::from_bits(bits as u32),
+            f32::from_bits((bits >> 32) as u32),
+        ];
     }
-    if dst.len() % 2 == 1 {
-        let last = dst.len() - 1;
-        // SAFETY: `last < dst.len()`, within the payload.
-        let tail = unsafe { src.add(last) } as *const u32;
-        // SAFETY: a 4-byte access needs only 4-byte alignment, which every
-        // f32 lane of an 8-aligned payload has.
-        let bits = unsafe { tail.read_volatile() };
-        dst[last] = f32::from_bits(bits);
+    if let ([lane], Some(word)) = (odd, odd_word) {
+        *lane = f32::from_bits(word.load(Ordering::Relaxed) as u32);
     }
 }
 
@@ -231,31 +174,18 @@ impl FeatureTable {
         })
     }
 
-    /// Write features for a node. Head/tail seqlock protocol:
+    /// Write features for a node:
     ///
     /// 1. head → odd (signals "writer in progress")
-    /// 2. copy features (non-atomic)
-    /// 3. tail → next even
-    /// 4. head → next even (matches tail)
-    ///
-    /// # Panic safety
-    /// If the user-supplied `features` slice access — or any code path inside
-    /// this function — panics between steps 1 and 4, an internal
-    /// `SeqlockWriteGuard` poisons the slot to version 0 (even, uninitialized).
-    /// That releases any reader spinning on the odd head without publishing
-    /// a torn payload as a successful new generation. Without the guard,
-    /// readers that observed the odd head would spin forever.
+    /// 2. copy features
+    /// 3. tail → stamp of the next even version and these features
+    /// 4. head → next even
     ///
     /// # Concurrency
     /// Writers to the *same* node serialize on the head CAS below: a second
     /// writer spins until the first restores an even head. Different nodes
     /// can be written concurrently without issue.
     pub fn write_node(&self, node: usize, features: &[f32]) {
-        assert!(
-            node < self.node_count,
-            "node {node} out of range (node_count {})",
-            self.node_count
-        );
         assert_eq!(
             features.len(),
             self.feature_dim,
@@ -264,15 +194,14 @@ impl FeatureTable {
             self.feature_dim
         );
 
-        let base = self.slot_ptr(node);
-
-        let head_ptr = base as *const AtomicU64;
-        // SAFETY: tail_offset lies within the slot; `base` is bounds-checked.
-        let tail_ptr = unsafe { base.add(self.tail_offset) } as *const AtomicU64;
-        // SAFETY: `head_ptr` references the head AtomicU64 inside the slot.
-        let head = unsafe { &*head_ptr };
-        // SAFETY: `tail_ptr` references the tail AtomicU64 inside the slot.
-        let tail = unsafe { &*tail_ptr };
+        let Slot {
+            head,
+            payload,
+            tail,
+        } = self.slot(node);
+        // The payload's share needs no version, so it is summed before the
+        // slot is claimed: readers wait only for the copy.
+        let payload_sum = feature_payload_sum(payload_words(features));
 
         // Step 1: head even→odd via CAS. Same-node writers serialize here:
         // while another writer holds the head odd, spin until it releases.
@@ -297,88 +226,45 @@ impl FeatureTable {
         // fence) and for DMA readers alike.
         aether_mem::dma_release_fence();
 
-        // Arm the panic-recovery guard. From here through the explicit
-        // disarm below, ANY panic poisons the slot to version 0 (even),
-        // releasing waiting readers without publishing torn data.
-        let guard = SeqlockWriteGuard {
-            head,
-            tail,
-            disarmed: false,
-        };
-
-        // Step 2: copy features (volatile on the slot side, 8 bytes per
-        // op). Readers and the remote HCA race this copy by design — the
-        // seqlock versions arbitrate validity.
-        // SAFETY: FEATURE_OFFSET is within the slot.
-        let feat_ptr = unsafe { base.add(FEATURE_OFFSET) } as *mut f32;
-        // SAFETY: `feat_ptr` points to `feature_dim` f32 slots inside the
-        // slot and is 8-aligned (FEATURE_OFFSET is a multiple of 8 inside
-        // an aligned slot); `features` has the same length (asserted above).
-        unsafe {
-            volatile_store_payload(features, feat_ptr);
+        // Step 2: copy features.
+        for (word, bits) in payload.iter().zip(payload_words(features)) {
+            word.store(bits, Ordering::Relaxed);
         }
+        tail.store(feature_stamp(target, payload_sum), Ordering::Relaxed);
 
-        // Step 3: tail → target. The fence extends the Release ordering of
-        // payload-before-version to DMA readers.
+        // Steps 3 and 4: the head announces everything before it. The fence
+        // extends the store's Release ordering to device readers of the slot.
         aether_mem::dma_release_fence();
-        tail.store(target, Ordering::Release);
-
-        // Step 4: head → target. Disarm the guard so its Drop is a
-        // no-op on the success path.
         head.store(target, Ordering::Release);
-        std::mem::forget(guard);
     }
 
     /// Read features for a node into `out`. Returns `true` if the node has been
     /// written at least once, `false` if uninitialized.
     ///
-    /// Local readers MUST detect torn writes that complete during the feature
-    /// copy. Naively just `head == tail` is insufficient — a writer that
-    /// starts after the reader's version loads leaves both versions
-    /// unchanged while it rewrites the payload under the copy. The standard
-    /// fix (used by the Linux kernel seqlock) is to RE-LOAD HEAD after the
-    /// data copy: the writer fences between its head→odd RMW and its
-    /// payload stores, and the reader fences between its payload loads and
-    /// the re-load, so a copy that read any byte of a concurrent write sees
+    /// Local readers MUST detect writes that overlap the feature copy, and an
+    /// unchanged version before it is not enough: a writer that starts after
+    /// the load leaves it unchanged while it rewrites the payload under the
+    /// copy. The standard fix (used by the Linux kernel seqlock) is to RE-LOAD
+    /// HEAD after the data copy: the writer fences between its head→odd RMW
+    /// and its payload stores, and the reader fences between its payload loads
+    /// and the re-load, so a copy that read any byte of a concurrent write sees
     /// that write's odd head (or a later version) on the re-load.
     ///
-    /// We keep the `head == tail` check too — the RDMA path relies on the
-    /// same version comparison within each of its slot snapshots, and it
-    /// provides a cheap early-out here.
+    /// # RDMA reader contract
+    /// A remote HCA cannot re-load the head behind its payload copy, and the
+    /// bytes of one slot READ may be fetched in any order: PCIe lets the
+    /// responder's reads pass each other. What arrives can therefore mix any
+    /// writes that overlapped it. A remote reader takes ONE READ of the slot
+    /// through the tail and accepts the row iff
+    ///   - the head is even and nonzero
+    ///     ([`aethergraph_core::feature_slot_published`]), and
+    ///   - the tail is the stamp ([`aethergraph_core::feature_stamp`]) of that
+    ///     head and the payload received.
     ///
-    /// # RDMA reader contract (two-snapshot validation)
-    /// A remote HCA cannot re-load head after its payload copy the way the
-    /// local loop below does, and it can assume nothing about the order in
-    /// which the bytes of one READ complete: a single slot READ may be split
-    /// into multiple PCIe transactions whose completions land in any order,
-    /// so within one snapshot a stale version pair can accompany fresher
-    /// payload bytes (or vice versa). No single-snapshot version comparison
-    /// is sound under that model. Remote readers therefore take TWO complete
-    /// snapshots of the slot — the second issued only after the first has
-    /// fully completed — and accept a row iff:
-    ///   - `snap1.head == snap1.tail == snap2.head == snap2.tail`,
-    ///   - the common version is even and nonzero, and
-    ///   - the payload bytes of the two snapshots are identical.
-    ///
-    /// Soundness rests on three properties: (1) the writer fences with
-    /// [`aether_mem::dma_release_fence`] between its head→odd RMW and its
-    /// payload stores, and again between the payload and the version
-    /// stores, so every coherent observer — the HCA's DMA reads included —
-    /// sees the odd head before any of the write's payload bytes and the
-    /// payload before the new even versions; (2) per-location visibility is monotone — once a snapshot has
-    /// observed a value at a location, a later snapshot observes that value
-    /// or a newer one; (3) snapshot 2 begins strictly after snapshot 1 ends.
-    /// A writer whose payload stores land during either snapshot leaves
-    /// either mismatched versions across the snapshots or a payload byte
-    /// that differs between them; a writer stalled mid-payload across both
-    /// snapshots leaves an odd version in snapshot 2. No assumption about
-    /// intra-READ completion ordering is required.
+    /// Nothing about ordering, on either side, enters into it: bytes that are
+    /// not exactly some published version match their stamp only if two 64-bit
+    /// sums collide.
     pub fn read_node(&self, node: usize, out: &mut [f32]) -> bool {
-        assert!(
-            node < self.node_count,
-            "node {node} out of range (node_count {})",
-            self.node_count
-        );
         assert!(
             out.len() >= self.feature_dim,
             "out slice length {} < feature_dim {}",
@@ -386,14 +272,7 @@ impl FeatureTable {
             self.feature_dim
         );
 
-        let base = self.slot_ptr(node);
-
-        // SAFETY: `base` points to head AtomicU64 at offset 0 of the slot.
-        let head = unsafe { &*(base as *const AtomicU64) };
-        // SAFETY: `tail_offset` lies within the slot.
-        let tail_ptr = unsafe { base.add(self.tail_offset) } as *const AtomicU64;
-        // SAFETY: `tail_ptr` references the tail AtomicU64 inside the slot.
-        let tail = unsafe { &*tail_ptr };
+        let Slot { head, payload, .. } = self.slot(node);
 
         loop {
             let h1 = head.load(Ordering::Acquire);
@@ -405,34 +284,14 @@ impl FeatureTable {
                 continue; // writer in progress
             }
 
-            // Read features (volatile on the slot side, 8 bytes per op) —
-            // a writer may be storing into the payload concurrently; the
-            // version checks below arbitrate validity.
-            // SAFETY: FEATURE_OFFSET is within the slot.
-            let feat_ptr = unsafe { base.add(FEATURE_OFFSET) } as *const f32;
-            // SAFETY: `feat_ptr` covers `feature_dim` f32s and is 8-aligned
-            // (FEATURE_OFFSET is a multiple of 8 inside an aligned slot);
-            // `out` has `>= feature_dim` slots (asserted above).
-            unsafe {
-                volatile_load_payload(feat_ptr, &mut out[..self.feature_dim]);
-            }
+            load_payload(payload, &mut out[..self.feature_dim]);
 
-            // Ensure all feature reads complete before we read tail/head.
-            // Without this fence, ARM/RISC-V can reorder the non-atomic
-            // feature reads past the version loads.
+            // Without this fence, ARM/RISC-V can reorder the relaxed payload
+            // loads past the re-load. It pairs with the writer's fence after
+            // its head→odd RMW: a copy that read any of that writer's payload
+            // cannot then load the old even head.
             std::sync::atomic::fence(Ordering::Acquire);
-
-            // Two checks:
-            //   1. h1 == t  — RDMA-compatible, catches torn writes whose
-            //      tail.store has propagated.
-            //   2. h1 == h2 — local-only, catches writers that started a
-            //      new generation during our copy: if the copy read any of
-            //      their payload, the acquire fence above synchronizes
-            //      with the writer's fence after its head→odd RMW, so h2
-            //      cannot be the old even h1.
-            let t = tail.load(Ordering::Acquire);
-            let h2 = head.load(Ordering::Acquire);
-            if h1 == t && h1 == h2 {
+            if head.load(Ordering::Relaxed) == h1 {
                 return true;
             }
             std::hint::spin_loop();
@@ -470,10 +329,29 @@ impl FeatureTable {
         self.region.total_size()
     }
 
-    /// Raw pointer to a node's slot.
+    /// `node`'s slot.
+    ///
+    /// # Panics
+    /// Panics if `node` is out of range.
     #[inline]
-    fn slot_ptr(&self, node: usize) -> *mut u8 {
-        self.region.slot_ptr(node)
+    fn slot(&self, node: usize) -> Slot<'_> {
+        assert!(
+            node < self.node_count,
+            "node {node} out of range (node_count {})",
+            self.node_count
+        );
+        let words = self.tail_offset / 8 + 1;
+        // SAFETY: the slot is `words` initialized u64s, 8-aligned (a 64-byte
+        // stride from a page-aligned base), alive as long as `self`, and
+        // reached by this process only through these atomics.
+        let words = unsafe {
+            std::slice::from_raw_parts(self.region.slot_ptr(node) as *const AtomicU64, words)
+        };
+        Slot {
+            head: &words[0],
+            payload: &words[FEATURE_OFFSET / 8..words.len() - 1],
+            tail: &words[words.len() - 1],
+        }
     }
 }
 
@@ -493,53 +371,27 @@ mod tests {
         assert_eq!(out, features);
     }
 
+    /// An odd lane count shares its last word with the padding before the tail.
     #[test]
-    fn seqlock_recovers_from_panic_mid_write() {
-        use std::panic::{AssertUnwindSafe, catch_unwind};
-        use std::sync::Arc;
-
-        // Wrap the table in Arc so we can share it between the panicking
-        // closure and the post-panic reader.
-        let table = Arc::new(FeatureTable::new(4, 4, vec![]).unwrap());
-        let baseline = vec![1.0_f32, 2.0, 3.0, 4.0];
-        table.write_node(0, &baseline);
-
-        // Simulate a panic mid-write by handing `write_node` a feature
-        // slice from a struct whose Drop panics during the copy. We can't
-        // inject a panic *inside* the copy directly without exposing
-        // internals, so instead we use the simpler model: take a
-        // SeqlockWriteGuard manually, then drop it without disarming.
-        let table_for_panic = Arc::clone(&table);
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let base = table_for_panic.slot_ptr(0);
-            // SAFETY: same slot layout as write_node uses.
-            let head = unsafe { &*(base as *const AtomicU64) };
-            // SAFETY: tail_offset is within the slot.
-            let tail_ptr = unsafe { base.add(table_for_panic.tail_offset) } as *const AtomicU64;
-            // SAFETY: `tail_ptr` refs the tail AtomicU64.
-            let tail = unsafe { &*tail_ptr };
-            {
-                let _prev = head.fetch_add(1, Ordering::AcqRel);
-                // Arm the guard but don't disarm — `panic!` below triggers
-                // the guard's Drop, which must poison the slot to version 0.
-                let _guard = SeqlockWriteGuard {
-                    head,
-                    tail,
-                    disarmed: false,
-                };
-                panic!("simulated mid-write panic");
-            }
-        }));
-        assert!(result.is_err(), "the simulated panic should propagate");
-
-        // After unwinding, the guard's Drop poisons the slot. A reader must
-        // NOT spin forever, and must NOT treat the torn payload as valid.
-        let mut out = vec![0.0_f32; 4];
-        let got = table.read_node(0, &mut out);
-        assert!(
-            !got,
-            "poisoned slot must read as uninitialized, not torn-valid"
-        );
+    fn odd_dims_round_trip_and_leave_the_versions_alone() {
+        for dim in [1usize, 3, 5, 127] {
+            let table = FeatureTable::new(2, dim, vec![]).unwrap();
+            let features: Vec<f32> = (0..dim).map(|i| -(i as f32) - 0.5).collect();
+            table.write_node(1, &features);
+            let mut out = vec![0.0f32; dim];
+            assert!(table.read_node(1, &mut out), "dim {dim}");
+            assert_eq!(out, features, "dim {dim}");
+            let slot = table.slot(1);
+            assert_eq!(slot.payload.len(), dim.div_ceil(2));
+            assert_eq!(slot.head.load(Ordering::Relaxed), 2);
+            let sum = feature_payload_sum(payload_words(&features));
+            assert_eq!(
+                slot.tail.load(Ordering::Relaxed),
+                feature_stamp(2, sum),
+                "dim {dim}"
+            );
+            assert!(!table.read_node(0, &mut out), "neighbour stays unwritten");
+        }
     }
 
     #[test]
@@ -633,6 +485,33 @@ mod tests {
         );
     }
 
+    /// The device computes the same answers from the same file in
+    /// `tests/kernels/host_exec.cpp`, so the two stamps cannot drift apart.
+    #[test]
+    fn stamp_matches_the_known_answers() {
+        let kat = include_str!("../tests/kernels/stamp_kat.inc");
+        let mut checked = 0;
+        for line in kat.lines() {
+            let Some(args) = line.strip_prefix("STAMP_KAT(") else {
+                continue;
+            };
+            let args: Vec<&str> = args.trim_end_matches(')').split(", ").collect();
+            let [version, dim, first, want] = args[..] else {
+                panic!("four fields: {line}");
+            };
+            let version: u64 = version.trim_end_matches("ull").parse().unwrap();
+            let dim: usize = dim.parse().unwrap();
+            let first: f32 = first.trim_end_matches('f').parse().unwrap();
+            let want = want.trim_start_matches("0x").trim_end_matches("ull");
+            let want = u64::from_str_radix(want, 16).unwrap();
+            let row: Vec<f32> = (0..dim).map(|i| first + i as f32).collect();
+            let got = feature_stamp(version, feature_payload_sum(payload_words(&row)));
+            assert_eq!(got, want, "{line}");
+            checked += 1;
+        }
+        assert_eq!(checked, 12, "every line parsed");
+    }
+
     #[test]
     fn payload_base_is_sixteen_byte_aligned() {
         // What licenses `ld.global.cs.v4.f32`: a 64-byte stride plus a
@@ -659,26 +538,18 @@ mod tests {
     }
 
     #[test]
-    fn head_tail_versions_match_after_write() {
+    fn each_write_advances_the_version_and_restamps() {
         let table = FeatureTable::new(4, 4, vec![]).unwrap();
         let features = vec![1.0f32, 2.0, 3.0, 4.0];
+        let sum = feature_payload_sum(payload_words(&features));
 
         table.write_node(0, &features);
-
-        // Verify head and tail are both 2 (first even version after write)
-        let base = table.slot_ptr(0);
-        // SAFETY: `base` points to head AtomicU64 at offset 0.
-        let head = unsafe { &*(base as *const AtomicU64) };
-        // SAFETY: tail_offset is within the slot.
-        let tail_ptr = unsafe { base.add(table.tail_offset) } as *const AtomicU64;
-        // SAFETY: `tail_ptr` refs the tail AtomicU64.
-        let tail = unsafe { &*tail_ptr };
+        let Slot { head, tail, .. } = table.slot(0);
         assert_eq!(head.load(Ordering::Relaxed), 2);
-        assert_eq!(tail.load(Ordering::Relaxed), 2);
+        assert_eq!(tail.load(Ordering::Relaxed), feature_stamp(2, sum));
 
-        // Write again — should be 4
         table.write_node(0, &features);
         assert_eq!(head.load(Ordering::Relaxed), 4);
-        assert_eq!(tail.load(Ordering::Relaxed), 4);
+        assert_eq!(tail.load(Ordering::Relaxed), feature_stamp(4, sum));
     }
 }

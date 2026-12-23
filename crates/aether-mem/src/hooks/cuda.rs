@@ -5,55 +5,52 @@
 //! copies, cutting memcpy latency roughly in half.
 
 use crate::{HookError, MemoryHook};
+use cudarc::driver::{CudaContext, DriverError, sys};
+use std::sync::Arc;
 
-/// `CU_MEMHOSTREGISTER_DEVICEMAP` — enables GPU DMA access to the host pages.
-/// Defined here as a const because cudarc does not expose a named constant.
-const CU_MEMHOSTREGISTER_DEVICEMAP: u32 = 0x02;
-
-/// Registers memory with CUDA for zero-copy DMA transfers.
+/// Registers memory with CUDA for zero-copy DMA transfers, mapped for direct
+/// GPU access from every context.
 ///
-/// Uses `cuMemHostRegister_v2` with `CU_MEMHOSTREGISTER_DEVICEMAP`
-/// to enable direct GPU access to the ring buffer memory.
-pub struct CudaRegHook;
+/// Registration acts on the calling thread's current context, and a ring is
+/// built and dropped on whatever thread owns it, so the hook carries the
+/// context and binds it for both.
+pub struct CudaRegHook {
+    ctx: Arc<CudaContext>,
+}
+
+impl CudaRegHook {
+    pub fn new(ctx: Arc<CudaContext>) -> Self {
+        Self { ctx }
+    }
+}
 
 impl MemoryHook for CudaRegHook {
     fn on_alloc(&self, ptr: *mut u8, size: usize) -> Result<(), HookError> {
-        // SAFETY: ptr is valid for `size` bytes (caller invariant); cuMemHostRegister_v2
-        // tolerates any page-aligned region and reports failure via CUresult.
-        unsafe {
-            use cudarc::driver::sys::{CUresult, cuMemHostRegister_v2};
-            let result = cuMemHostRegister_v2(ptr as *mut _, size, CU_MEMHOSTREGISTER_DEVICEMAP);
-            if result != CUresult::CUDA_SUCCESS {
-                #[cfg(feature = "tracing")]
-                tracing::warn!(
-                    error_code = result as i32,
-                    size,
-                    "CUDA host registration failed — falling back to pageable transfers (~2x memcpy latency)"
-                );
-                return Err(HookError::with_code(
-                    "cuMemHostRegister_v2 failed",
-                    result as i32,
-                ));
-            }
-            Ok(())
-        }
+        let flags = sys::CU_MEMHOSTREGISTER_DEVICEMAP | sys::CU_MEMHOSTREGISTER_PORTABLE;
+        let registered = self.ctx.bind_to_thread().and_then(|()| {
+            // SAFETY: ptr is valid for `size` bytes (caller invariant); the
+            // driver reports a range it cannot pin rather than touching it.
+            unsafe { sys::cuMemHostRegister_v2(ptr.cast(), size, flags) }.result()
+        });
+        registered.map_err(|DriverError(code)| {
+            #[cfg(feature = "tracing")]
+            tracing::warn!(
+                error_code = code as i32,
+                size,
+                "CUDA host registration failed — falling back to pageable transfers (~2x memcpy latency)"
+            );
+            HookError::with_code("cuMemHostRegister_v2 failed", code as i32)
+        })
     }
 
     fn on_dealloc(&self, ptr: *mut u8, _size: usize) {
-        // SAFETY: ptr was registered via cuMemHostRegister_v2 in on_alloc;
-        // unregister of a not-registered region is detected and ignored below.
-        unsafe {
-            use cudarc::driver::sys::{CUresult, cuMemHostUnregister};
-            let result = cuMemHostUnregister(ptr as *mut _);
-            if result != CUresult::CUDA_SUCCESS
-                && result != CUresult::CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED
-            {
-                #[cfg(feature = "tracing")]
-                tracing::debug!(
-                    error_code = result as i32,
-                    "CUDA host memory unregister returned non-success"
-                );
-            }
+        let unregistered = self.ctx.bind_to_thread().and_then(|()| {
+            // SAFETY: ptr is the range registered in `on_alloc`.
+            unsafe { sys::cuMemHostUnregister(ptr.cast()) }.result()
+        });
+        if let Err(_e) = unregistered {
+            #[cfg(feature = "tracing")]
+            tracing::warn!(error = %_e, "CUDA host memory unregister failed; pages stay pinned");
         }
     }
 }

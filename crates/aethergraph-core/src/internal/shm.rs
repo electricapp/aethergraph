@@ -18,33 +18,45 @@
 
 #![cfg(all(target_os = "linux", feature = "shm"))]
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use std::marker::PhantomData;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::ptr::NonNull;
 
-/// A shared memory region backed by a sealed `memfd`.
+/// The creator's region: writable, and not yet final.
+#[derive(Debug)]
+pub enum Writable {}
+/// Contents are final. No holder of the memfd can change them.
+#[derive(Debug)]
+pub enum Sealed {}
+/// A peer's view of a region its creator may still be writing.
+#[derive(Debug)]
+pub enum Live {}
+
+const SIZE_SEALS: libc::c_int = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
+
+/// A shared memory region backed by a size-sealed `memfd`, in one of three
+/// states: `Writable`, `Sealed` or `Live`.
 ///
-/// Created with [`SharedRegion::create`]; the owner writes through
-/// [`SharedRegion::as_mut_slice`], then hands [`SharedRegion::raw_fd`] to
-/// peers via [`send_fd`]. A peer maps it with [`SharedRegion::from_fd`]
-/// after [`recv_fd`]. All mappings alias the same pages.
-pub struct SharedRegion {
+/// [`SharedRegion::create`] makes a writable one; the owner fills it through
+/// [`as_mut_slice`](SharedRegion::as_mut_slice) and finalizes it with
+/// [`seal_read_only`](SharedRegion::seal_read_only). Peers receive the
+/// [`raw_fd`](Self::raw_fd) through [`send_fd`]/[`recv_fd`] and attach with
+/// [`from_sealed_fd`](SharedRegion::from_sealed_fd), or
+/// [`from_fd`](SharedRegion::from_fd) while the owner still writes. All
+/// mappings alias the same pages.
+///
+/// Only states whose bytes hold still lend a `&[u8]`; a live view hands out
+/// a pointer, to be read under whatever protocol the writer follows.
+#[derive(Debug)]
+pub struct SharedRegion<State = Sealed> {
     fd: OwnedFd,
-    base: *mut u8,
-    len: usize,
-    /// Whether this mapping may write (the creator) or is read-only
-    /// (an attached peer).
-    writable: bool,
+    map: Mapping,
+    _state: PhantomData<State>,
 }
 
-// SAFETY: the region owns its fd and mapping; concurrent access across
-// threads is the caller's responsibility exactly as for any shared buffer
-// (the seqlock slot format coordinates it).
-unsafe impl Send for SharedRegion {}
-// SAFETY: see the Send impl above.
-unsafe impl Sync for SharedRegion {}
-
-impl SharedRegion {
-    /// Create a sealed shared region of `len` bytes, mapped read-write.
+impl SharedRegion<Writable> {
+    /// Create a shared region of `len` bytes, mapped read-write.
     ///
     /// The memfd is created with sealing allowed, sized once, then sealed
     /// against shrink and grow so its size is fixed for every peer that
@@ -53,13 +65,13 @@ impl SharedRegion {
         if len == 0 {
             bail!("SharedRegion length must be > 0");
         }
-        let name = c"aether-shm";
-        // SAFETY: `name` is a valid NUL-terminated C string; the flags are
+        let size = libc::off_t::try_from(len).context("SharedRegion length exceeds off_t")?;
+        // SAFETY: the name is a valid NUL-terminated C string; the flags are
         // constants.
         let raw = unsafe {
             libc::memfd_create(
-                name.as_ptr(),
-                (libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) as libc::c_uint,
+                c"aether-shm".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
             )
         };
         if raw < 0 {
@@ -69,146 +81,122 @@ impl SharedRegion {
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
 
         // Size it once.
-        // SAFETY: `fd` is a valid memfd; `len` fits an off_t here.
-        if unsafe { libc::ftruncate(raw, len as libc::off_t) } != 0 {
+        // SAFETY: `fd` is a valid memfd.
+        if unsafe { libc::ftruncate(raw, size) } != 0 {
             bail!("ftruncate failed: {}", std::io::Error::last_os_error());
         }
 
         // Seal the size. Writes stay allowed (no F_SEAL_WRITE), so the
         // owner can still populate the cache; only resizing is forbidden.
-        let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
-        // SAFETY: `fd` allows sealing (MFD_ALLOW_SEALING) and has no
-        // outstanding writable mappings yet.
-        if unsafe { libc::fcntl(raw, libc::F_ADD_SEALS, seals) } != 0 {
-            bail!("F_ADD_SEALS failed: {}", std::io::Error::last_os_error());
-        }
+        add_seals(&fd, SIZE_SEALS)?;
 
-        let base = mmap_fd(raw, len, Mapping::Writable)?;
-        Ok(Self {
-            fd,
-            base,
+        let map = Mapping::new(
+            &fd,
             len,
-            writable: true,
-        })
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+        )?;
+        Ok(Self::with(fd, map))
     }
 
-    /// Map an existing shared region from a received memfd, read-only.
-    /// Takes ownership of `fd`.
-    ///
-    /// `len` is what the owner advertised alongside the fd; it is checked
-    /// against the object rather than trusted. The descriptor arrives over
-    /// a socket, so this is the edge where a shared region becomes a typed
-    /// value, and everything the mapping depends on is established here:
-    ///
-    /// - the object really is `len` bytes, so the mapping cannot run past
-    ///   its end;
-    /// - `F_SEAL_SHRINK` and `F_SEAL_GROW` are already set, so the owner
-    ///   cannot resize it afterwards and turn live reads into `SIGBUS`.
-    ///
-    /// Both are properties of the descriptor itself, which is why this
-    /// needs no `unsafe` obligation from the caller.
-    pub fn from_fd(fd: OwnedFd, len: usize) -> Result<Self> {
-        Self::attach(fd, len, libc::F_SEAL_SHRINK | libc::F_SEAL_GROW)
+    /// Read-only view of the bytes written so far.
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: the mapping is live and readable, and this region is its
+        // only writer, which needs `&mut self`.
+        unsafe { self.map.bytes() }
     }
 
-    /// Like [`from_fd`](Self::from_fd), but also require `F_SEAL_WRITE`:
-    /// the contents are final, so no holder of the descriptor — this
-    /// process included — can change the bytes the returned slice views.
-    pub fn from_sealed_fd(fd: OwnedFd, len: usize) -> Result<Self> {
-        Self::attach(
-            fd,
-            len,
-            libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE,
-        )
+    /// The bytes, to fill.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: the mapping is live and PROT_WRITE, and `&mut self` makes
+        // this its only view in the process. Peers' views are not slices.
+        unsafe { std::slice::from_raw_parts_mut(self.map.base.as_ptr(), self.map.len) }
     }
 
-    fn attach(fd: OwnedFd, len: usize, required: libc::c_int) -> Result<Self> {
-        let raw = fd.as_raw_fd();
-
-        // SAFETY: an all-zero `libc::stat` is a valid initial value; a
-        // successful fstat overwrites every field it defines.
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `raw` is a live descriptor owned by `fd`, and `st` is a
-        // valid out-pointer for the duration of the call.
-        let rc = unsafe { libc::fstat(raw, &mut st) };
-        if rc != 0 {
-            bail!(
-                "fstat on received memfd failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-        let actual_len = usize::try_from(st.st_size).unwrap_or(0);
-        if actual_len != len {
-            bail!("received memfd is {actual_len} bytes, owner advertised {len}");
-        }
-
-        // SAFETY: `raw` is a live descriptor; F_GET_SEALS takes no argument
-        // and returns the seal bits or -1.
-        let seals = unsafe { libc::fcntl(raw, libc::F_GET_SEALS) };
-        if seals < 0 {
-            bail!(
-                "received fd does not support seals, so it is not a memfd: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-        let size_seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
-        if seals & size_seals != size_seals {
-            bail!(
-                "received memfd is not size-sealed (seals {seals:#x}); the owner \
-                 could resize it under this mapping"
-            );
-        }
-        if seals & required != required {
-            bail!(
-                "received memfd is not write-sealed (seals {seals:#x}); any holder \
-                 of the descriptor could change the bytes under this mapping"
-            );
-        }
-
-        let mapping = if seals & libc::F_SEAL_WRITE != 0 {
-            Mapping::Frozen
-        } else {
-            Mapping::Live
-        };
-        let base = mmap_fd(raw, len, mapping)?;
-        Ok(Self {
-            fd,
-            base,
-            len,
-            writable: false,
-        })
-    }
-
-    /// Make the contents final: drop the creator's writable mapping, add
+    /// Make the contents final: drop the writable mapping, add
     /// `F_SEAL_WRITE`, and map the sealed contents read-only.
     ///
     /// The kernel refuses the seal while any shared mapping that could be
     /// made writable exists — a read-only `MAP_SHARED` view of an `O_RDWR`
     /// memfd included — so this runs with no mapping at all, before peers
     /// attach. That ordering is also what lets peers demand the seal
-    /// through [`from_sealed_fd`](Self::from_sealed_fd). The region is
-    /// consumed on failure.
-    pub fn seal_read_only(mut self) -> Result<Self> {
-        if !self.writable {
-            bail!("only the creating process can seal a region against writes");
-        }
-        let raw = self.fd.as_raw_fd();
-        // SAFETY: `base`/`len` is this region's own writable mapping, and
-        // `self` is consumed, so no slice into it can still be live.
-        unsafe { libc::munmap(self.base.cast::<libc::c_void>(), self.len) };
-        // Unmapped: `Drop` skips a null base if an early return follows.
-        self.base = std::ptr::null_mut();
-        self.writable = false;
-        // SAFETY: `raw` is this region's live memfd, created with
-        // MFD_ALLOW_SEALING; nothing maps it any more.
-        if unsafe { libc::fcntl(raw, libc::F_ADD_SEALS, libc::F_SEAL_WRITE) } != 0 {
+    /// through [`from_sealed_fd`](SharedRegion::from_sealed_fd). The region
+    /// is consumed on failure.
+    pub fn seal_read_only(self) -> Result<SharedRegion<Sealed>> {
+        let Self { fd, map, .. } = self;
+        let len = map.len;
+        drop(map);
+        add_seals(&fd, libc::F_SEAL_WRITE)?;
+        let map = Mapping::frozen(&fd, len)?;
+        Ok(SharedRegion::with(fd, map))
+    }
+}
+
+impl SharedRegion<Sealed> {
+    /// Map a received memfd whose contents are final. Takes ownership of
+    /// `fd`.
+    ///
+    /// `len` is what the owner advertised alongside the fd. The descriptor
+    /// arrives over a socket, so this is the edge where a shared region
+    /// becomes a typed value, and everything the mapping depends on is
+    /// established here from the object itself:
+    ///
+    /// - it really is `len` bytes, so the mapping cannot run past its end;
+    /// - `F_SEAL_SHRINK` and `F_SEAL_GROW` are set, so no one can resize it
+    ///   afterwards and turn reads into `SIGBUS`;
+    /// - `F_SEAL_WRITE` is set, so no holder of the descriptor — this
+    ///   process included — can change the bytes the slice views.
+    pub fn from_sealed_fd(fd: OwnedFd, len: usize) -> Result<Self> {
+        let seals = check_object(&fd, len)?;
+        if seals & libc::F_SEAL_WRITE == 0 {
             bail!(
-                "F_ADD_SEALS(F_SEAL_WRITE) failed: {}",
-                std::io::Error::last_os_error()
+                "received memfd is not write-sealed (seals {seals:#x}); any holder \
+                 of the descriptor could change the bytes under this mapping"
             );
         }
-        self.base = mmap_fd(raw, self.len, Mapping::Frozen)?;
-        Ok(self)
+        let map = Mapping::frozen(&fd, len)?;
+        Ok(Self::with(fd, map))
+    }
+
+    /// The shared bytes.
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: the mapping is live and readable, and the write seal means
+        // nothing can modify its pages.
+        unsafe { self.map.bytes() }
+    }
+}
+
+impl SharedRegion<Live> {
+    /// Map a received memfd its creator may still be writing, read-only.
+    /// Takes ownership of `fd`.
+    ///
+    /// The object's size and size seals are checked as in
+    /// [`from_sealed_fd`](SharedRegion::from_sealed_fd).
+    pub fn from_fd(fd: OwnedFd, len: usize) -> Result<Self> {
+        let seals = check_object(&fd, len)?;
+        let map = if seals & libc::F_SEAL_WRITE != 0 {
+            Mapping::frozen(&fd, len)?
+        } else {
+            Mapping::new(&fd, len, libc::PROT_READ, libc::MAP_SHARED)?
+        };
+        Ok(Self::with(fd, map))
+    }
+
+    /// Start of the region, readable for [`len`](Self::len) bytes while
+    /// `self` lives. Its bytes change under the reader, so read them
+    /// through atomics or a protocol such as a seqlock.
+    pub fn as_ptr(&self) -> *const u8 {
+        self.map.base.as_ptr()
+    }
+}
+
+impl<State> SharedRegion<State> {
+    fn with(fd: OwnedFd, map: Mapping) -> Self {
+        Self {
+            fd,
+            map,
+            _state: PhantomData,
+        }
     }
 
     /// The memfd for passing to peers over [`send_fd`].
@@ -218,75 +206,113 @@ impl SharedRegion {
 
     /// Region length in bytes.
     pub fn len(&self) -> usize {
-        self.len
+        self.map.len
     }
 
     /// Whether the region is empty (never true for a live region).
     pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Read-only view of the shared bytes.
-    pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `base..base+len` is our mapping of the memfd, valid for
-        // reads for the region's lifetime.
-        unsafe { std::slice::from_raw_parts(self.base, self.len) }
-    }
-
-    /// Mutable view of the shared bytes. `None` for an attached read-only
-    /// peer — only the creator may write.
-    pub fn as_mut_slice(&mut self) -> Option<&mut [u8]> {
-        if !self.writable {
-            return None;
-        }
-        // SAFETY: the creator mapped PROT_WRITE; `&mut self` gives
-        // exclusive access to this mapping (cross-process coordination is
-        // the seqlock's job, not this borrow's).
-        Some(unsafe { std::slice::from_raw_parts_mut(self.base, self.len) })
+        self.map.len == 0
     }
 }
 
-impl Drop for SharedRegion {
-    fn drop(&mut self) {
-        if self.base.is_null() {
-            return;
-        }
-        // SAFETY: `base`/`len` is our mapping; unmapping it doesn't affect
-        // peers' independent mappings of the same memfd. The fd closes via
-        // `OwnedFd`.
-        unsafe {
-            libc::munmap(self.base as *mut libc::c_void, self.len);
-        }
+/// Confirm a received descriptor is a size-sealed memfd of `len` bytes, and
+/// return its seals.
+fn check_object(fd: &OwnedFd, len: usize) -> Result<libc::c_int> {
+    let raw = fd.as_raw_fd();
+    // SAFETY: an all-zero `libc::stat` is a valid initial value; a
+    // successful fstat overwrites every field it defines.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `raw` is a live descriptor owned by `fd`, and `st` is a
+    // valid out-pointer for the duration of the call.
+    if unsafe { libc::fstat(raw, &mut st) } != 0 {
+        bail!(
+            "fstat on received memfd failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
+    let actual_len = usize::try_from(st.st_size).unwrap_or(0);
+    if actual_len != len {
+        bail!("received memfd is {actual_len} bytes, owner advertised {len}");
+    }
+
+    // SAFETY: `raw` is a live descriptor; F_GET_SEALS takes no argument
+    // and returns the seal bits or -1.
+    let seals = unsafe { libc::fcntl(raw, libc::F_GET_SEALS) };
+    if seals < 0 {
+        bail!(
+            "received fd does not support seals, so it is not a memfd: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    if seals & SIZE_SEALS != SIZE_SEALS {
+        bail!(
+            "received memfd is not size-sealed (seals {seals:#x}); the owner \
+             could resize it under this mapping"
+        );
+    }
+    Ok(seals)
 }
 
-/// How a region maps its memfd.
-#[derive(Clone, Copy)]
-enum Mapping {
-    /// The creator's writable view.
-    Writable,
-    /// A read-only view that sees the creator's later writes.
-    Live,
+fn add_seals(fd: &OwnedFd, seals: libc::c_int) -> Result<()> {
+    // SAFETY: `fd` is a live memfd; the argument is a constant seal mask.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+        bail!(
+            "F_ADD_SEALS({seals:#x}) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(())
+}
+
+/// One mapping of a memfd, unmapped on drop. Peers' mappings are their own.
+#[derive(Debug)]
+struct Mapping {
+    base: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: the mapping has no thread affinity, and shared access through it is
+// governed by the region state that owns it.
+unsafe impl Send for Mapping {}
+// SAFETY: see the Send impl above.
+unsafe impl Sync for Mapping {}
+
+impl Mapping {
+    fn new(fd: &OwnedFd, len: usize, prot: libc::c_int, flags: libc::c_int) -> Result<Self> {
+        // SAFETY: a fresh mapping of a live memfd the caller knows to be
+        // `len` bytes; nothing existing is replaced.
+        let base = unsafe { libc::mmap(std::ptr::null_mut(), len, prot, flags, fd.as_raw_fd(), 0) };
+        if base == libc::MAP_FAILED {
+            bail!("mmap failed: {}", std::io::Error::last_os_error());
+        }
+        let base = NonNull::new(base.cast()).context("mmap returned a null mapping")?;
+        Ok(Self { base, len })
+    }
+
     /// A read-only view of write-sealed contents. `MAP_PRIVATE` maps the
     /// same page-cache pages — nothing writes them, so none is ever copied —
     /// and, unlike `MAP_SHARED` of an `O_RDWR` descriptor, a write-sealed
     /// memfd accepts it on every kernel.
-    Frozen,
+    fn frozen(fd: &OwnedFd, len: usize) -> Result<Self> {
+        Self::new(fd, len, libc::PROT_READ, libc::MAP_PRIVATE)
+    }
+
+    /// # Safety
+    /// Nothing may write the mapped pages while the slice lives.
+    unsafe fn bytes(&self) -> &[u8] {
+        // SAFETY: the mapping is readable for `len` bytes until drop, and
+        // the caller rules out concurrent writes.
+        unsafe { std::slice::from_raw_parts(self.base.as_ptr(), self.len) }
+    }
 }
 
-fn mmap_fd(fd: RawFd, len: usize, mapping: Mapping) -> Result<*mut u8> {
-    let (prot, flags) = match mapping {
-        Mapping::Writable => (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED),
-        Mapping::Live => (libc::PROT_READ, libc::MAP_SHARED),
-        Mapping::Frozen => (libc::PROT_READ, libc::MAP_PRIVATE),
-    };
-    // SAFETY: `fd` is a valid memfd of at least `len` bytes; every mode
-    // maps its page cache, so all mappings see the same pages.
-    let base = unsafe { libc::mmap(std::ptr::null_mut(), len, prot, flags, fd, 0) };
-    if base == libc::MAP_FAILED {
-        bail!("mmap failed: {}", std::io::Error::last_os_error());
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: `base`/`len` is exactly the mapping made in `new`.
+        unsafe {
+            libc::munmap(self.base.as_ptr().cast(), self.len);
+        }
     }
-    Ok(base as *mut u8)
 }
 
 /// Send a file descriptor over a Unix socket via a `SCM_RIGHTS` control
@@ -468,6 +494,15 @@ pub fn socket_pair() -> Result<(OwnedFd, OwnedFd)> {
 mod tests {
     use super::*;
 
+    /// One byte of a live region, with no write to it in progress.
+    fn read_live(peer: &SharedRegion<Live>, at: usize) -> u8 {
+        assert!(at < peer.len());
+        // SAFETY: in bounds of the live mapping.
+        let byte = unsafe { peer.as_ptr().add(at) };
+        // SAFETY: readable, and volatile because another mapping writes it.
+        unsafe { byte.read_volatile() }
+    }
+
     #[test]
     fn size_is_sealed_against_resize() {
         let region = SharedRegion::create(8192).unwrap();
@@ -486,7 +521,7 @@ mod tests {
     fn two_mappings_of_one_memfd_alias() {
         let mut owner = SharedRegion::create(4096).unwrap();
         // Write a pattern through the owner mapping.
-        for (i, b) in owner.as_mut_slice().unwrap().iter_mut().enumerate() {
+        for (i, b) in owner.as_mut_slice().iter_mut().enumerate() {
             *b = (i % 251) as u8;
         }
 
@@ -498,10 +533,12 @@ mod tests {
         let dup = unsafe { OwnedFd::from_raw_fd(raw_dup) };
         let peer = SharedRegion::from_fd(dup, 4096).unwrap();
 
-        assert_eq!(peer.as_slice(), owner.as_slice(), "peer sees owner writes");
+        for (i, &b) in owner.as_slice().iter().enumerate() {
+            assert_eq!(read_live(&peer, i), b, "peer sees owner writes");
+        }
         // A later owner write is visible to the peer with no copy.
-        owner.as_mut_slice().unwrap()[0] = 0xAB;
-        assert_eq!(peer.as_slice()[0], 0xAB, "live aliasing");
+        owner.as_mut_slice()[0] = 0xAB;
+        assert_eq!(read_live(&peer, 0), 0xAB, "live aliasing");
     }
 
     /// The advertised length is peer-supplied, so it is checked against
@@ -556,7 +593,7 @@ mod tests {
     #[test]
     fn sealed_region_refuses_every_write_path() {
         let mut owner = SharedRegion::create(4096).unwrap();
-        owner.as_mut_slice().unwrap().fill(0x42);
+        owner.as_mut_slice().fill(0x42);
         let owner = owner.seal_read_only().unwrap();
         assert!(owner.as_slice().iter().all(|&b| b == 0x42));
 
@@ -585,10 +622,6 @@ mod tests {
         let peer =
             SharedRegion::from_sealed_fd(unsafe { OwnedFd::from_raw_fd(raw_dup) }, 4096).unwrap();
         assert_eq!(peer.as_slice(), owner.as_slice());
-        assert!(
-            owner.seal_read_only().is_err(),
-            "only a writable region seals"
-        );
     }
 
     #[test]
@@ -661,19 +694,17 @@ mod tests {
 
         let mut owner = SharedRegion::create(8192).unwrap();
         let payload: Vec<u8> = (0..8192).map(|i| (i * 7 % 253) as u8).collect();
-        owner.as_mut_slice().unwrap().copy_from_slice(&payload);
+        owner.as_mut_slice().copy_from_slice(&payload);
 
         send_fd(a.as_raw_fd(), owner.raw_fd()).unwrap();
         let received = recv_fd(b.as_raw_fd()).unwrap();
         let peer = SharedRegion::from_fd(received, 8192).unwrap();
 
-        assert_eq!(peer.as_slice(), &payload[..], "received mapping matches");
-
-        // Peer is read-only.
-        // SAFETY: from_fd maps PROT_READ; we only assert the API contract.
-        // (No write attempted — that would SIGSEGV, which is the point.)
+        for (i, &b) in payload.iter().enumerate() {
+            assert_eq!(read_live(&peer, i), b, "byte {i} of the received mapping");
+        }
         // Owner mutation still propagates to the peer.
-        owner.as_mut_slice().unwrap()[100] = 0x5A;
-        assert_eq!(peer.as_slice()[100], 0x5A);
+        owner.as_mut_slice()[100] = 0x5A;
+        assert_eq!(read_live(&peer, 100), 0x5A);
     }
 }

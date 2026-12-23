@@ -9,11 +9,13 @@ method, and constructor is compared with the one the runtime reports.
 from __future__ import annotations
 
 import ast
+import asyncio
 import inspect
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 import aethergraph._core as core
@@ -81,3 +83,21 @@ def test_stub_parameter_names_match_runtime(name: str, runtime: Any, stub: list[
     if actual is None:
         pytest.skip(f"{name} publishes no signature")
     assert stub == actual, f"{name}: stub declares {stub}, runtime takes {actual}"
+
+
+def test_async_methods_are_declared_as_the_futures_they_return(tmp_path: Path) -> None:
+    """`create_task(store.get(0))` type-checks only against a coroutine, and
+    fails on the Future the call really returns."""
+    tree = ast.parse(STUB.read_text())
+    assert not [n.name for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef)]
+
+    path = tmp_path / "f.bin"
+    core.save_features(path, np.ones((2, 2), dtype=np.float32))
+
+    async def returned() -> list[Any]:
+        loading = core.AsyncFeatureStore.load(path)
+        reading = (await loading).get(0)
+        await reading
+        return [loading, reading]
+
+    assert all(isinstance(f, asyncio.Future) for f in asyncio.run(returned()))

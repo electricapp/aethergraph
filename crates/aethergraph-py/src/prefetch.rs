@@ -1,22 +1,30 @@
-//! PyO3 bindings for the prefetching sampler.
+//! PyO3 bindings for the prefetching loaders.
 
-use aethergraph_core::Graph;
-use aethergraph_core::{NeighborLoader, PrefetchError};
-use numpy::{PyArray1, PyArray2, PyArrayMethods};
+use aethergraph_core::metrics::PrefetchSummary;
+use aethergraph_core::{
+    BuildError, LoadedBatch, Loader, LoaderOptions, PrefetchError, PrefetchWork, SubmitError,
+};
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1};
+use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
 
+use crate::compute;
 use crate::error::sampling_error;
 use crate::graph::PyCsrGraph;
-use crate::sampler::{PreparedSubgraph, PySampledSubgraph, PySamplingConfig};
+use crate::sampler::{
+    PreparedSubgraph, PySampledSubgraph, PySamplingConfig, config_error, extract_timed_seeds,
+};
 
 /// Return type of [`PyNeighborLoader::next_with_features`].
 ///
 /// `Some((subgraph, Some(features)))` — both subgraph and features available.
 /// `Some((subgraph, None))` — loader has no feature column attached.
-/// `None` — the loader was shut down / drained and there are no more batches.
+/// `None` — the loader was shut down.
 pub type NextWithFeaturesResult<'py> =
     Option<(PySampledSubgraph, Option<Bound<'py, PyArray2<f32>>>)>;
 
@@ -25,58 +33,84 @@ pub type NextWithFeaturesResult<'py> =
 pub type NextBatchResult<'py> =
     Option<(usize, PySampledSubgraph, Option<Bound<'py, PyArray2<f32>>>)>;
 
-/// Maps a core [`PrefetchError`] onto the closest Python exception type.
-///
-/// - `Timeout` → `TimeoutError` carrying the waited duration; the worker may
-///   just be slow, so the caller may retry the call.
-/// - `WorkerExited` → `RuntimeError` including the captured panic/error
-///   message when one is available.
-/// - `FeatureLoad` → `RuntimeError` naming the batch whose features failed.
-pub(crate) fn prefetch_error_to_py(err: PrefetchError) -> PyErr {
-    match err {
-        PrefetchError::Timeout { waited } => pyo3::exceptions::PyTimeoutError::new_err(format!(
-            "prefetch timed out after {waited:?}; the worker may be slow or deadlocked \
-             — the call may be retried"
-        )),
-        PrefetchError::WorkerExited {
-            message: Some(message),
-        } => {
-            pyo3::exceptions::PyRuntimeError::new_err(format!("prefetch worker exited: {message}"))
-        }
-        PrefetchError::WorkerExited { message: None } => {
-            pyo3::exceptions::PyRuntimeError::new_err("prefetch worker exited unexpectedly")
-        }
-        PrefetchError::FeatureLoad { batch_idx, source } => {
-            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "feature load failed for batch {batch_idx}: {source:#}"
-            ))
+/// How often a blocked call looks for a pending Python signal.
+const SIGNAL_POLL: Duration = Duration::from_millis(100);
+
+/// Parse Python's pool sizing, where 0 sampler threads means 1.
+pub fn loader_options(prefetch_depth: usize, sampler_threads: usize) -> PyResult<LoaderOptions> {
+    Ok(LoaderOptions {
+        prefetch_depth: NonZeroUsize::new(prefetch_depth)
+            .ok_or_else(|| PyValueError::new_err("prefetch_depth must be >= 1, got 0"))?,
+        sampler_threads: NonZeroUsize::new(sampler_threads).unwrap_or(NonZeroUsize::MIN),
+    })
+}
+
+/// A config the graph or file cannot satisfy is a `ValueError`; anything else
+/// is `other`.
+pub fn build_error(e: BuildError, other: impl FnOnce(String) -> PyErr) -> PyErr {
+    match e {
+        BuildError::Config(e) => config_error(e),
+        BuildError::Unsupported(_)
+        | BuildError::UnknownSeedType { .. }
+        | BuildError::FeatureRows { .. } => PyValueError::new_err(e.to_string()),
+        BuildError::Features(_) | BuildError::Graph(_) | BuildError::Spawn(_) => {
+            other(e.to_string())
         }
     }
 }
 
-/// Python wrapper for PrefetchStats.
-///
-/// Snapshot of the loader's atomic counters at the moment `.stats()` was
-/// called. The Rust [`PrefetchStats`] keeps the live atomic state; we copy
-/// it out so callers see a stable view.
+fn prefetch_error(e: PrefetchError) -> PyErr {
+    PyRuntimeError::new_err(e.to_string())
+}
+
+fn submit_error(e: SubmitError) -> PyErr {
+    sampling_error(format!("Submit failed: {e}"))
+}
+
+/// Queue a batch, waiting for room with the GIL released and handling
+/// signals meanwhile.
+pub fn submit<S: Send, F: Send>(
+    py: Python<'_>,
+    loader: &Loader<S, F>,
+    work: PrefetchWork,
+) -> PyResult<()> {
+    let mut pending = Some(work);
+    while let Some(work) = pending {
+        pending = py
+            .detach(|| loader.submit_within(work, SIGNAL_POLL))
+            .map_err(submit_error)?;
+        if pending.is_some() {
+            py.check_signals()?;
+        }
+    }
+    Ok(())
+}
+
+/// Take the next batch, waiting with the GIL released and handling signals
+/// meanwhile. `None` once the loader is shut down.
+pub fn next<S: Send, F: Send>(
+    py: Python<'_>,
+    loader: &Loader<S, F>,
+) -> PyResult<Option<LoadedBatch<S, F>>> {
+    loop {
+        match py.detach(|| loader.next_within(SIGNAL_POLL)) {
+            Ok(Poll::Ready(batch)) => return Ok(batch),
+            Ok(Poll::Pending) => py.check_signals()?,
+            Err(e) => return Err(prefetch_error(e)),
+        }
+    }
+}
+
+/// Snapshot of a loader's counters at the moment `.stats()` was called.
 #[pyclass(name = "PrefetchStats", frozen)]
 pub struct PyPrefetchStats {
-    pub(crate) hits: u64,
-    pub(crate) misses: u64,
-    pub(crate) total: u64,
-    pub(crate) sample_time_ns: u64,
-    pub(crate) feature_load_time_ns: u64,
+    pub(crate) inner: PrefetchSummary,
 }
 
 impl PyPrefetchStats {
     pub(crate) fn snapshot(stats: &aethergraph_core::PrefetchStats) -> Self {
-        use std::sync::atomic::Ordering::Relaxed;
         Self {
-            hits: stats.hits.load(Relaxed),
-            misses: stats.misses.load(Relaxed),
-            total: stats.total.load(Relaxed),
-            sample_time_ns: stats.sample_time_ns.load(Relaxed),
-            feature_load_time_ns: stats.feature_load_time_ns.load(Relaxed),
+            inner: stats.into(),
         }
     }
 }
@@ -86,93 +120,88 @@ impl PyPrefetchStats {
     /// Number of batches delivered without waiting.
     #[getter]
     fn hits(&self) -> u64 {
-        self.hits
+        self.inner.hits
     }
 
     /// Number of batches the consumer had to wait for.
     #[getter]
     fn misses(&self) -> u64 {
-        self.misses
+        self.inner.misses
     }
 
     /// Total batches delivered.
     #[getter]
     fn total(&self) -> u64 {
-        self.total
+        self.inner.total()
     }
 
     /// Hit rate (0.0 to 1.0).
     #[getter]
     fn hit_rate(&self) -> f64 {
-        if self.total == 0 {
-            1.0
-        } else {
-            self.hits as f64 / self.total as f64
-        }
+        self.inner.hit_rate()
     }
 
-    /// Cumulative nanoseconds the prefetch worker spent sampling.
+    /// Cumulative nanoseconds the prefetch workers spent sampling.
     #[getter]
     fn sample_time_ns(&self) -> u64 {
-        self.sample_time_ns
+        self.inner.sample_time_ns
     }
 
-    /// Cumulative nanoseconds the prefetch worker spent loading features.
+    /// Cumulative nanoseconds the prefetch workers spent loading features.
     #[getter]
     fn feature_load_time_ns(&self) -> u64 {
-        self.feature_load_time_ns
+        self.inner.feature_load_time_ns
     }
 
     fn __repr__(&self) -> String {
         format!(
             "PrefetchStats(hits={}, misses={}, hit_rate={:.1}%)",
-            self.hits,
-            self.misses,
+            self.inner.hits,
+            self.inner.misses,
             self.hit_rate() * 100.0
         )
     }
 
     fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let dict = PyDict::new(py);
-        dict.set_item("hits", self.hits)?;
-        dict.set_item("misses", self.misses)?;
-        dict.set_item("total", self.total)?;
+        dict.set_item("hits", self.hits())?;
+        dict.set_item("misses", self.misses())?;
+        dict.set_item("total", self.total())?;
         dict.set_item("hit_rate", self.hit_rate())?;
-        dict.set_item("sample_time_ns", self.sample_time_ns)?;
-        dict.set_item("feature_load_time_ns", self.feature_load_time_ns)?;
+        dict.set_item("sample_time_ns", self.sample_time_ns())?;
+        dict.set_item("feature_load_time_ns", self.feature_load_time_ns())?;
         Ok(dict.into())
     }
 }
 
-/// Converts a delivered subgraph for Python. Touches no Python state, so
-/// callers run it with the GIL released and only wrap the result after.
-fn prepare(subgraph: aethergraph_core::SampledSubgraph) -> PyResult<PreparedSubgraph> {
-    PreparedSubgraph::new(subgraph).map_err(sampling_error)
+/// The loader behind a [`PyNeighborLoader`], by where features land.
+enum Backend {
+    Host(Loader<PreparedSubgraph>),
+    /// Features land in VRAM over RDMA.
+    #[cfg(all(target_os = "linux", feature = "gpudirect"))]
+    Gpu(Loader<PreparedSubgraph, aether_stream::rdma::gather::OwnedGpuFeatures>),
 }
 
-/// Reshape a flat feature vector into `(num_nodes, feature_dim)` without a copy.
-fn features_array(
-    py: Python<'_>,
-    features: Vec<f32>,
-    num_nodes: usize,
-    feature_dim: usize,
-) -> PyResult<Bound<'_, PyArray2<f32>>> {
-    PyArray1::from_vec(py, features)
-        .reshape([num_nodes, feature_dim])
-        .map_err(|e| sampling_error(format!("Failed to reshape features: {e}")))
+/// Evaluate `$body` with `$loader` bound to whichever loader `$backend` holds.
+macro_rules! with_loader {
+    ($backend:expr, $loader:ident => $body:expr) => {
+        match &$backend {
+            Backend::Host($loader) => $body,
+            #[cfg(all(target_os = "linux", feature = "gpudirect"))]
+            Backend::Gpu($loader) => $body,
+        }
+    };
 }
 
 /// Prefetching neighbor sampler for pipelined GNN training.
 ///
-/// Spawns a dedicated thread that samples batches ahead of time,
-/// ensuring the training loop never waits for the sampler.
-///
-/// On Linux with NVMe storage, uses io_uring with SQPOLL for
-/// zero-syscall I/O. Can also load features alongside sampling.
+/// A pool of Rust threads samples batches ahead of time — and reads their
+/// features, when the loader has any — so the training loop finds them
+/// ready. Batches come back in submission order, whatever the pool size.
 ///
 /// Every method is safe to call from any thread at any time: `shutdown()`
 /// (or leaving a `with` block) from one thread wakes others blocked in
-/// `submit()` or `next()`.
+/// `submit()` or `next()`. Blocked calls respond to Ctrl-C.
 ///
 /// Args:
 ///     graph: Graph to sample from
@@ -196,24 +225,16 @@ fn features_array(
 ///     ...     train(subgraph, features)
 #[pyclass(name = "NeighborLoader", frozen)]
 pub struct PyNeighborLoader {
-    inner: NeighborLoader,
-    // Keep graph alive for the lifetime of the sampler
-    _graph: Arc<Graph>,
-    // Feature dimension (if loading features)
+    backend: Backend,
+    /// Width of the feature rows this loader reads, if it reads any.
     feature_dim: Option<usize>,
-    // RDMA feature gather (gpudirect path); gathers need exclusive access.
-    #[cfg(all(target_os = "linux", feature = "gpudirect"))]
-    rdma_gather: Option<parking_lot::Mutex<aether_stream::rdma::gather::RdmaFeatureGather>>,
 }
 
-impl PyNeighborLoader {
-    fn wrap(inner: NeighborLoader, graph: Arc<Graph>) -> Self {
+impl From<Loader<PreparedSubgraph>> for PyNeighborLoader {
+    fn from(loader: Loader<PreparedSubgraph>) -> Self {
         Self {
-            feature_dim: inner.feature_dim(),
-            inner,
-            _graph: graph,
-            #[cfg(all(target_os = "linux", feature = "gpudirect"))]
-            rdma_gather: None,
+            feature_dim: loader.feature_dim(),
+            backend: Backend::Host(loader),
         }
     }
 }
@@ -224,85 +245,87 @@ impl PyNeighborLoader {
     ///
     /// Args:
     ///     graph: Graph to sample from
-    ///     config: SamplingConfig for sampling parameters. With
-    ///         `disjoint=True` every result carries its `batch` vector.
+    ///     config: SamplingConfig for sampling parameters
     ///     prefetch_depth: Number of batches to prefetch ahead (default: 2)
     ///     sampler_threads: Sampler worker threads pulling from the shared
-    ///         work queue (default: 1). With a config seed, results come
-    ///         back in submission order; without one, as workers finish.
+    ///         work queue (default: 1)
+    ///
+    /// Raises:
+    ///     ValueError: `prefetch_depth` is 0, or the graph lacks the weights
+    ///         or timestamps the config needs.
     #[new]
     #[pyo3(signature = (graph, config, prefetch_depth=2, sampler_threads=1))]
     fn new(
+        py: Python<'_>,
         graph: &PyCsrGraph,
         config: &PySamplingConfig,
         prefetch_depth: usize,
         sampler_threads: usize,
     ) -> PyResult<Self> {
-        // Share the same graph backing across Python and prefetch threads.
-        let graph_arc = graph.inner_arc();
-
-        let inner = NeighborLoader::new(
-            graph_arc.clone(),
-            config.inner().clone(),
-            prefetch_depth,
-            sampler_threads,
-        )
-        .map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "Failed to create NeighborLoader: {e}"
-            ))
+        let (graph, config) = (graph.inner_arc(), config.inner().clone());
+        let options = loader_options(prefetch_depth, sampler_threads)?;
+        let loader = compute(py, || Loader::new(graph, config, options)).map_err(|e| {
+            build_error(e, |e| {
+                PyRuntimeError::new_err(format!("Failed to create NeighborLoader: {e}"))
+            })
         })?;
-
-        Ok(Self::wrap(inner, graph_arc))
+        Ok(loader.into())
     }
 
     /// Create a prefetching sampler that also loads features.
     ///
-    /// After sampling the subgraph, the pipeline also loads features for
-    /// all nodes. On Linux, uses io_uring for parallel reads.
+    /// The workers read each batch's feature rows after sampling it: through
+    /// io_uring for a file larger than half of memory (Linux), from the mapped
+    /// file otherwise.
     ///
     /// Args:
     ///     graph: Graph to sample from
     ///     config: SamplingConfig for sampling parameters
-    ///     feature_path: Path to feature file (AETHFEAT format)
+    ///     feature_path: Path to feature file (AETHFEAT format), one row per
+    ///         graph node
     ///     prefetch_depth: Number of batches to prefetch ahead (default: 2)
-    ///     sampler_threads: Sampler worker threads feeding the feature
-    ///         loader (default: 1)
+    ///     sampler_threads: Sampler worker threads (default: 1); one more
+    ///         runs so that sampling overlaps feature reads
     ///
     /// Returns:
     ///     NeighborLoader configured to load features
+    ///
+    /// Raises:
+    ///     ValueError: As for `NeighborLoader()`, or the file's row count is
+    ///         not the graph's node count.
+    ///     SamplingError: The feature file cannot be loaded.
     #[staticmethod]
     #[pyo3(signature = (graph, config, feature_path, prefetch_depth=2, sampler_threads=1))]
     fn with_features(
+        py: Python<'_>,
         graph: &PyCsrGraph,
         config: &PySamplingConfig,
         feature_path: PathBuf,
         prefetch_depth: usize,
         sampler_threads: usize,
     ) -> PyResult<Self> {
-        let graph_arc = graph.inner_arc();
-
-        let inner = NeighborLoader::with_features(
-            graph_arc.clone(),
-            config.inner().clone(),
-            &feature_path,
-            prefetch_depth,
-            sampler_threads,
-        )
-        .map_err(|e| sampling_error(format!("Failed to create prefetcher with features: {e}")))?;
-
-        Ok(Self::wrap(inner, graph_arc))
+        let (graph, config) = (graph.inner_arc(), config.inner().clone());
+        let options = loader_options(prefetch_depth, sampler_threads)?;
+        let loader = compute(py, || {
+            Loader::with_features(graph, config, &feature_path, options)
+        })
+        .map_err(|e| {
+            build_error(e, |e| {
+                sampling_error(format!("Failed to create prefetcher with features: {e}"))
+            })
+        })?;
+        Ok(loader.into())
     }
 
     /// Create a prefetching sampler for NVMe-backed graphs (Linux only).
     ///
-    /// Uses io_uring with SQPOLL for graph topology reads: the header and
-    /// offsets are read and validated here, and each batch reads only the
-    /// neighbor entries it samples. Ideal for graphs that don't fit in RAM.
+    /// Uses io_uring for graph topology reads: the header and offsets are
+    /// read and validated here, and each batch reads only the neighbor
+    /// entries it samples. Ideal for graphs that don't fit in RAM.
     ///
-    /// The io_uring path supports plain uniform sampling only: configs that
-    /// set weighted, temporal_strategy, disjoint, deterministic, max_degree,
-    /// or a non-default subgraph_type are rejected.
+    /// The file holds only topology, so configs that set weighted,
+    /// temporal_strategy, disjoint, or subgraph_type="induced" are rejected.
+    /// A given seed draws the same subgraphs as an in-memory loader.
     ///
     /// Args:
     ///     graph_path: Path to binary graph file (AETHGRAPH format)
@@ -313,9 +336,8 @@ impl PyNeighborLoader {
     ///     NeighborLoader that reads graph topology via io_uring
     ///
     /// Raises:
-    ///     OSError: If not on Linux, io_uring is unavailable, the graph file
-    ///         is invalid, or the config sets an option the io_uring path
-    ///         does not support
+    ///     OSError: Not on Linux, or the graph file is invalid
+    ///     ValueError: The config sets an option this path does not support
     ///
     /// Example:
     ///     >>> # Linux only - for TB-scale graphs
@@ -326,74 +348,75 @@ impl PyNeighborLoader {
     ///     ...     subgraph = prefetcher.next()  # Graph edges read via io_uring!
     #[staticmethod]
     #[pyo3(signature = (graph_path, config, prefetch_depth=2))]
-    #[cfg(target_os = "linux")]
     fn new_nvme(
         py: Python<'_>,
         graph_path: PathBuf,
         config: &PySamplingConfig,
         prefetch_depth: usize,
     ) -> PyResult<Self> {
-        let config = config.inner().clone();
-        // Reading the offsets array can take a while on a large graph.
-        let inner = py
-            .detach(|| NeighborLoader::new_nvme(&graph_path, config, prefetch_depth))
-            .map_err(|e| {
-                pyo3::exceptions::PyOSError::new_err(format!("Failed to open NVMe graph: {e}"))
-            })?;
-
-        // Placeholder: the topology is file-backed.
-        Ok(Self::wrap(inner, Arc::new(Graph::empty())))
+        nvme::open(py, graph_path, config, None, prefetch_depth)
     }
 
-    /// Create a prefetching sampler for NVMe-backed graphs (Linux only).
+    /// `new_nvme()`, with features from an AETHFEAT file (Linux only).
     ///
-    /// This method is only available on Linux with io_uring support.
-    /// On other platforms, raises OSError.
+    /// Args:
+    ///     graph_path: Path to binary graph file (AETHGRAPH format)
+    ///     config: SamplingConfig for sampling parameters
+    ///     feature_path: Path to feature file, one row per graph node
+    ///     prefetch_depth: Number of batches to prefetch ahead (default: 2)
+    ///
+    /// Raises:
+    ///     OSError: Not on Linux, or a file is invalid
+    ///     ValueError: As for `new_nvme()`, or the feature file's row count
+    ///         is not the graph's node count
     #[staticmethod]
-    #[pyo3(signature = (graph_path, config, prefetch_depth=2))]
-    #[cfg(not(target_os = "linux"))]
-    #[allow(unused_variables)]
-    fn new_nvme(
+    #[pyo3(signature = (graph_path, config, feature_path, prefetch_depth=2))]
+    fn with_features_nvme(
+        py: Python<'_>,
         graph_path: PathBuf,
         config: &PySamplingConfig,
+        feature_path: PathBuf,
         prefetch_depth: usize,
     ) -> PyResult<Self> {
-        Err(pyo3::exceptions::PyOSError::new_err(
-            "NVMe graph sampling requires Linux with io_uring support. \
-             On macOS/Windows, use in-memory graphs with NeighborLoader() instead.",
-        ))
+        nvme::open(py, graph_path, config, Some(feature_path), prefetch_depth)
     }
 
     /// Submit a batch to be sampled.
     ///
     /// `batch_idx` is caller bookkeeping: it comes back with the result from
     /// `next_batch()`, and any value is accepted, repeats and gaps included.
-    /// With a config seed, results come back in submission order — so one
-    /// loader serves any number of epochs — and without one, in completion
-    /// order across the worker pool.
+    /// Results come back in submission order, so one loader serves any
+    /// number of epochs.
     ///
     /// Blocks (with the GIL released) when the pipeline is full, until the
     /// consumer drains a result — so interleave `submit()` with `next()`, or
     /// submit from a separate thread. A `shutdown()` from another thread
-    /// unblocks it.
+    /// unblocks it, as does Ctrl-C.
     ///
     /// Args:
     ///     batch_idx: Caller-chosen index for this batch, echoed back on the
     ///         result for bookkeeping.
     ///     seeds: Seed node IDs (numpy uint32, numpy int64, or `list[int]`),
     ///         each below `num_nodes`.
+    ///     input_times: Per-seed time bounds (float64, one per seed) under
+    ///         temporal sampling; None leaves every seed unbounded.
     ///
     /// Raises:
-    ///     SamplingError: A seed is out of range, or the loader was shut
-    ///         down or a worker failed.
-    fn submit(&self, py: Python<'_>, batch_idx: usize, seeds: &Bound<'_, PyAny>) -> PyResult<()> {
-        let seeds = crate::error::extract_seed_batch(seeds, self.inner.num_nodes())?;
-
-        // The bounded work channel blocks when the pipeline is full; release
-        // the GIL so the consumer thread can drain. No Python object is
-        // touched inside.
-        py.detach(|| self.inner.submit(batch_idx, seeds))
-            .map_err(|e| sampling_error(format!("Submit failed: {e}")))
+    ///     SamplingError: A seed is out of range, `input_times` does not fit
+    ///         the seeds or the config, or the loader was shut down or a
+    ///         worker failed.
+    #[pyo3(signature = (batch_idx, seeds, input_times=None))]
+    fn submit(
+        &self,
+        py: Python<'_>,
+        batch_idx: usize,
+        seeds: &Bound<'_, PyAny>,
+        input_times: Option<PyReadonlyArray1<'_, f64>>,
+    ) -> PyResult<()> {
+        with_loader!(self.backend, loader => {
+            let seeds = extract_timed_seeds(seeds, input_times, loader.num_nodes())?;
+            submit(py, loader, PrefetchWork { batch_idx, seeds })
+        })
     }
 
     /// Submit all batches for an epoch, indexed from 0.
@@ -406,35 +429,24 @@ impl PyNeighborLoader {
     ///     batches: List of seed arrays, one per batch
     fn submit_epoch(&self, py: Python<'_>, batches: Vec<Bound<'_, PyAny>>) -> PyResult<()> {
         for (idx, seeds) in batches.iter().enumerate() {
-            self.submit(py, idx, seeds)?;
+            self.submit(py, idx, seeds, None)?;
         }
         Ok(())
     }
 
-    /// Get the next sampled subgraph (blocking).
+    /// Get the next sampled subgraph, waiting for it as long as the workers
+    /// live.
     ///
     /// Returns:
     ///     SampledSubgraph: The next prefetched subgraph
-    ///     None: Only after `shutdown()` — the pipeline was drained and no
-    ///         more batches will arrive
+    ///     None: Only after `shutdown()`
     ///
     /// Raises:
-    ///     TimeoutError: No result arrived within the wait window; the worker
-    ///         may just be slow, so the call may be retried.
     ///     RuntimeError: A prefetch worker failed.
     fn next(&self, py: Python<'_>) -> PyResult<Option<PySampledSubgraph>> {
-        // The blocking recv can stall while the worker samples, and the
-        // widening is O(N + E); both run with the GIL released. No Python
-        // object is touched inside.
-        py.detach(|| {
-            self.inner
-                .next()
-                .map_err(prefetch_error_to_py)?
-                .map(prepare)
-                .transpose()
-        })?
-        .map(|prepared| PySampledSubgraph::from_prepared(py, prepared))
-        .transpose()
+        with_loader!(self.backend, loader => next(py, loader)?.map(|b| b.subgraph))
+            .map(|prepared| PySampledSubgraph::from_prepared(py, prepared))
+            .transpose()
     }
 
     /// Try to get the next subgraph without blocking.
@@ -446,13 +458,10 @@ impl PyNeighborLoader {
     /// Raises:
     ///     RuntimeError: A prefetch worker failed.
     fn try_next(&self, py: Python<'_>) -> PyResult<Option<PySampledSubgraph>> {
-        py.detach(|| {
-            self.inner
-                .try_next()
-                .map_err(prefetch_error_to_py)?
-                .map(prepare)
-                .transpose()
-        })?
+        with_loader!(self.backend, loader => py
+            .detach(|| loader.try_next_batch())
+            .map_err(prefetch_error)?
+            .map(|b| b.subgraph))
         .map(|prepared| PySampledSubgraph::from_prepared(py, prepared))
         .transpose()
     }
@@ -465,12 +474,9 @@ impl PyNeighborLoader {
     /// Returns:
     ///     tuple: (SampledSubgraph, features) where features is a 2D numpy array
     ///            of shape (num_nodes, feature_dim), or None if no features loaded
-    ///     None: Only after `shutdown()` — the pipeline was drained and no
-    ///         more batches will arrive
+    ///     None: Only after `shutdown()`
     ///
     /// Raises:
-    ///     TimeoutError: No result arrived within the wait window; the call
-    ///         may be retried.
     ///     RuntimeError: A prefetch worker failed, or loading this batch's
     ///         features failed.
     fn next_with_features<'py>(&self, py: Python<'py>) -> PyResult<NextWithFeaturesResult<'py>> {
@@ -487,35 +493,38 @@ impl PyNeighborLoader {
     ///     None: Only after `shutdown()`
     ///
     /// Raises:
-    ///     TimeoutError: No result arrived within the wait window; the call
-    ///         may be retried.
-    ///     RuntimeError: A prefetch worker failed, or loading this batch's
-    ///         features failed.
+    ///     RuntimeError: A prefetch worker failed, loading this batch's
+    ///         features failed, or features go to a GPU (`next_batch_gpu()`).
     fn next_batch<'py>(&self, py: Python<'py>) -> PyResult<NextBatchResult<'py>> {
-        // The blocking recv and the O(N + E) widening run with the GIL
-        // released; the numpy outputs only wrap the buffers afterward.
-        let Some((batch_idx, prepared, features, num_nodes)) = py.detach(|| {
-            let Some(batch) = self.inner.next_batch().map_err(prefetch_error_to_py)? else {
-                return Ok(None);
-            };
-            let num_nodes = batch.subgraph.nodes.len();
-            let prepared = prepare(batch.subgraph)?;
-            PyResult::Ok(Some((batch.batch_idx, prepared, batch.features, num_nodes)))
-        })?
-        else {
+        // Irrefutable in builds without the RDMA backend.
+        #[allow(irrefutable_let_patterns)]
+        let Backend::Host(loader) = &self.backend else {
+            return Err(PyRuntimeError::new_err(
+                "this loader's features are in VRAM; use next_batch_gpu()",
+            ));
+        };
+        let Some(batch) = next(py, loader)? else {
             return Ok(None);
         };
-        let subgraph = PySampledSubgraph::from_prepared(py, prepared)?;
-        let features = match (features, self.feature_dim) {
-            (Some(features), Some(dim)) => Some(features_array(py, features, num_nodes, dim)?),
-            _ => None,
-        };
-        Ok(Some((batch_idx, subgraph, features)))
+        let num_nodes = batch.subgraph.num_nodes();
+        let features = batch
+            .features
+            .zip(self.feature_dim)
+            .map(|(rows, dim)| {
+                PyArray1::from_vec(py, rows)
+                    .reshape([num_nodes, dim])
+                    .map_err(|e| sampling_error(format!("Failed to reshape features: {e}")))
+            })
+            .transpose()?;
+        let subgraph = PySampledSubgraph::from_prepared(py, batch.subgraph)?;
+        Ok(Some((batch.batch_idx, subgraph, features)))
     }
 
     /// Create a prefetcher that gathers features via GPUDirect RDMA.
     ///
-    /// Features land directly in VRAM — never touch CPU.
+    /// The workers land each batch's features directly in VRAM — never
+    /// touching the CPU — ahead of the consumer, so up to `prefetch_depth`
+    /// batches of features plus one per worker occupy VRAM at a time.
     /// Use `next_batch_gpu()` to get DLPack capsules that
     /// `torch.from_dlpack()` converts to CUDA tensors (zero-copy).
     ///
@@ -524,7 +533,8 @@ impl PyNeighborLoader {
     ///     config: SamplingConfig for sampling parameters
     ///     server_addr: RDMA control plane address ("host:port")
     ///     gpu_id: CUDA device ordinal (default: 0)
-    ///     max_batch_nodes: Upper bound on nodes per subgraph (default: 65536)
+    ///     max_batch_nodes: Expected nodes per subgraph (default: 65536); a
+    ///         larger batch grows the buffers once
     ///     prefetch_depth: Number of batches to prefetch ahead (default: 2)
     ///     gid_index: Local GID-table index for RoCEv2 (default: 1, the
     ///         typical IPv4-mapped GID on Linux; verify with `show_gids`)
@@ -534,6 +544,7 @@ impl PyNeighborLoader {
     #[cfg(all(target_os = "linux", feature = "gpudirect"))]
     #[allow(clippy::too_many_arguments)]
     fn with_rdma_features(
+        py: Python<'_>,
         graph: &PyCsrGraph,
         config: &PySamplingConfig,
         server_addr: &str,
@@ -543,107 +554,97 @@ impl PyNeighborLoader {
         gid_index: u8,
         sampler_threads: usize,
     ) -> PyResult<Self> {
-        let graph_arc = graph.inner_arc();
-
-        let inner = NeighborLoader::new(
-            graph_arc.clone(),
-            config.inner().clone(),
-            prefetch_depth,
-            sampler_threads,
-        )
-        .map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "Failed to create NeighborLoader: {e}"
-            ))
-        })?;
-
-        let rdma = aether_stream::rdma::gather::RdmaFeatureGather::connect(
+        let features = crate::rdma::PyRdmaFeatures::connect(
+            py,
             server_addr,
             gpu_id,
             max_batch_nodes,
             gid_index,
+        )?;
+        Self::with_rdma(
+            py,
+            graph,
+            config,
+            &features,
+            prefetch_depth,
+            sampler_threads,
         )
-        .map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "Failed to connect RDMA feature gather: {e}"
-            ))
-        })?;
+    }
 
-        let feature_dim = Some(rdma.feature_dim());
-
+    /// Create a prefetcher that gathers features over an open
+    /// `RdmaFeatures` connection.
+    ///
+    /// One connection serves any number of loaders, one after another or at
+    /// once, over any graph its table covers.
+    ///
+    /// Args:
+    ///     graph: Graph to sample from
+    ///     config: SamplingConfig for sampling parameters
+    ///     features: The connection to gather over
+    ///     prefetch_depth: Number of batches to prefetch ahead (default: 2)
+    ///     sampler_threads: Sampler threads feeding the pipeline (default: 1)
+    ///
+    /// Raises:
+    ///     ValueError: As for `NeighborLoader()`, or the feature table lacks
+    ///         rows for some of the graph's nodes.
+    #[staticmethod]
+    #[pyo3(signature = (graph, config, features, prefetch_depth=2, sampler_threads=1))]
+    #[cfg(all(target_os = "linux", feature = "gpudirect"))]
+    fn with_rdma(
+        py: Python<'_>,
+        graph: &PyCsrGraph,
+        config: &PySamplingConfig,
+        features: &crate::rdma::PyRdmaFeatures,
+        prefetch_depth: usize,
+        sampler_threads: usize,
+    ) -> PyResult<Self> {
+        let (graph, config) = (graph.inner_arc(), config.inner().clone());
+        let options = loader_options(prefetch_depth, sampler_threads)?;
+        let gather = features.gather_for(py, graph.num_nodes())?;
+        let loader =
+            compute(py, || Loader::with_gather(graph, config, options, gather)).map_err(|e| {
+                build_error(e, |e| {
+                    PyRuntimeError::new_err(format!("Failed to create NeighborLoader: {e}"))
+                })
+            })?;
         Ok(Self {
-            inner,
-            _graph: graph_arc,
-            feature_dim,
-            rdma_gather: Some(parking_lot::Mutex::new(rdma)),
+            backend: Backend::Gpu(loader),
+            feature_dim: Some(features.feature_dim()),
         })
     }
 
     /// Get the next batch with GPU features (RDMA path, blocking).
     ///
-    /// Samples a subgraph, then gathers features via RDMA directly into VRAM.
     /// Returns (batch_idx, SampledSubgraph, PyCapsule) where the capsule is a
     /// DLPack managed tensor owning its VRAM — the buffer stays valid for the
     /// consuming tensor's whole lifetime, independent of later gathers or the
     /// loader itself. Use `torch.from_dlpack(capsule)` in Python.
     ///
-    /// Returns None only after `shutdown()` — the pipeline was drained and no
-    /// more batches will arrive.
+    /// Returns None only after `shutdown()`.
     ///
     /// Raises:
-    ///     TimeoutError: No result arrived within the wait window; the call
-    ///         may be retried.
     ///     RuntimeError: A prefetch worker failed, or the RDMA gather failed.
     #[cfg(all(target_os = "linux", feature = "gpudirect"))]
     fn next_batch_gpu(
         &self,
         py: Python<'_>,
     ) -> PyResult<Option<(usize, PySampledSubgraph, Py<PyAny>)>> {
-        let rdma = self.rdma_gather.as_ref().ok_or_else(|| {
-            sampling_error("Not an RDMA-enabled loader. Use with_rdma_features().")
-        })?;
-
-        // Both the blocking recv and the RDMA gather can stall; run them with
-        // the GIL released. No Python object is touched inside the closure —
-        // it works purely on Rust data and hands back the subgraph plus the
-        // owned GPU feature buffer.
-        type GpuBatch = (
-            usize,
-            PreparedSubgraph,
-            aether_stream::rdma::gather::OwnedGpuFeatures,
-        );
-        let result = py.detach(|| -> PyResult<Option<GpuBatch>> {
-            let Some((batch_idx, subgraph)) = self
-                .inner
-                .next_batch()
-                .map_err(prefetch_error_to_py)?
-                .map(|b| (b.batch_idx, b.subgraph))
-            else {
-                return Ok(None);
-            };
-
-            // Gather features via RDMA into VRAM (~20μs). `subgraph.nodes` is
-            // already `Vec<u32>`; we hand a `&[u32]` straight to RDMA.
-            let gpu_features = rdma
-                .lock()
-                .gather(&subgraph.nodes)
-                .map_err(|e| sampling_error(format!("RDMA gather failed: {e}")))?;
-
-            Ok(Some((batch_idx, prepare(subgraph)?, gpu_features)))
-        })?;
-
-        let Some((batch_idx, prepared, gpu_features)) = result else {
+        let Backend::Gpu(loader) = &self.backend else {
+            return Err(sampling_error(
+                "Not an RDMA-enabled loader. Use with_rdma_features().",
+            ));
+        };
+        let Some(batch) = next(py, loader)? else {
             return Ok(None);
         };
-
-        let py_subgraph = PySampledSubgraph::from_prepared(py, prepared)?;
-
-        // DLPack capsule for zero-copy transfer to PyTorch. The capsule takes
-        // ownership of the gathered buffer, so the tensor's VRAM lives until
-        // its consumer drops it.
-        let capsule = crate::dlpack::create_dlpack_capsule(py, gpu_features)?;
-
-        Ok(Some((batch_idx, py_subgraph, capsule)))
+        let features = batch
+            .features
+            .ok_or_else(|| sampling_error("the RDMA gather returned no features"))?;
+        let subgraph = PySampledSubgraph::from_prepared(py, batch.subgraph)?;
+        // The capsule takes ownership of the gathered buffer, so the
+        // tensor's VRAM lives until its consumer drops it.
+        let capsule = crate::dlpack::create_dlpack_capsule(py, features)?;
+        Ok(Some((batch.batch_idx, subgraph, capsule)))
     }
 
     /// Get feature dimension (if loading features).
@@ -661,7 +662,7 @@ impl PyNeighborLoader {
     /// Node count of the sampled graph; seeds must lie below it.
     #[getter]
     fn num_nodes(&self) -> usize {
-        self.inner.num_nodes()
+        with_loader!(self.backend, loader => loader.num_nodes())
     }
 
     /// Get current prefetch statistics.
@@ -669,13 +670,13 @@ impl PyNeighborLoader {
     /// Returns:
     ///     PrefetchStats: Statistics about hit rate, misses, etc.
     fn stats(&self) -> PyPrefetchStats {
-        PyPrefetchStats::snapshot(self.inner.stats())
+        with_loader!(self.backend, loader => PyPrefetchStats::snapshot(loader.stats()))
     }
 
     /// Get the prefetch depth.
     #[getter]
     fn prefetch_depth(&self) -> usize {
-        self.inner.prefetch_depth()
+        with_loader!(self.backend, loader => loader.prefetch_depth())
     }
 
     /// Shut the pipeline down and join its threads.
@@ -684,17 +685,16 @@ impl PyNeighborLoader {
     /// `submit()` or `next()` return promptly. Called automatically when the
     /// object is garbage collected.
     fn shutdown(&self, py: Python<'_>) {
-        py.detach(|| self.inner.shutdown());
+        with_loader!(self.backend, loader => py.detach(|| loader.shutdown()));
     }
 
     fn __repr__(&self) -> String {
-        // `__repr__` is called on every `print()` and inside debuggers, so we
-        // skip live stats here to keep it allocation-cheap. Call `.stats()`
-        // explicitly to inspect hit rates.
+        // Called on every `print()` and inside debuggers, so live stats stay
+        // out of it.
         format!(
             "NeighborLoader(prefetch_depth={}, has_features={})",
-            self.inner.prefetch_depth(),
-            self.feature_dim.is_some()
+            self.prefetch_depth(),
+            self.has_features()
         )
     }
 
@@ -710,5 +710,48 @@ impl PyNeighborLoader {
         _exc_tb: Option<&Bound<'_, PyAny>>,
     ) {
         self.shutdown(py);
+    }
+}
+
+mod nvme {
+    use super::{PathBuf, PyNeighborLoader, PyOSError, PyResult, PySamplingConfig, Python};
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn open(
+        py: Python<'_>,
+        graph_path: PathBuf,
+        config: &PySamplingConfig,
+        feature_path: Option<PathBuf>,
+        prefetch_depth: usize,
+    ) -> PyResult<PyNeighborLoader> {
+        use aethergraph_core::Loader;
+
+        let config = config.inner().clone();
+        let options = super::loader_options(prefetch_depth, 1)?;
+        // Reading the offsets array can take a while on a large graph.
+        crate::compute(py, || match feature_path {
+            None => Loader::new_nvme(&graph_path, config, options),
+            Some(features) => Loader::with_features_nvme(&graph_path, config, features, options),
+        })
+        .map(PyNeighborLoader::from)
+        .map_err(|e| {
+            super::build_error(e, |e| {
+                PyOSError::new_err(format!("Failed to open NVMe graph: {e}"))
+            })
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn open(
+        _py: Python<'_>,
+        _graph_path: PathBuf,
+        _config: &PySamplingConfig,
+        _feature_path: Option<PathBuf>,
+        _prefetch_depth: usize,
+    ) -> PyResult<PyNeighborLoader> {
+        Err(PyOSError::new_err(
+            "NVMe graph sampling requires Linux with io_uring support. \
+             On macOS/Windows, use in-memory graphs with NeighborLoader() instead.",
+        ))
     }
 }

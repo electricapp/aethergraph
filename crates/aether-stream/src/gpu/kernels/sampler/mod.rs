@@ -1,9 +1,8 @@
 //! K5.2 warp-cooperative neighbor sampling.
 //!
-//! One warp owns one seed. Algorithm R (`fanout <= 32`) streams neighbors
-//! through a shared 32-wide `ld.global.cs` window; reservoir state stays in
-//! registers with `__ballot_sync` replacement. Bit-parity vs
-//! [`aethergraph_core::reservoir_sample`] holds for that path.
+//! One warp owns one seed. Algorithm R (`fanout <= 32`) settles 128 draws a
+//! pass and reads only the neighbors that win a slot; its output is
+//! bit-identical to [`aethergraph_core::reservoir_sample`].
 //!
 //! Larger fanouts use with-replacement Philox draws (not Algorithm R) — do
 //! not diff those outputs against `reservoir_sample`.
@@ -15,9 +14,7 @@
 //!
 //! TODO(HARDWARE): C-tree arena walker + NeighborSampler parity on-box.
 
-use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
-};
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, CudaView, PushKernelArg};
 use std::sync::Arc;
 
 pub(super) const KERNEL_SRC: &str = concat!(
@@ -90,13 +87,16 @@ impl DeviceCsr {
     }
 }
 
-/// Output of one sample: `rows * fanout` neighbor IDs, row-major, plus one
-/// count per row. Slots past a row's count hold [`SAMPLE_PAD`].
+/// Reusable output of [`WarpSampler::sample`]: `fanout` neighbor IDs per
+/// seed, row-major, plus one count per seed. Slots past a row's count hold
+/// [`SAMPLE_PAD`].
 pub struct SampleBatch {
     neighbors: CudaSlice<u32>,
     counts: CudaSlice<u32>,
-    rows: usize,
+    capacity: usize,
     fanout: usize,
+    /// Rows the last sample wrote; the rest of the buffers is stale.
+    rows: usize,
 }
 
 impl SampleBatch {
@@ -116,25 +116,33 @@ impl SampleBatch {
         Ok(Self {
             neighbors: stream.alloc_zeros(slots)?,
             counts: stream.alloc_zeros(rows)?,
-            rows,
+            capacity: rows,
             fanout,
+            rows: 0,
         })
     }
 
-    /// Sampled neighbor IDs, `rows * fanout`, row-major.
-    pub fn neighbors(&self) -> &CudaSlice<u32> {
-        &self.neighbors
+    /// The last sample's neighbor IDs, `rows() * fanout()`, row-major.
+    pub fn neighbors(&self) -> CudaView<'_, u32> {
+        self.neighbors.slice(0..self.rows * self.fanout)
     }
 
-    /// Samples written per row; the rest of the row is [`SAMPLE_PAD`].
-    pub fn counts(&self) -> &CudaSlice<u32> {
-        &self.counts
+    /// Samples written per row of the last sample; the rest of the row is
+    /// [`SAMPLE_PAD`].
+    pub fn counts(&self) -> CudaView<'_, u32> {
+        self.counts.slice(0..self.rows)
     }
 
-    /// Seed capacity.
+    /// Seeds in the last sample.
     #[must_use]
     pub fn rows(&self) -> usize {
         self.rows
+    }
+
+    /// Seeds a sample can take.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.capacity
     }
 
     /// Samples per row.
@@ -166,10 +174,9 @@ impl WarpSampler {
         ctx: &Arc<CudaContext>,
         stream: &Arc<CudaStream>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let module = ctx.load_module(super::compile_for_device(ctx, KERNEL_SRC)?)?;
         Ok(Self {
             stream: stream.clone(),
-            func: module.load_function(KERNEL_NAME)?,
+            func: super::load_unit(ctx, KERNEL_SRC)?.load_function(KERNEL_NAME)?,
         })
     }
 
@@ -186,25 +193,21 @@ impl WarpSampler {
         req: SampleRequest,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let node_count = seeds.len();
+        if node_count > out.capacity {
+            return Err(format!(
+                "{node_count} seeds exceed the batch's {} rows",
+                out.capacity
+            )
+            .into());
+        }
+        // Nothing is valid until the launch below is queued.
+        out.rows = 0;
         if node_count == 0 {
             return Ok(());
-        }
-        if node_count > out.rows {
-            return Err(format!("{node_count} seeds exceed the batch's {} rows", out.rows).into());
         }
         let node_count_i32 = i32::try_from(node_count)?;
         let fanout_i32 = i32::try_from(out.fanout)?;
         let (seed, layer) = (req.seed, req.layer);
-        // One warp per seed; the kernel grid-strides past the cap.
-        let threads = 256u32;
-        let blocks = u32::try_from(node_count.div_ceil((threads / 32) as usize))
-            .unwrap_or(u32::MAX)
-            .clamp(1, MAX_SAMPLE_BLOCKS);
-        let cfg = LaunchConfig {
-            grid_dim: (blocks, 1, 1),
-            block_dim: (threads, 1, 1),
-            shared_mem_bytes: 0,
-        };
         // SAFETY: argument order matches the kernel. `csr` is a validated
         // CSR, so every in-graph row's range lies inside its neighbors; the
         // kernel skips seeds >= num_nodes; `out` holds `node_count` rows of
@@ -222,8 +225,9 @@ impl WarpSampler {
                 .arg(&fanout_i32)
                 .arg(&seed)
                 .arg(&layer)
-                .launch(cfg)?;
+                .launch(super::warp_per_row(node_count, MAX_SAMPLE_BLOCKS))?;
         }
+        out.rows = node_count;
         Ok(())
     }
 }

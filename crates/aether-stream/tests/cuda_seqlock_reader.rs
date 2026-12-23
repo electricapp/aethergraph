@@ -2,13 +2,21 @@
 
 #![cfg(all(target_os = "linux", feature = "gpudirect"))]
 
-use aether_stream::gpu::seqlock_reader::SeqlockSnapshotReader;
+use aether_stream::gpu::kernels::SeqlockSnapshotReader;
 use cudarc::driver::{CudaContext, CudaSlice};
 
 const FEATURE_DIM: usize = 3;
 const FEAT: usize = aethergraph_core::FEATURE_SLOT_HEAD_BYTES;
 const TAIL_OFFSET: usize = aethergraph_core::feature_slot_tail_offset(FEATURE_DIM);
 const SLOT_SIZE: usize = aethergraph_core::feature_slot_stride(FEATURE_DIM);
+
+/// The stamp the table's writer leaves for `version` of `features`.
+fn stamp(version: u64, features: &[f32]) -> u64 {
+    let sum = aethergraph_core::feature_payload_sum(features.chunks(2).map(|p| {
+        u64::from(p[0].to_bits()) | p.get(1).map_or(0, |hi| u64::from(hi.to_bits()) << 32)
+    }));
+    aethergraph_core::feature_stamp(version, sum)
+}
 
 fn slot(head: u64, features: [f32; FEATURE_DIM], tail: u64) -> [u8; SLOT_SIZE] {
     let mut bytes = [0; SLOT_SIZE];
@@ -24,7 +32,12 @@ fn slot(head: u64, features: [f32; FEATURE_DIM], tail: u64) -> [u8; SLOT_SIZE] {
 fn snapshot_reader_marks_only_even_stable_slots_valid() {
     let ctx = CudaContext::new(0).expect("CUDA init");
     let stream = ctx.default_stream();
-    let host = [slot(2, [1., 2., 3.], 2), slot(3, [4., 5., 6.], 3)];
+    let (a, b) = ([1., 2., 3.], [4., 5., 6.]);
+    let host = [
+        slot(2, a, stamp(2, &a)),
+        slot(3, b, stamp(2, &b)),
+        slot(4, b, stamp(4, &a)),
+    ];
     let mut staging: CudaSlice<u8> = stream.alloc_zeros(SLOT_SIZE * host.len()).expect("VRAM");
     stream
         .memcpy_htod(&host.concat(), &mut staging)
@@ -35,12 +48,12 @@ fn snapshot_reader_marks_only_even_stable_slots_valid() {
     reader.snapshot(&staging, host.len()).expect("launch");
     stream.synchronize().expect("snapshot completion");
 
-    let mut valid = [0_i32; 2];
+    let mut valid = [0_i32; 3];
     stream
         .memcpy_dtoh(reader.valid_mask(), &mut valid)
         .expect("mask D2H");
-    assert_eq!(valid, [1, 0]);
-    let mut output = [0_f32; FEATURE_DIM * 2];
+    assert_eq!(valid, [1, 0, 0]);
+    let mut output = [0_f32; FEATURE_DIM * 3];
     stream
         .memcpy_dtoh(reader.output(), &mut output)
         .expect("output D2H");
@@ -49,7 +62,7 @@ fn snapshot_reader_marks_only_even_stable_slots_valid() {
 
 /// A writer republishing one slot under the reader must never get a row
 /// accepted whose payload mixes two generations. Generation `g` writes head
-/// `2g - 1`, a payload of all `g`, then tail and head `2g` — the table
+/// `2g - 1`, a payload of all `g`, then the stamp and head `2g` — the table
 /// writer's order — as separate copies on one stream.
 #[test]
 fn snapshot_reader_never_accepts_a_torn_row() {
@@ -77,7 +90,7 @@ fn snapshot_reader_never_accepts_a_torn_row() {
     for lane in 0..DIM {
         first[FEAT + lane * 4..FEAT + 4 + lane * 4].copy_from_slice(&1f32.to_le_bytes());
     }
-    first[TAIL..TAIL + 8].copy_from_slice(&2u64.to_le_bytes());
+    first[TAIL..TAIL + 8].copy_from_slice(&stamp(2, &[1f32; DIM]).to_le_bytes());
     reader_stream.memcpy_htod(&first, &mut slot).expect("H2D");
     reader_stream.synchronize().expect("publish generation 1");
 
@@ -94,6 +107,7 @@ fn snapshot_reader_never_accepts_a_torn_row() {
                 let odd = [2 * generation - 1];
                 let payload = vec![generation as f32; DIM];
                 let even = [2 * generation];
+                let tail = [stamp(2 * generation, &payload)];
                 // SAFETY: this and the next three copies land inside the
                 // live slot allocation; pageable sources are staged before
                 // the call returns.
@@ -101,7 +115,7 @@ fn snapshot_reader_never_accepts_a_torn_row() {
                 // SAFETY: as above.
                 unsafe { memcpy_htod_async(base + FEAT as u64, &payload, cu) }.expect("payload");
                 // SAFETY: as above.
-                unsafe { memcpy_htod_async(base + TAIL as u64, &even, cu) }.expect("tail");
+                unsafe { memcpy_htod_async(base + TAIL as u64, &tail, cu) }.expect("tail");
                 // SAFETY: as above.
                 unsafe { memcpy_htod_async(base, &even, cu) }.expect("head even");
             }

@@ -10,11 +10,6 @@ pub const AF_XDP: i32 = 44;
 pub const SOL_XDP: i32 = 283;
 
 // --- setsockopt / getsockopt option names ---
-// Verified against /usr/include/linux/if_xdp.h on rdma-core / Ubuntu 24.04.
-// The previous values here had every option swapped — XDP_UMEM_REG was set
-// to 1 (= XDP_MMAP_OFFSETS), so setsockopt(REG) actually requested mmap
-// offsets and kernel returned ENOPROTOOPT, which masked the bug because
-// nothing exercised the data path.
 
 /// Get mmap offsets for all rings.
 pub const XDP_MMAP_OFFSETS: i32 = 1;
@@ -59,6 +54,10 @@ pub const XDP_COPY: u16 = 1 << 1;
 /// Zero-copy mode.
 pub const XDP_ZEROCOPY: u16 = 1 << 2;
 
+/// Let the driver go idle and raise [`XDP_RING_NEED_WAKEUP`]. The kernel
+/// never sets that flag on a socket bound without this one.
+pub const XDP_USE_NEED_WAKEUP: u16 = 1 << 3;
+
 // --- Ring flags (in each ring's `flags` field) ---
 
 /// Set by the kernel in a ring's `flags` field when the driver needs a
@@ -66,9 +65,3 @@ pub const XDP_ZEROCOPY: u16 = 1 << 2;
 /// draining FILL/TX once caught up). When observed, the userspace side must
 /// issue `recvfrom`/`sendto` to kick the driver, or the ring livelocks.
 pub const XDP_RING_NEED_WAKEUP: u32 = 1 << 0;
-
-// --- Descriptor flags ---
-
-/// Frame size for standard UMEM frames.
-pub const XDP_FRAME_SIZE_2K: u32 = 2048;
-pub const XDP_FRAME_SIZE_4K: u32 = 4096;

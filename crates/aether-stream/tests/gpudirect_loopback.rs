@@ -121,15 +121,14 @@ fn gpudirect_rdma_read_byte_for_byte_match() {
         }
     }
 
-    client.gather(&node_ids).expect("gather");
+    let output = client.gather(&node_ids).expect("gather");
 
     // Copy the compacted output back to host and compare byte-for-byte.
-    let validator = client.validator();
-    let output = validator.output();
     let mut host_out = vec![0.0f32; BATCH * FEATURE_DIM];
-    validator
+    client
+        .validator()
         .stream()
-        .memcpy_dtoh(output, &mut host_out)
+        .memcpy_dtoh(&output, &mut host_out)
         .expect("D2H output readback");
 
     for (i, &n) in node_ids.iter().enumerate() {
@@ -160,8 +159,8 @@ fn gather_streams_past_qp_send_queue_depth() {
         return;
     }
 
-    // A batch beyond the QP send-queue depth (4096 WRs): each snapshot round
-    // must stream through in more than one post/drain window.
+    // A batch beyond the QP send-queue depth (4096 WRs) must stream through
+    // it.
     const NODE_COUNT: usize = 6000;
     const FEATURE_DIM: usize = 16;
     const BATCH: usize = NODE_COUNT;
@@ -215,14 +214,13 @@ fn gather_streams_past_qp_send_queue_depth() {
         .expect("RdmaFeatureClient::connect");
 
     let node_ids: Vec<u32> = (0..NODE_COUNT as u32).collect();
-    client.gather(&node_ids).expect("gather");
+    let output = client.gather(&node_ids).expect("gather");
 
-    let validator = client.validator();
-    let output = validator.output();
     let mut host_out = vec![0.0f32; BATCH * FEATURE_DIM];
-    validator
+    client
+        .validator()
         .stream()
-        .memcpy_dtoh(output, &mut host_out)
+        .memcpy_dtoh(&output, &mut host_out)
         .expect("D2H output readback");
 
     for (i, &n) in node_ids.iter().enumerate() {

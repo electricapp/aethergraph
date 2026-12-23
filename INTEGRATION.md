@@ -112,16 +112,16 @@ loader = NeighborLoader(graph, num_neighbors=[15, 10], batch_size=128)
 
 ### I/O Pipeline
 
-| Optimization            | Description                                          |
-| ----------------------- | ---------------------------------------------------- |
-| **Memory-Mapped Graph** | Zero-copy graph loading                              |
-| **Compressed graphs**   | Elias-Fano offsets + StreamVByte edges, 2-4x smaller |
-| **io_uring (Linux)**    | Async feature loading, thread-owned rings, SQPOLL    |
-| **NVMe passthrough**    | Block-layer bypass over `/dev/ng*` (Linux)           |
-| **Half-precision**      | f16/bf16 payloads, SIMD upcast on read               |
-| **Shared features**     | One mapped copy of the matrix per host (Linux)       |
-| **Prefetch Thread**     | Overlaps sampling with training                      |
-| **Bounded Queue**       | Backpressure prevents memory blow-up                 |
+| Optimization            | Description                                       |
+| ----------------------- | ------------------------------------------------- |
+| **Memory-Mapped Graph** | Zero-copy graph loading                           |
+| **Compressed graphs**   | Elias-Fano offsets + StreamVByte edges at rest    |
+| **io_uring (Linux)**    | Async feature loading, thread-owned rings, SQPOLL |
+| **NVMe passthrough**    | Block-layer bypass over `/dev/ng*` (Linux)        |
+| **Half-precision**      | f16/bf16 payloads, SIMD upcast on read            |
+| **Shared features**     | One mapped copy of the matrix per host (Linux)    |
+| **Prefetch Thread**     | Overlaps sampling with training                   |
+| **Bounded Queue**       | Backpressure prevents memory blow-up              |
 
 ### Data path
 

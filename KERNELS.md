@@ -60,9 +60,9 @@ precise about why.** A megakernel earns its complexity when overhead swamps the
 work it wraps — a per-op transformer decode stack issues hundreds of launches
 against tens of microseconds of arithmetic, so deleting the launches is the
 whole optimization. AetherGraph's device sequence is one kernel per batch
-against a ~240 µs batch, and K5.0 already captured it. The overhead ratio is
-~1.01, not ~27. Sizing K5.1 against launch cost would be optimizing a bubble
-that is not there.
+against a ~240 µs batch, and K5.0 can replay it. The overhead ratio is ~1.01,
+not ~27. Sizing K5.1 against launch cost would be optimizing a bubble that is
+not there.
 
 Two things _do_ justify it, and they are what it should be built against:
 
@@ -81,7 +81,7 @@ Two things _do_ justify it, and they are what it should be built against:
 
 What exists today is a correctness scaffold, not that kernel:
 `kernels/persistent/persistent.cu` runs one CTA (`blockIdx.x != 0` returns) with
-three warps whose queue operations all happen on `lane == 0`. It is the right
+three warps, of which only FETCH works with more than one lane. It is the right
 shape for reasoning about forward progress and the wrong shape for bandwidth.
 The version worth building partitions roles by cluster rank across the whole
 device, uses arrival barriers rather than polled flags, and carries a heartbeat
@@ -104,10 +104,10 @@ offsets out, no round trip.
 
 ### K5.3 PTX seqlock reader
 
-The feature table's head/tail seqlock read from device code with correct
-acquire/release semantics (`ld.acquire.sys`). Lets a kernel snapshot a
-live-updating feature table without host mediation, matching the guarantee the
-host-side reader already provides.
+The feature table's seqlock read from device code with correct acquire/release
+semantics (`ld.acquire.sys`). Lets a kernel snapshot a live-updating feature
+table without host mediation, matching the guarantee the host-side reader
+already provides.
 
 `.acquire` is PTX ISA 6.0, so this unit is the one that sets `NVRTC_ARCH_FLOOR`.
 A volatile load would compile anywhere and is not an acquire load, so the unit
@@ -134,8 +134,8 @@ travels to VRAM compressed and expands there — the PCIe link carries the
 compressed bytes, not the expanded ones. Blackwell's hardware decompression
 engine is the vendor path for LZ-family formats.
 
-Pairs directly with the succinct codecs already used for the version-2
-compressed graph file.
+Pairs directly with the succinct codecs already used for the compressed graph
+file.
 
 **Those codecs compress the wrong half of the batch.** Split a batch's bytes
 into a term that is roughly constant and a term that scales with batch size.
@@ -315,14 +315,14 @@ layer. Like the rest of K4 they need a rooted Linux VM and nothing else.
 
 ## Layout
 
-| Layer                  | Path                                                                                                                                                                                                |
-| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Tier A CUDA kernels    | [`crates/aether-stream/src/gpu/kernels/`](crates/aether-stream/src/gpu/kernels/) (`validate`, `seqlock`, `sampler`, `decompress`, `quant`, `persistent`, `tma`, `ibgda`, `coherent` + `common.cuh`) |
-| GPU infra (non-kernel) | [`crates/aether-stream/src/gpu/`](crates/aether-stream/src/gpu/) (`buffer`, `pool`, `uvm`, `vmm`, `ipc`, `gdrcopy`)                                                                                 |
-| Tier B device paths    | [`crates/aethergraph-core/src/internal/device/`](crates/aethergraph-core/src/internal/device/) + [`modules/aether_p2pdma/`](modules/aether_p2pdma/) + [`modules/aether_dpa/`](modules/aether_dpa/)  |
-| CUDA harness           | [`crates/aether-stream/tests/kernels/`](crates/aether-stream/tests/kernels/), [`benches/kernels/`](crates/aether-stream/benches/kernels/)                                                           |
-| herd7 litmus (K5.3)    | [`crates/aether-stream/litmus/k5_3/`](crates/aether-stream/litmus/k5_3/)                                                                                                                            |
-| Grind entrypoint       | [`scripts/kernels-verify.sh`](scripts/kernels-verify.sh)                                                                                                                                            |
+| Layer                  | Path                                                                                                                                                                                                        |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tier A CUDA kernels    | [`crates/aether-stream/src/gpu/kernels/`](crates/aether-stream/src/gpu/kernels/) (`validate`, `seqlock`, `sampler`, `decompress`, `quant`, `rows`, `persistent`, `tma`, `ibgda`, `coherent` + `common.cuh`) |
+| GPU infra (non-kernel) | [`crates/aether-stream/src/gpu/`](crates/aether-stream/src/gpu/) (`buffer`, `pool`, `staging`, `uvm`, `vmm`, `ipc`, `gdrcopy`)                                                                              |
+| Tier B device paths    | [`crates/aethergraph-core/src/internal/device/`](crates/aethergraph-core/src/internal/device/) + [`modules/aether_p2pdma/`](modules/aether_p2pdma/) + [`modules/aether_dpa/`](modules/aether_dpa/)          |
+| CUDA harness           | [`crates/aether-stream/tests/kernels/`](crates/aether-stream/tests/kernels/), [`benches/kernels/`](crates/aether-stream/benches/kernels/)                                                                   |
+| herd7 litmus (K5.3)    | [`crates/aether-stream/litmus/k5_3/`](crates/aether-stream/litmus/k5_3/)                                                                                                                                    |
+| Grind entrypoint       | [`scripts/kernels-verify.sh`](scripts/kernels-verify.sh)                                                                                                                                                    |
 
 CUDA units compile via NVRTC `include_str!` under the `gpudirect` feature — no
 nvcc fatbin step in `build.rs`, so the toolkit is never a build dependency and
@@ -332,18 +332,19 @@ each unit is compiled for the compute capability of the device that will run it
 The cost is that `cargo` never reads a `.cu` file, so three gates stand in for
 it, none of which needs a GPU:
 
-| Gate                         | Needs      | Catches                             |
-| ---------------------------- | ---------- | ----------------------------------- |
-| `scripts/cu-syntax-check.sh` | clang only | C++ syntax and types                |
-| `nvrtc_compiles_every_unit`  | `libnvrtc` | CUDA semantics, arch-gated builtins |
-| `ptxas_assembles_every_unit` | `ptxas`    | the inline PTX bodies               |
+| Gate                         | Needs      | Catches                                                                |
+| ---------------------------- | ---------- | ---------------------------------------------------------------------- |
+| `scripts/cu-syntax-check.sh` | clang only | C++ syntax and types; wrong answers, by running each kernel on the CPU |
+| `nvrtc_compiles_every_unit`  | `libnvrtc` | CUDA semantics, arch-gated builtins                                    |
+| `ptxas_assembles_every_unit` | `ptxas`    | the inline PTX bodies                                                  |
 
 The third is not redundant. NVRTC copies `asm volatile` bodies into its output
 verbatim and never assembles them, and cudarc only ever asks it for PTX — so a
 typo'd mnemonic clears both earlier gates and first appears as
 `CUDA_ERROR_INVALID_PTX` when the driver JITs the module on the rig. `ptxas` is
-that assembler, minus the rig. None of the three says anything about whether a
-kernel computes the right answer.
+that assembler, minus the rig. The CPU run compares each kernel with a
+sequential version of it, a thread per GPU thread. Memory ordering, forward
+progress across blocks, and speed still need a GPU.
 
 ---
 
@@ -352,7 +353,7 @@ kernel computes the right answer.
 On any box, before touching a `.cu` file:
 
 ```bash
-scripts/cu-syntax-check.sh   # clang parses every unit; no CUDA, no GPU
+scripts/cu-syntax-check.sh   # parses every unit and runs it on the CPU; no CUDA, no GPU
 ```
 
 On a CUDA box (Tier A):
@@ -380,18 +381,19 @@ isn't — but that a wedged NVMe controller or a silently-dropped WQE emits no
 signal. The strategy is therefore to **shrink the surface that needs hardware to
 be observed**, until only a few hundred bytes of it remain.
 
-| Technique                       | Applies to               | Effect                                                       |
-| ------------------------------- | ------------------------ | ------------------------------------------------------------ |
-| CPU reference model + diff test | K5.2, K5.5, K1.x codecs  | Bit-exact oracle; Philox keying makes the sampler comparable |
-| Pure-logic command builders     | K1.1 NVMe SQE, K2.1 WQE  | Struct layout unit-tests on any machine against the spec     |
-| clang nvptx parse               | every `.cu` unit         | Syntax + types with no CUDA toolkit; `cu-syntax-check.sh`    |
-| NVRTC compile, no device        | every `.cu` unit         | CUDA semantics wherever `libnvrtc` exists, GPU or not        |
-| `ptxas` assemble, no device     | every inline `asm` body  | Bad opcodes, which NVRTC passes through untouched            |
-| Shared-geometry drift test      | slot layout, quant block | `common.cuh` constants checked against `aethergraph-core`    |
-| `compute-sanitizer`             | all of Tier A            | racecheck / initcheck / synccheck via `kernels-verify.sh`    |
-| herd7 litmus tests              | K5.3, ring protocols     | Sources in `litmus/k5_3/`; run when herd7 is installed       |
-| syzkaller + KASAN/KCSAN         | K3.1                     | Module fuzzed before it touches a real namespace             |
-| virtme-ng / QEMU harness        | K3.1, K4.x               | Module crash-iterate without reprovisioning                  |
+| Technique                       | Applies to               | Effect                                                                            |
+| ------------------------------- | ------------------------ | --------------------------------------------------------------------------------- |
+| CPU reference model + diff test | K5.2, K5.5, K1.x codecs  | Bit-exact oracle; Philox keying makes the sampler comparable                      |
+| Pure-logic command builders     | K1.1 NVMe SQE, K2.1 WQE  | Struct layout unit-tests on any machine against the spec                          |
+| clang nvptx parse               | every `.cu` unit         | Syntax + types with no CUDA toolkit; `cu-syntax-check.sh`                         |
+| Kernels run on the CPU          | every `.cu` unit         | Results against a sequential version, shared struct layouts; `cu-syntax-check.sh` |
+| NVRTC compile, no device        | every `.cu` unit         | CUDA semantics wherever `libnvrtc` exists, GPU or not                             |
+| `ptxas` assemble, no device     | every inline `asm` body  | Bad opcodes, which NVRTC passes through untouched                                 |
+| Shared-geometry drift test      | slot layout, quant block | `common.cuh` constants checked against `aethergraph-core`                         |
+| `compute-sanitizer`             | all of Tier A            | racecheck / initcheck / synccheck via `kernels-verify.sh`                         |
+| herd7 litmus tests              | K5.3, ring protocols     | Sources in `litmus/k5_3/`; run when herd7 is installed                            |
+| syzkaller + KASAN/KCSAN         | K3.1                     | Module fuzzed before it touches a real namespace                                  |
+| virtme-ng / QEMU harness        | K3.1, K4.x               | Module crash-iterate without reprovisioning                                       |
 
 Building K1.1 and K2.1 as an untestable doorbell ring around a fully unit-tested
 command builder is the difference between a week and a month on each.
@@ -414,12 +416,13 @@ command builder is the difference between a week and a month on each.
 
 ## Sequencing
 
-1. **K5.0** — done: graph replay + mapped pinned `retry_count` (device
-   fallback).
+1. **K5.0** — done: one captured graph serves every batch size and output
+   buffer, reading them from a host-mapped control block. Off by default: a
+   one-node graph has yet to beat a direct launch on a rig (`TODO(HARDWARE)`).
 2. **K5.3** — done: PTX acquire reader + litmus sources; herd7 run is
    `TODO(HARDWARE)`.
 3. **K5.6, K5.2, K5.5** — warp-per-row gather with 16-byte-aligned payloads and
-   BDP in-flight depth; warp prefetch sampler; warp StreamVByte + parallel EF
+   BDP in-flight depth; warp reservoir sampler; block-parallel StreamVByte + EF
    for topology and block-scaled int8 for the payload. C-tree arena and the
    Blackwell decompression engine remain `TODO(HARDWARE)`; the int8 accuracy
    sweep is `TODO:`.
@@ -450,10 +453,10 @@ crown-jewel items are days-hard or months-hard.
 
 | Item      | Code                                                          | Verification                                               |
 | --------- | ------------------------------------------------------------- | ---------------------------------------------------------- |
-| K5.0      | `kernels/validate` — CUDA graph + mapped `retry_count`        | `tests/kernels` + graph unit tests                         |
+| K5.0      | `kernels/validate` — direct launch, opt-in graph replay       | `tests/kernels` + graph unit tests                         |
 | K5.1      | `kernels/persistent` — 1-CTA 3-warp scaffold, deferred        | `persistent_drain_counts_posted_work`                      |
-| K5.2      | `kernels/sampler` — warp + `ld.cs` window + Philox R          | GPU↔CPU bit-diff in `tests/kernels`                        |
-| K5.3      | `kernels/seqlock` — warp-per-row snapshot + `litmus/k5_3`     | Oracle tests; herd7 `TODO(HARDWARE)`                       |
+| K5.2      | `kernels/sampler` — warp Philox R, reads only the winners     | GPU↔CPU bit-diff in `tests/kernels`                        |
+| K5.3      | `kernels/seqlock` — warp-per-row snapshot + `litmus/k5_3`     | Known-answer, CPU-run; herd7 `TODO(HARDWARE)`              |
 | K5.4      | `kernels/tma` smem-B + `ld.cs.v4` GEMV                        | Smoke test; TMA/WGMMA ISA `TODO(HARDWARE)`                 |
 | K5.5      | `kernels/decompress` (topology) + `kernels/quant` (payload)   | GPU↔CPU oracle tests; int8 accuracy sweep `TODO:`          |
 | K5.6      | warp-per-row `.cs`/`.v4` gather, 16B payload base, BDP depth  | Validate + dequant tests; `ncu` sectors `TODO(HARDWARE)`   |

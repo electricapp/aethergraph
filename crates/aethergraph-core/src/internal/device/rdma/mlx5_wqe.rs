@@ -44,10 +44,19 @@ const _: () = assert!(core::mem::offset_of!(Mlx5RdmaReadWqe, remote_address) == 
 const _: () = assert!(core::mem::offset_of!(Mlx5RdmaReadWqe, byte_count) == 32);
 
 impl Mlx5RdmaReadWqe {
+    /// Whether one data segment can carry `bytes`: its length field is 31
+    /// bits (bit 31 marks inline data), and zero encodes the full 2 GiB.
+    pub const fn valid_byte_count(bytes: u32) -> bool {
+        bytes != 0 && bytes < 1 << 31
+    }
+
     /// Build one RDMA READ WQE with CQ update requested.
     ///
-    /// `wqe_counter` is the producer index assigned by the QP; `qpn` must fit
-    /// the 24-bit field prescribed by the mlx5 control segment.
+    /// `wqe_counter` is the producer index assigned by the QP.
+    ///
+    /// # Panics
+    /// If `qpn` exceeds the control segment's 24-bit field, or `byte_count`
+    /// is not [valid](Self::valid_byte_count).
     pub fn new(
         qpn: u32,
         wqe_counter: u16,
@@ -58,6 +67,10 @@ impl Mlx5RdmaReadWqe {
         rkey: u32,
     ) -> Self {
         assert!(qpn <= 0x00ff_ffff, "mlx5 QPN exceeds 24 bits");
+        assert!(
+            Self::valid_byte_count(byte_count),
+            "a data segment cannot carry {byte_count} bytes"
+        );
         let opmod_idx_opcode = (u32::from(wqe_counter) << 8) | u32::from(MLX5_OPCODE_RDMA_READ);
         let qpn_ds = (qpn << 8) | WQE_SEGMENTS;
         Self {

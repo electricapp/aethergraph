@@ -6,7 +6,10 @@
 //! gather paths carry these types inward instead of re-checking raw fields.
 
 use crate::feature_table::FeatureSchema;
-use aethergraph_core::{FEATURE_SLOT_HEAD_BYTES, feature_slot_stride};
+use aethergraph_core::{
+    FEATURE_SLOT_HEAD_BYTES, feature_payload_sum, feature_slot_published, feature_slot_stride,
+    feature_stamp,
+};
 use std::io;
 
 fn invalid(msg: String) -> io::Error {
@@ -36,13 +39,13 @@ impl SlotGeometry {
         if feature_dim == 0 {
             return Err(invalid("feature_dim must be > 0".into()));
         }
-        // `feature_slot_tail_offset`, checked: the payload end rounded up to 8.
-        let tail_offset = feature_dim
+        // `feature_slot_tail_offset` and the 8-byte tail behind it, checked.
+        let (tail_offset, live) = feature_dim
             .checked_mul(4)
             .and_then(|b| b.checked_add(FEATURE_SLOT_HEAD_BYTES + 7))
             .map(|end| end & !7)
+            .and_then(|tail| Some((tail, tail.checked_add(8)?)))
             .ok_or_else(|| invalid(format!("feature_dim {feature_dim} overflows the slot")))?;
-        let live = tail_offset + 8;
         if stride < live {
             return Err(invalid(format!(
                 "slot stride {stride} is shorter than the {live}-byte slot for dim {feature_dim}"
@@ -102,7 +105,7 @@ impl SlotGeometry {
         self.stride
     }
 
-    /// Byte offset of the tail version.
+    /// Byte offset of the tail, the row's stamp.
     pub fn tail_offset(&self) -> usize {
         self.tail_offset
     }
@@ -112,12 +115,53 @@ impl SlotGeometry {
         FEATURE_SLOT_HEAD_BYTES
     }
 
-    /// Bytes from the slot start through the tail version: what a READ must
+    /// Bytes from the slot start through the tail: what a READ must
     /// fetch. The rest of the stride is padding.
     pub fn live_len(&self) -> u32 {
         // In range: `stride >= live`, and `stride` fits i32.
         (self.tail_offset + 8) as u32
     }
+
+    /// Judge the row in `slot`, at least [`Self::live_len`] bytes one READ
+    /// delivered, by the reader contract on
+    /// [`crate::feature_table::FeatureTable::read_node`].
+    pub fn classify(&self, slot: &[u8]) -> RowState {
+        let word = |at: usize| {
+            let (bytes, _) = slot[at..].split_first_chunk().expect("a live slot");
+            u64::from_le_bytes(*bytes)
+        };
+        let (head, tail) = (word(0), word(self.tail_offset));
+        if head == 0 && tail == 0 {
+            return RowState::Unwritten;
+        }
+        if !feature_slot_published(head) {
+            return RowState::Contended;
+        }
+        let payload = FEATURE_SLOT_HEAD_BYTES..FEATURE_SLOT_HEAD_BYTES + self.feature_dim * 4;
+        let (pairs, odd) = slot[payload].as_chunks::<8>();
+        let words = pairs.iter().map(|pair| u64::from_le_bytes(*pair)).chain(
+            odd.first_chunk()
+                .map(|&lane| u64::from(u32::from_le_bytes(lane))),
+        );
+        if feature_stamp(head, feature_payload_sum(words)) == tail {
+            RowState::Stable
+        } else {
+            RowState::Contended
+        }
+    }
+}
+
+/// What one READ of a slot says about its row. The values are the validate
+/// kernel's verdicts, `AETHER_ROW_*` in common.cuh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum RowState {
+    /// Exactly a row some write published.
+    Stable = 0,
+    /// A write overlapped the READ; reading again can succeed.
+    Contended = 1,
+    /// No write to the row has begun; reading again cannot help.
+    Unwritten = 2,
 }
 
 /// A remote feature table: MR base and key plus validated geometry.
@@ -174,6 +218,17 @@ impl RemoteTable {
         self.node_count
     }
 
+    /// Refuse a table with fewer rows than a graph has nodes.
+    pub fn require_nodes(&self, num_nodes: u64) -> io::Result<()> {
+        if num_nodes > self.node_count {
+            return Err(invalid(format!(
+                "the feature table has {} rows, the graph {num_nodes} nodes",
+                self.node_count
+            )));
+        }
+        Ok(())
+    }
+
     /// Remote address of `node`'s slot, or an error naming the bound.
     pub fn slot_addr(&self, node: u64) -> io::Result<u64> {
         if node >= self.node_count {
@@ -213,9 +268,8 @@ mod tests {
         }
     }
 
-    /// A peer from before the 16-byte head: its tail sits 8 bytes earlier
-    /// than this build's, so a READ sized from its schema would miss the
-    /// tail this build's validator reads.
+    /// A tail anywhere but where the validator reads it would leave a READ
+    /// sized from the schema short of it.
     #[test]
     fn rejects_a_peer_with_a_different_head() {
         let mut s = schema(8, 128);
@@ -240,7 +294,68 @@ mod tests {
         assert!(SlotGeometry::new(dim, (i32::MAX as usize + 1).next_multiple_of(16)).is_err());
         assert!(SlotGeometry::new(0, 64).is_err());
         assert!(SlotGeometry::new(usize::MAX / 2, 64).is_err());
+        // The payload fits usize but the tail behind it does not.
+        assert!(SlotGeometry::new((1 << 62) - 7, 64).is_err());
+        assert!(SlotGeometry::new((1 << 62) - 6, 64).is_err());
         assert!(SlotGeometry::packed(usize::MAX / 4).is_err());
+    }
+
+    /// Rows as the table's own writer leaves them, then damaged.
+    #[test]
+    fn rows_are_judged_by_their_stamp() {
+        for dim in [1usize, 2, 3, 4, 31, 128] {
+            let table = crate::feature_table::FeatureTable::new(2, dim, vec![]).unwrap();
+            let g = SlotGeometry::from_schema(&table.schema()).unwrap();
+            let slot = |node: u64| -> Vec<u8> {
+                let at = table.base_addr() + node * g.stride() as u64;
+                // SAFETY: a slot of the live table, which nothing else touches.
+                unsafe { std::slice::from_raw_parts(at as *const u8, g.stride()) }.to_vec()
+            };
+            assert_eq!(g.classify(&slot(0)), RowState::Unwritten, "dim {dim}");
+
+            table.write_node(0, &vec![1.5; dim]);
+            let old = slot(0);
+            table.write_node(0, &(0..dim).map(|i| i as f32 - 7.0).collect::<Vec<_>>());
+            let new = slot(0);
+            assert_eq!(g.classify(&old), RowState::Stable);
+            assert_eq!(g.classify(&new), RowState::Stable);
+
+            // Any one of the row's live words from the other write.
+            for at in (0..g.live_len() as usize).step_by(8) {
+                if at == 8 {
+                    continue; // padding
+                }
+                for (base, other) in [(&old, &new), (&new, &old)] {
+                    let mut torn = base.clone();
+                    torn[at..at + 8].copy_from_slice(&other[at..at + 8]);
+                    assert_eq!(g.classify(&torn), RowState::Contended, "dim {dim} at {at}");
+                }
+            }
+            // A write under way, and a first write seen before its head.
+            let mut odd = new.clone();
+            odd[0] = 5;
+            assert_eq!(g.classify(&odd), RowState::Contended);
+            let mut first = new;
+            first[..8].fill(0);
+            assert_eq!(g.classify(&first), RowState::Contended);
+        }
+    }
+
+    #[test]
+    fn verdicts_match_the_kernel() {
+        let cuh = include_str!("../gpu/kernels/common.cuh");
+        for (name, state) in [
+            ("STABLE", RowState::Stable),
+            ("CONTENDED", RowState::Contended),
+            ("UNWRITTEN", RowState::Unwritten),
+        ] {
+            let define = format!("#define AETHER_ROW_{name} {}\n", state as i32);
+            assert!(
+                cuh.contains(&define),
+                "common.cuh lacks `{}`",
+                define.trim()
+            );
+        }
     }
 
     #[test]
@@ -251,6 +366,8 @@ mod tests {
         assert_eq!(t.slot_addr(3).unwrap(), 0x1000 + 3 * stride);
         assert!(t.slot_addr(4).is_err());
         assert!(t.slot_addr(u64::MAX).is_err());
+        assert!(t.require_nodes(4).is_ok());
+        assert!(t.require_nodes(5).is_err());
 
         assert!(RemoteTable::parse(0x1000, 7, &schema(0, 4)).is_err());
         // A span that wraps u64 is rejected before any address is formed.

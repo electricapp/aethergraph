@@ -12,6 +12,7 @@ pub(crate) mod gather;
 #[cfg(all(target_os = "linux", feature = "gds"))]
 mod gds;
 pub(crate) mod header;
+pub(crate) mod rows;
 #[cfg(all(target_os = "linux", feature = "shm"))]
 mod shared_store;
 mod store;
@@ -21,7 +22,7 @@ use crate::graph::NodeId;
 pub use async_store::AsyncFeatureStore;
 pub use cache::{CacheStats, FeatureCache, FeatureCacheConfig, count_node_frequencies};
 #[cfg(feature = "zstd-tier")]
-pub use cold_tier::{ColdStore, ColdTier, ROWS_PER_BLOCK};
+pub use cold_tier::{ColdStore, ColdTier};
 #[cfg(all(target_os = "linux", feature = "gds"))]
 pub use gds::{GdsFeatureStore, GdsReadResult, gds_driver_close, gds_driver_open};
 pub use header::{FeatureDtype, FeatureHeader, parse_feature_header};
@@ -57,6 +58,36 @@ pub(crate) fn set_direct_io(file: &std::fs::File, on: bool) -> std::io::Result<(
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Run `worker` on up to `threads` threads, this one included, all drawing
+/// items through `next` until none are left. Returns the first error.
+///
+/// The threads live only for the call. A process forked after rayon started
+/// its pool has none of the pool's threads and would wait on them forever,
+/// and a PyTorch DataLoader worker is such a process.
+pub(crate) fn split_work<T: Send, E: Send>(
+    items: impl Iterator<Item = T> + Send,
+    threads: usize,
+    worker: impl Fn(&mut dyn FnMut() -> Option<T>) -> Result<(), E> + Sync,
+) -> Result<(), E> {
+    let items = parking_lot::Mutex::new(items);
+    let failed = parking_lot::Mutex::new(None);
+    let run = || {
+        if let Err(e) = worker(&mut || items.lock().next()) {
+            failed.lock().get_or_insert(e);
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..threads {
+            // Out of threads is not an error: those running take the rest.
+            if std::thread::Builder::new().spawn_scoped(s, run).is_err() {
+                break;
+            }
+        }
+        run();
+    });
+    failed.into_inner().map_or(Ok(()), Err)
 }
 
 /// Trait for reading node features from any backing store.

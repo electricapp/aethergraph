@@ -23,26 +23,25 @@
 //! - Random access: ~100ns (L3 cache) to ~10μs (NVMe)
 //! - Batch of 1000 nodes: ~1-10ms depending on cache hits
 
+use super::header::{
+    FeatureHeader, HEADER_PREFIX_LEN, RowDecoder, encode_feature_header, parse_feature_header_bytes,
+};
+use super::rows::RowIds;
 use crate::FeatureDtype;
 use crate::graph::NodeId;
 use anyhow::{Context, Result};
 use half::f16;
 use memmap2::{Mmap, MmapOptions};
+use std::convert::Infallible;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::mem::MaybeUninit;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::{debug, trace};
-
-/// Magic bytes identifying feature files
-const MAGIC: &[u8; 8] = b"AETHFEAT";
-
-/// Header size in bytes (magic + num_nodes + feature_dim + data_offset)
-const HEADER_SIZE: usize = 32;
-/// Aligned start for feature payload in newly written files.
-const ALIGNED_DATA_OFFSET: u64 = 512;
 
 /// Feature data builder for incremental construction.
 ///
@@ -139,7 +138,7 @@ pub struct FeatureLoadTelemetry {
     pub total_nodes_loaded: u64,
     /// Total features loaded (nodes × feature_dim)
     pub total_features_loaded: u64,
-    /// Total bytes loaded
+    /// Total bytes returned, as decoded `f32`s
     pub total_bytes_loaded: u64,
     /// Total time spent in get() operations (nanoseconds)
     pub get_time_ns: u64,
@@ -182,6 +181,17 @@ pub(crate) struct TelemetryCells {
 }
 
 impl TelemetryCells {
+    fn count(&self, clock: &AtomicU64, started: Instant, rows: usize, feature_dim: usize) {
+        let values = (rows * feature_dim) as u64;
+        self.total_nodes_loaded
+            .fetch_add(rows as u64, Ordering::Relaxed);
+        self.total_features_loaded
+            .fetch_add(values, Ordering::Relaxed);
+        self.total_bytes_loaded
+            .fetch_add(values * size_of::<f32>() as u64, Ordering::Relaxed);
+        clock.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
     pub(crate) fn snapshot(&self) -> FeatureLoadTelemetry {
         FeatureLoadTelemetry {
             single_gets: self.single_gets.load(Ordering::Relaxed),
@@ -191,6 +201,33 @@ impl TelemetryCells {
             total_bytes_loaded: self.total_bytes_loaded.load(Ordering::Relaxed),
             get_time_ns: self.get_time_ns.load(Ordering::Relaxed),
             batch_time_ns: self.batch_time_ns.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Times one load when telemetry is on. Off, it costs a branch rather than
+/// two clock reads.
+#[must_use]
+pub(crate) struct LoadTimer<'a>(Option<(&'a TelemetryCells, Instant)>);
+
+impl<'a> LoadTimer<'a> {
+    pub(crate) fn start(cells: &'a Option<Arc<TelemetryCells>>) -> Self {
+        Self(cells.as_deref().map(|cells| (cells, Instant::now())))
+    }
+
+    /// Count a completed single-row load.
+    pub(crate) fn finish_single(self, feature_dim: usize) {
+        if let Some((cells, started)) = self.0 {
+            cells.single_gets.fetch_add(1, Ordering::Relaxed);
+            cells.count(&cells.get_time_ns, started, 1, feature_dim);
+        }
+    }
+
+    /// Count a completed batch load.
+    pub(crate) fn finish_batch(self, rows: usize, feature_dim: usize) {
+        if let Some((cells, started)) = self.0 {
+            cells.batch_gets.fetch_add(1, Ordering::Relaxed);
+            cells.count(&cells.batch_time_ns, started, rows, feature_dim);
         }
     }
 }
@@ -280,11 +317,7 @@ impl FeatureLoadTelemetry {
 #[derive(Clone)]
 pub struct FeatureStore {
     backing: StoreBacking,
-    num_nodes: usize,
-    feature_dim: usize,
-    features_start_offset: usize,
-    feature_data_len_bytes: usize,
-    dtype: FeatureDtype,
+    header: FeatureHeader,
     /// Row size and prefetch distance, resolved once from the header.
     gather: GatherPlan,
     /// Optional telemetry collector
@@ -323,10 +356,53 @@ impl GatherPlan {
     const MAX_ROWS_AHEAD: usize = 16;
     const LINE: usize = 64;
 
-    fn new(row_bytes: usize) -> Self {
+    /// Cached batches at least this large split across threads: below it,
+    /// starting the threads costs about what they save.
+    const SPLIT_BYTES: usize = 16 << 20;
+    /// Threads a split uses, the caller included. Past the core count on
+    /// purpose: a thread waiting on a fault uses no core.
+    const THREADS: usize = 16;
+    /// Rows copied before the clock is first read. Steps double from here.
+    const FIRST_STEP: usize = 8;
+    /// Limits on a step, so a cold stretch is noticed soon after it starts
+    /// and copying a whole step of cached rows stays well under
+    /// [`Self::STALL`].
+    const MAX_STEP: usize = 256;
+    const STEP_BYTES: usize = 512 << 10;
+    /// A step slower than this waited on page faults.
+    const STALL: Duration = Duration::from_micros(250);
+
+    fn new(row_bytes: NonZeroUsize) -> Self {
         Self {
-            row_bytes,
-            rows_ahead: (Self::WINDOW_BYTES / row_bytes.max(1)).clamp(1, Self::MAX_ROWS_AHEAD),
+            row_bytes: row_bytes.get(),
+            rows_ahead: (Self::WINDOW_BYTES / row_bytes).clamp(1, Self::MAX_ROWS_AHEAD),
+        }
+    }
+}
+
+/// Memory a gather decodes rows into: a caller's buffer, or one allocated
+/// for the result and not yet initialized.
+trait RowSlot: Send + Sized {
+    /// Decode one row, initializing all of `dst`.
+    fn decode(decoder: RowDecoder, row: &[u8], dst: &mut [Self]);
+}
+
+impl RowSlot for f32 {
+    #[inline(always)]
+    fn decode(decoder: RowDecoder, row: &[u8], dst: &mut [Self]) {
+        decoder.decode_row(row, dst);
+    }
+}
+
+impl RowSlot for MaybeUninit<f32> {
+    #[inline(always)]
+    fn decode(decoder: RowDecoder, row: &[u8], dst: &mut [Self]) {
+        if decoder.is_f32_passthrough() {
+            dst.write_copy_of_slice(bytemuck::cast_slice(row));
+        } else {
+            dst.fill(MaybeUninit::new(0.0));
+            // SAFETY: every element was just written.
+            decoder.decode_row(row, unsafe { dst.assume_init_mut() });
         }
     }
 }
@@ -336,10 +412,10 @@ impl GatherPlan {
 // both. Writing the impls by hand would silently suppress that checking
 // if a non-thread-safe field were ever added.
 
-/// Where a store's bytes live. Both variants present the whole file as
+/// Where a store's bytes live. Every variant presents the whole file as
 /// one flat byte span, so every reader above this enum is identical: the
 /// difference is who decides residency — the kernel for a mapping, the
-/// caller's budget and weights for a paged region.
+/// caller's budget and weights for a paged region, nobody for a sealed copy.
 #[derive(Clone)]
 enum StoreBacking {
     /// Page-cache-backed mapping; the kernel owns residency.
@@ -347,6 +423,9 @@ enum StoreBacking {
     /// Demand-paged region with a caller-set residency budget.
     #[cfg(all(target_os = "linux", feature = "uffd"))]
     Paged(Arc<crate::internal::uffd::PagedRegion>),
+    /// Copy of the file in sealed shared memory.
+    #[cfg(all(target_os = "linux", feature = "shm"))]
+    Shared(Arc<crate::internal::shm::SharedRegion>),
 }
 
 impl StoreBacking {
@@ -356,7 +435,19 @@ impl StoreBacking {
             Self::Mapped(m) => m,
             #[cfg(all(target_os = "linux", feature = "uffd"))]
             Self::Paged(r) => r.as_slice(),
+            #[cfg(all(target_os = "linux", feature = "shm"))]
+            Self::Shared(r) => r.as_slice(),
         }
+    }
+
+    /// Whether a pager of ours, rather than the kernel, serves the faults.
+    #[inline(always)]
+    fn is_paged(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "uffd"))]
+        if let Self::Paged(_) = self {
+            return true;
+        }
+        false
     }
 
     /// Whether `bytes()` reads the store's contents. A paged region can
@@ -365,10 +456,31 @@ impl StoreBacking {
     /// Copying readers check before touching the bytes and again after.
     #[inline(always)]
     fn check(&self) -> Result<()> {
-        match self {
-            Self::Mapped(_) => Ok(()),
-            #[cfg(all(target_os = "linux", feature = "uffd"))]
-            Self::Paged(r) => r.check(),
+        #[cfg(all(target_os = "linux", feature = "uffd"))]
+        if let Self::Paged(r) = self {
+            return r.check();
+        }
+        Ok(())
+    }
+
+    /// Whether `bytes()` may be lent past [`Self::check`]. Reads of a paged
+    /// region can fail after the check, with no one left to notice.
+    #[inline(always)]
+    fn check_lendable(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.is_paged(),
+            "a paged store lends no slices; copy rows out with get_batch() or get_into()"
+        );
+        Ok(())
+    }
+
+    /// Start fetching the rows at file offsets `starts` that a paged region
+    /// does not hold. A mapping is left to the kernel.
+    #[inline(always)]
+    fn prefetch_rows(&self, _starts: impl Iterator<Item = usize>, _row_bytes: usize) {
+        #[cfg(all(target_os = "linux", feature = "uffd"))]
+        if let Self::Paged(r) = self {
+            r.prefetch(_starts.map(|start| (start, _row_bytes)));
         }
     }
 }
@@ -386,57 +498,65 @@ impl FeatureStore {
         debug!("Loading feature store from {}", path.display());
 
         let file = File::open(path).context("failed to open feature file")?;
+        Self::map(&file)
+    }
+
+    /// Map an open feature file.
+    pub(crate) fn map(file: &File) -> Result<Self> {
         // SAFETY: mmap requires the backing file to stay immutable for the
-        // mapping's lifetime. The `file` handle is dropped once the mapping is
+        // mapping's lifetime. The descriptor may close once the mapping is
         // established (the kernel keeps the mapping valid regardless), so the
-        // real contract is on the caller: the file at `path` must not be
-        // truncated or modified while this store is alive. We never write to
-        // the mapped region.
+        // real contract is on the caller: the file must not be truncated or
+        // modified while this store is alive. We never write to the mapped
+        // region.
         let mmap = Arc::new(unsafe {
             MmapOptions::new()
-                .map(&file)
+                .map(file)
                 .context("failed to mmap feature file")?
         });
 
-        // The mapping is the file, so its bytes and length are what the
-        // shared parser validates.
-        let header = super::header::parse_feature_header_bytes(
-            &mmap[..mmap.len().min(super::header::HEADER_PREFIX_LEN)],
-            mmap.len() as u64,
-        )?;
-        let num_nodes = header.num_nodes;
-        let feature_dim = header.feature_dim;
-        let dtype = header.dtype;
-        let expected_data_size = header.payload_bytes;
-        // Fits: the parser bounded it by the mapped length.
-        let data_offset = header.features_start_offset as usize;
+        let header = Self::parse_header(&mmap)?;
+        let store = Self::from_parts(StoreBacking::Mapped(mmap), header);
+        // Batch gathers touch rows at random: readahead would fault 128 KiB
+        // per useful row. No huge-page hint: on a file mapping it overrides
+        // this one, and every cold fault then reads 2 MiB.
+        let payload = store.payload();
+        crate::internal::hint::advise_mmap_random(payload.as_ptr(), payload.len());
+        Ok(store)
+    }
 
+    /// The header of a feature file held in memory. The bytes are the whole
+    /// file, so their length is what bounds the payload.
+    fn parse_header(file: &[u8]) -> Result<FeatureHeader> {
+        parse_feature_header_bytes(
+            &file[..file.len().min(HEADER_PREFIX_LEN)],
+            file.len() as u64,
+        )
+    }
+
+    /// `backing` must hold the file `header` was parsed from.
+    fn from_parts(backing: StoreBacking, header: FeatureHeader) -> Self {
         debug!(
             "Feature store loaded: {} nodes, {} dims, dtype={:?}, offset={}, {:.2} GB",
-            num_nodes,
-            feature_dim,
-            dtype,
-            data_offset,
-            mmap.len() as f64 / 1e9
+            header.num_nodes,
+            header.feature_dim,
+            header.dtype,
+            header.features_start_offset,
+            header.payload_bytes as f64 / 1e9
         );
-
-        // Batch gathers touch rows at random: readahead would fault 128 KiB
-        // per useful row, and 4 KiB pages make TB-scale gathers dTLB-bound.
-        // Both hints are best-effort.
-        let payload = &mmap[data_offset..data_offset + expected_data_size];
-        crate::internal::hint::advise_mmap_random(payload.as_ptr(), payload.len());
-        crate::internal::hint::advise_hugepage(payload.as_ptr(), payload.len());
-
-        Ok(Self {
-            backing: StoreBacking::Mapped(mmap),
-            num_nodes,
-            feature_dim,
-            features_start_offset: data_offset,
-            feature_data_len_bytes: expected_data_size,
-            dtype,
-            gather: GatherPlan::new(feature_dim * dtype.element_size()),
+        Self {
+            backing,
+            gather: GatherPlan::new(header.row_bytes()),
+            header,
             telemetry: None,
-        })
+        }
+    }
+
+    /// A store over a sealed shared copy of a feature file.
+    #[cfg(all(target_os = "linux", feature = "shm"))]
+    pub(super) fn from_shared(region: Arc<crate::internal::shm::SharedRegion>) -> Result<Self> {
+        let header = Self::parse_header(region.as_slice())?;
+        Ok(Self::from_parts(StoreBacking::Shared(region), header))
     }
 
     /// Load a store whose payload is demand-paged from the file rather
@@ -449,9 +569,15 @@ impl FeatureStore {
     /// [`PageWeights::from_node_degrees`](crate::PageWeights::from_node_degrees)) so a hot hub node's pages
     /// outlive a cold leaf's.
     ///
-    /// Requires `vm.unprivileged_userfaultfd=1` or `CAP_SYS_PTRACE`;
-    /// returns an error otherwise, and the caller falls back to
-    /// [`FeatureStore::load`].
+    /// Rows are copied out: [`get_batch`](Self::get_batch),
+    /// [`get_batch_into`](Self::get_batch_into) and
+    /// [`get_into`](Self::get_into) report a failed page, while
+    /// [`get`](Self::get) and [`features`](Self::features), which lend the
+    /// bytes, return an error.
+    ///
+    /// Returns an error where the kernel withholds userfaultfd (before Linux
+    /// 5.11, without `vm.unprivileged_userfaultfd=1` or `CAP_SYS_PTRACE`),
+    /// and the caller falls back to [`FeatureStore::load`].
     #[cfg(all(target_os = "linux", feature = "uffd"))]
     pub fn load_paged(
         path: impl AsRef<Path>,
@@ -469,32 +595,19 @@ impl FeatureStore {
 
         let file = File::open(path).context("failed to open feature file")?;
         let header = super::header::parse_feature_header(&file)?;
-        let file_len = usize::try_from(file.metadata()?.len()).context("file length")?;
-
-        // The region covers the whole file, so a region offset is a file
-        // offset and the header's `features_start_offset` indexes it
-        // directly — same arithmetic as the mapped path.
+        // The region covers the file through its payload, so a region offset
+        // is a file offset — same arithmetic as the mapped path.
+        let end = header.payload_end();
         let region = PagedRegion::new(
-            file_len,
+            end,
             budget_pages,
-            Arc::new(FileSource::new(file)),
+            Arc::new(FileSource::new(file, end as u64)),
             weights,
         )?;
-
-        let payload_bytes = header.payload_bytes;
-        // Fits: the parser bounded offset + payload by the file length.
-        let start = header.features_start_offset as usize;
-
-        Ok(Self {
-            backing: StoreBacking::Paged(Arc::new(region)),
-            num_nodes: header.num_nodes,
-            feature_dim: header.feature_dim,
-            features_start_offset: start,
-            feature_data_len_bytes: payload_bytes,
-            dtype: header.dtype,
-            gather: GatherPlan::new(header.feature_dim * header.dtype.element_size()),
-            telemetry: None,
-        })
+        Ok(Self::from_parts(
+            StoreBacking::Paged(Arc::new(region)),
+            header,
+        ))
     }
 
     /// Pager statistics — `(faults, evictions)` — for a store opened with
@@ -503,8 +616,14 @@ impl FeatureStore {
     pub fn pager_stats(&self) -> Option<(u64, u64)> {
         match &self.backing {
             StoreBacking::Paged(r) => Some((r.fault_count(), r.eviction_count())),
-            StoreBacking::Mapped(_) => None,
+            _ => None,
         }
+    }
+
+    /// Whether this store was opened with `load_paged`, and so lends no
+    /// slices.
+    pub fn is_paged(&self) -> bool {
+        self.backing.is_paged()
     }
 
     /// Prefetch every cache line of the row starting at `byte_start`.
@@ -527,37 +646,43 @@ impl FeatureStore {
 
     /// Raw bytes of the feature payload.
     #[inline(always)]
-    fn feature_data_raw(&self) -> &[u8] {
-        let end = self.features_start_offset + self.feature_data_len_bytes;
-        &self.backing.bytes()[self.features_start_offset..end]
+    fn payload(&self) -> &[u8] {
+        &self.backing.bytes()[self.header.features_start_offset as usize..self.header.payload_end()]
     }
 
-    /// Get the raw feature data as f32 slice (zero-copy, f32 dtype only).
+    /// Raw bytes of one row.
     #[inline(always)]
-    fn feature_data(&self) -> &[f32] {
-        debug_assert!(
-            self.dtype == FeatureDtype::F32,
-            "feature_data() called on non-f32 store"
+    fn row(&self, node: NodeId) -> Result<&[u8]> {
+        anyhow::ensure!(
+            (node as usize) < self.header.num_nodes,
+            "node {node} out of bounds (num_nodes={})",
+            self.header.num_nodes
         );
-        bytemuck::cast_slice(self.feature_data_raw())
+        let start = self.header.row_start(node) as usize;
+        Ok(&self.backing.bytes()[start..start + self.header.feature_size])
+    }
+
+    /// Size of the feature payload, as stored.
+    pub(crate) fn payload_bytes(&self) -> usize {
+        self.header.payload_bytes
     }
 
     /// Get number of nodes
     #[inline(always)]
     pub fn num_nodes(&self) -> usize {
-        self.num_nodes
+        self.header.num_nodes
     }
 
     /// Get feature dimension
     #[inline(always)]
     pub fn feature_dim(&self) -> usize {
-        self.feature_dim
+        self.header.feature_dim.get()
     }
 
     /// Get the element data type.
     #[inline(always)]
     pub fn dtype(&self) -> FeatureDtype {
-        self.dtype
+        self.header.dtype
     }
 
     /// Enable telemetry tracking.
@@ -588,65 +713,19 @@ impl FeatureStore {
     /// - O(1) pointer arithmetic
     /// - Returns a slice into mmap (no allocation)
     /// - ~100ns if in cache, ~10μs if on NVMe
+    ///
+    /// Errors for a store opened with `load_paged`, whose pages can fail
+    /// after the slice is lent; use [`get_into`](Self::get_into) there.
     #[inline(always)]
     pub fn get(&self, node: NodeId) -> Result<&[f32]> {
         anyhow::ensure!(
-            self.dtype == FeatureDtype::F32,
+            self.dtype() == FeatureDtype::F32,
             "get() is not supported for F16 features -- use get_batch() or get_into() instead"
         );
-
-        // Clock reads cost ~20-30ns on a ~100ns documented hot path —
-        // only pay for them when telemetry is enabled.
-        let start = self.telemetry.is_some().then(Instant::now);
-
-        let node_idx = node as usize;
-        anyhow::ensure!(
-            node_idx < self.num_nodes,
-            "node {} out of bounds (num_nodes={})",
-            node,
-            self.num_nodes
-        );
-
-        self.backing.check()?;
-        let data = self.feature_data();
-        let start_idx = node_idx.checked_mul(self.feature_dim).ok_or_else(|| {
-            anyhow::anyhow!(
-                "index overflow: node {} * feature_dim {}",
-                node_idx,
-                self.feature_dim
-            )
-        })?;
-        let end_idx = start_idx.checked_add(self.feature_dim).ok_or_else(|| {
-            anyhow::anyhow!(
-                "index overflow: start {} + feature_dim {}",
-                start_idx,
-                self.feature_dim
-            )
-        })?;
-        anyhow::ensure!(
-            end_idx <= data.len(),
-            "feature data bounds error: end_idx {} > data.len() {}",
-            end_idx,
-            data.len()
-        );
-        let features = &data[start_idx..end_idx];
-
-        // Track telemetry
-        if let (Some(stats), Some(start)) = (self.telemetry.as_deref(), start) {
-            stats.single_gets.fetch_add(1, Ordering::Relaxed);
-            stats.total_nodes_loaded.fetch_add(1, Ordering::Relaxed);
-            stats
-                .total_features_loaded
-                .fetch_add(self.feature_dim as u64, Ordering::Relaxed);
-            stats.total_bytes_loaded.fetch_add(
-                self.feature_dim as u64 * std::mem::size_of::<f32>() as u64,
-                Ordering::Relaxed,
-            );
-            stats
-                .get_time_ns
-                .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
-
+        let timer = LoadTimer::start(&self.telemetry);
+        self.backing.check_lendable()?;
+        let features = bytemuck::cast_slice(self.row(node)?);
+        timer.finish_single(self.feature_dim());
         Ok(features)
     }
 
@@ -655,31 +734,18 @@ impl FeatureStore {
     /// Works for both F32 (zero-copy memcpy) and F16 (upcast). `out` must have
     /// length >= `feature_dim`.
     pub fn get_into(&self, node: NodeId, out: &mut [f32]) -> Result<()> {
-        let node_idx = node as usize;
+        let dim = self.feature_dim();
         anyhow::ensure!(
-            node_idx < self.num_nodes,
-            "node {} out of bounds (num_nodes={})",
-            node,
-            self.num_nodes
+            out.len() >= dim,
+            "output buffer too small: {} < {dim}",
+            out.len()
         );
-        anyhow::ensure!(
-            out.len() >= self.feature_dim,
-            "output buffer too small: {} < {}",
-            out.len(),
-            self.feature_dim
-        );
-
+        let timer = LoadTimer::start(&self.telemetry);
         self.backing.check()?;
-        let raw = self.feature_data_raw();
-        let row_bytes = self.feature_dim * self.dtype.element_size();
-        // `node_idx < num_nodes` was checked above and the payload length is
-        // exactly `num_nodes * row_bytes` (validated at load), so the row
-        // arithmetic cannot overflow or escape the slice.
-        let start = node_idx * row_bytes;
-        let row = &raw[start..start + row_bytes];
-
-        self.dtype.decode_row(row, &mut out[..self.feature_dim]);
-        self.backing.check()
+        self.dtype().decode_row(self.row(node)?, &mut out[..dim]);
+        self.backing.check()?;
+        timer.finish_single(dim);
+        Ok(())
     }
 
     /// Get features for multiple nodes in batch (optimized).
@@ -693,79 +759,43 @@ impl FeatureStore {
         T: Copy + TryInto<NodeId>,
         <T as TryInto<NodeId>>::Error: std::fmt::Debug,
     {
-        let start = self.telemetry.is_some().then(Instant::now);
         trace!("Batch loading {} node features", nodes.len());
-
-        // Validate and convert IDs to row byte offsets first — the gather
-        // loop below then runs branch-light with rows prefetched ahead of
-        // the copy, overlapping the random-access miss latency instead of
-        // serializing one miss per row.
-        self.backing.check()?;
-        let raw = self.feature_data_raw();
-        let GatherPlan {
-            row_bytes,
-            rows_ahead,
-        } = self.gather;
-        let mut row_starts: Vec<usize> = Vec::with_capacity(nodes.len());
-        for &node in nodes {
-            let node_id: NodeId = node
-                .try_into()
-                .map_err(|e| anyhow::anyhow!("invalid node id: {e:?}"))?;
-            let node_idx = node_id as usize;
-            anyhow::ensure!(node_idx < self.num_nodes, "node {node_id} out of bounds");
-            // Payload length is exactly num_nodes * row_bytes (validated at
-            // load), so this offset cannot overflow or escape the slice.
-            row_starts.push(node_idx * row_bytes);
-        }
-
-        let total = nodes
-            .len()
-            .checked_mul(self.feature_dim)
-            .ok_or_else(|| anyhow::anyhow!("nodes.len() * feature_dim overflows usize"))?;
-        let mut result = Vec::with_capacity(total);
-        let decoder = self.dtype.row_decoder();
-        if decoder.is_f32_passthrough() {
-            for (i, &byte_start) in row_starts.iter().enumerate() {
-                if let Some(&ahead) = row_starts.get(i + rows_ahead) {
-                    Self::prefetch_row(raw, ahead, row_bytes);
-                }
-                let row = &raw[byte_start..byte_start + row_bytes];
-                result.extend_from_slice(bytemuck::cast_slice::<u8, f32>(row));
-            }
-        } else {
-            result.resize(total, 0.0);
-            for (i, &byte_start) in row_starts.iter().enumerate() {
-                if let Some(&ahead) = row_starts.get(i + rows_ahead) {
-                    Self::prefetch_row(raw, ahead, row_bytes);
-                }
-                let row = &raw[byte_start..byte_start + row_bytes];
-                let out = &mut result[i * self.feature_dim..(i + 1) * self.feature_dim];
-                decoder.decode_row(row, out);
-            }
-        }
-        self.backing.check()?;
-
-        // Track telemetry (only if enabled)
-        if let (Some(stats), Some(start)) = (self.telemetry.as_deref(), start) {
-            stats.batch_gets.fetch_add(1, Ordering::Relaxed);
-            stats
-                .total_nodes_loaded
-                .fetch_add(nodes.len() as u64, Ordering::Relaxed);
-            stats
-                .total_features_loaded
-                .fetch_add(total as u64, Ordering::Relaxed);
-            stats.total_bytes_loaded.fetch_add(
-                result.len() as u64 * std::mem::size_of::<f32>() as u64,
-                Ordering::Relaxed,
-            );
-            stats
-                .batch_time_ns
-                .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
-
-        crate::probe!(feature_gather_done, nodes.len(), row_bytes * nodes.len());
-
+        let ids = nodes
+            .iter()
+            .map(|&node| {
+                node.try_into()
+                    .map_err(|e| anyhow::anyhow!("invalid node id: {e:?}"))
+            })
+            .collect::<Result<Vec<NodeId>>>()?;
+        let total = self.batch_len(ids.len())?;
+        let mut result: Vec<f32> = Vec::with_capacity(total);
+        self.gather_batch(&ids, &mut result.spare_capacity_mut()[..total])?;
+        // SAFETY: `gather_batch` returned Ok, so it initialized the first
+        // `total` elements.
+        unsafe { result.set_len(total) };
         Ok(result)
+    }
+
+    /// Values in a batch of `rows` rows.
+    fn batch_len(&self, rows: usize) -> Result<usize> {
+        rows.checked_mul(self.feature_dim())
+            .context("nodes.len() * feature_dim overflows usize")
+    }
+
+    /// Check `nodes` and fill `out` with their rows.
+    fn gather_batch<T: RowSlot>(&self, nodes: &[NodeId], out: &mut [T]) -> Result<()> {
+        let timer = LoadTimer::start(&self.telemetry);
+        let ids = self.header.check(nodes)?;
+        self.backing.check()?;
+        self.gather_rows(&ids, out);
+        self.backing.check()?;
+        timer.finish_batch(nodes.len(), self.feature_dim());
+        crate::probe!(
+            feature_gather_done,
+            nodes.len(),
+            self.gather.row_bytes * nodes.len()
+        );
+        Ok(())
     }
 
     /// Gather features for multiple nodes into a caller-provided buffer.
@@ -775,98 +805,124 @@ impl FeatureStore {
     /// length >= `nodes.len() * feature_dim`. Works for both F32 (memcpy) and
     /// F16 (upcast). Avoids the per-call `Vec` that `get_batch` allocates.
     pub fn get_batch_into(&self, nodes: &[NodeId], out: &mut [f32]) -> Result<()> {
-        let total = nodes
-            .len()
-            .checked_mul(self.feature_dim)
-            .ok_or_else(|| anyhow::anyhow!("nodes.len() * feature_dim overflows usize"))?;
+        let total = self.batch_len(nodes.len())?;
         anyhow::ensure!(
             out.len() >= total,
             "output buffer too small: {} < {}",
             out.len(),
             total
         );
+        self.gather_batch(nodes, &mut out[..total])
+    }
 
-        let start = self.telemetry.is_some().then(Instant::now);
+    /// Fill `out`, one row per node, on as many threads as it pays to use.
+    ///
+    /// Rows absent from the page cache fault in one blocking read at a time
+    /// per thread, so a cold batch asks the kernel for all of them first and
+    /// shares out the waiting. A cached one is a plain copy that threads only
+    /// help once it is large. Residency is not known up front, so the gather
+    /// starts alone and changes course when a step takes far longer than
+    /// copying.
+    ///
+    /// `out` holds `feature_dim` values for each node.
+    fn gather_rows<T: RowSlot>(&self, nodes: &RowIds<'_>, out: &mut [T]) {
+        // One pager thread serves every fault of a paged region, so more
+        // readers would only compete for its residency budget. Asking the
+        // kernel for the absent rows first is what overlaps the device reads.
+        if self.backing.is_paged() {
+            self.backing.prefetch_rows(
+                nodes.iter().map(|&n| self.header.row_start(n) as usize),
+                self.gather.row_bytes,
+            );
+            return self.copy_rows(nodes, out);
+        }
+        let (plan, dim) = (self.gather, self.feature_dim());
+        let mut done = 0;
+        if nodes.len() * plan.row_bytes < GatherPlan::SPLIT_BYTES {
+            let longest = (GatherPlan::STEP_BYTES / plan.row_bytes).clamp(1, GatherPlan::MAX_STEP);
+            let mut step = GatherPlan::FIRST_STEP.min(longest);
+            loop {
+                let end = (done + step).min(nodes.len());
+                let start = Instant::now();
+                self.copy_rows(&nodes[done..], &mut out[done * dim..end * dim]);
+                done = end;
+                if done == nodes.len() {
+                    return;
+                }
+                if start.elapsed() > GatherPlan::STALL {
+                    self.request_rows(&nodes[done..]);
+                    break;
+                }
+                step = (step * 2).min(longest);
+            }
+        }
+        self.gather_split(&nodes[done..], &mut out[done * dim..]);
+    }
 
-        // Same prefetched gather as `get_batch`, writing into the caller's
-        // buffer. Bounds are validated up front so the copy loop stays
-        // branch-light.
-        self.backing.check()?;
-        let raw = self.feature_data_raw();
+    /// Start reading the rows of `nodes` into the page cache.
+    fn request_rows(&self, nodes: &[NodeId]) {
+        let (raw, row_bytes) = (self.payload(), self.gather.row_bytes);
+        for &node in nodes {
+            let row = &raw[node as usize * row_bytes..][..row_bytes];
+            crate::internal::hint::prefetch_mmap_range(row.as_ptr(), row.len());
+        }
+    }
+
+    /// Fill `out` from [`GatherPlan::THREADS`] threads.
+    fn gather_split<T: RowSlot>(&self, nodes: &[NodeId], out: &mut [T]) {
+        // Several chunks per thread, so one that hits resident rows takes
+        // more of the rest.
+        let chunk = nodes.len().div_ceil(GatherPlan::THREADS * 4).max(1);
+        let chunks = nodes
+            .chunks(chunk)
+            .zip(out.chunks_mut(chunk * self.feature_dim()));
+        let Ok(()) = super::split_work(chunks, GatherPlan::THREADS, |next| {
+            while let Some((nodes, out)) = next() {
+                self.copy_rows(nodes, out);
+            }
+            Ok::<_, Infallible>(())
+        });
+    }
+
+    /// Copy the first `out.len() / feature_dim` rows of `nodes`, prefetching
+    /// ahead of the copy so random-access misses overlap. `nodes` may run on
+    /// past `out`; those rows are only prefetched.
+    fn copy_rows<T: RowSlot>(&self, nodes: &[NodeId], out: &mut [T]) {
+        let raw = self.payload();
         let GatherPlan {
             row_bytes,
             rows_ahead,
         } = self.gather;
-        for &node in nodes {
-            anyhow::ensure!(
-                (node as usize) < self.num_nodes,
-                "node {} out of bounds (num_nodes={})",
-                node,
-                self.num_nodes
-            );
-        }
-        let decoder = self.dtype.row_decoder();
-        for (i, &node) in nodes.iter().enumerate() {
+        let decoder = self.dtype().row_decoder();
+        for (i, dst) in out.chunks_exact_mut(self.feature_dim()).enumerate() {
             if let Some(&ahead) = nodes.get(i + rows_ahead) {
                 Self::prefetch_row(raw, ahead as usize * row_bytes, row_bytes);
             }
-            let byte_start = node as usize * row_bytes;
-            let row = &raw[byte_start..byte_start + row_bytes];
-            let dst = &mut out[i * self.feature_dim..(i + 1) * self.feature_dim];
-            decoder.decode_row(row, dst);
+            let start = nodes[i] as usize * row_bytes;
+            T::decode(decoder, &raw[start..start + row_bytes], dst);
         }
-        self.backing.check()?;
-
-        if let (Some(stats), Some(start)) = (self.telemetry.as_deref(), start) {
-            stats.batch_gets.fetch_add(1, Ordering::Relaxed);
-            stats
-                .total_nodes_loaded
-                .fetch_add(nodes.len() as u64, Ordering::Relaxed);
-            stats
-                .total_features_loaded
-                .fetch_add(total as u64, Ordering::Relaxed);
-            stats.total_bytes_loaded.fetch_add(
-                total as u64 * std::mem::size_of::<f32>() as u64,
-                Ordering::Relaxed,
-            );
-            stats
-                .batch_time_ns
-                .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
-
-        Ok(())
     }
 
     /// Get all features as a slice (zero-copy, f32 only).
     ///
     /// Errors for F16 stores — the payload is half-precision and cannot
-    /// be viewed as `&[f32]`; use `get_batch()` (which upcasts) instead.
+    /// be viewed as `&[f32]`; use `get_batch()` (which upcasts) instead —
+    /// and for a store opened with `load_paged`, as [`get`](Self::get) does.
     #[inline(always)]
     pub fn features(&self) -> Result<&[f32]> {
         anyhow::ensure!(
-            self.dtype == FeatureDtype::F32,
+            self.dtype() == FeatureDtype::F32,
             "features() is not supported for F16 stores -- the raw payload is not f32. \
              Use get_batch() to upcast."
         );
-        self.backing.check()?;
-        let data = self.feature_data();
-        let len = self
-            .num_nodes
-            .checked_mul(self.feature_dim)
-            .ok_or_else(|| anyhow::anyhow!("num_nodes * feature_dim overflows"))?;
-        anyhow::ensure!(
-            len == data.len(),
-            "feature data length mismatch: header says {} values, payload has {}",
-            len,
-            data.len()
-        );
-        Ok(data)
+        self.backing.check_lendable()?;
+        Ok(bytemuck::cast_slice(self.payload()))
     }
 }
 
 impl super::NodeFeatureSource for FeatureStore {
     fn feature_dim(&self) -> usize {
-        self.feature_dim
+        FeatureStore::feature_dim(self)
     }
 
     fn read_node(&self, node: NodeId, out: &mut [f32]) -> bool {
@@ -936,6 +992,7 @@ fn write_feature_file(
         expected,
         features.len()
     );
+    let header = encode_feature_header(num_nodes, feature_dim, dtype)?;
 
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -949,14 +1006,6 @@ fn write_feature_file(
     let mut guard = TempGuard(Some(tmp_path.clone()));
 
     let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
-    // New files store an explicit, aligned payload offset to unlock
-    // O_DIRECT/IOPOLL paths. Byte 0 of the padding is the dtype tag.
-    let mut header = [0u8; ALIGNED_DATA_OFFSET as usize];
-    header[0..8].copy_from_slice(MAGIC);
-    header[8..16].copy_from_slice(&(num_nodes as u64).to_le_bytes());
-    header[16..24].copy_from_slice(&(feature_dim as u64).to_le_bytes());
-    header[24..32].copy_from_slice(&ALIGNED_DATA_OFFSET.to_le_bytes());
-    header[HEADER_SIZE] = dtype as u8;
     out.write_all(&header)?;
 
     match dtype {
@@ -1157,6 +1206,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::features::header::{FEATURE_MAGIC, PAYLOAD_OFFSET};
     use tempfile::NamedTempFile;
 
     #[test]
@@ -1312,7 +1362,7 @@ mod tests {
 
         // Check data offset (aligned for new files)
         let stored_offset = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
-        assert_eq!(stored_offset, ALIGNED_DATA_OFFSET);
+        assert_eq!(stored_offset, PAYLOAD_OFFSET as u64);
 
         // Check total size
         let expected_size = stored_offset as usize + num_nodes * feature_dim * 4;
@@ -1331,7 +1381,7 @@ mod tests {
             .open(temp_file.path())
             .unwrap();
 
-        file.write_all(MAGIC).unwrap();
+        file.write_all(FEATURE_MAGIC).unwrap();
         file.write_all(&(2u64).to_le_bytes()).unwrap();
         file.write_all(&(3u64).to_le_bytes()).unwrap();
         file.write_all(&0u64.to_le_bytes()).unwrap();
@@ -1351,8 +1401,8 @@ mod tests {
 
     #[test]
     fn test_reject_unaligned_data_offset() {
-        let mut bytes = vec![0u8; HEADER_SIZE + 32];
-        bytes[0..8].copy_from_slice(MAGIC);
+        let mut bytes = vec![0u8; HEADER_PREFIX_LEN + 32];
+        bytes[0..8].copy_from_slice(FEATURE_MAGIC);
         bytes[8..16].copy_from_slice(&1u64.to_le_bytes()); // 1 node
         bytes[16..24].copy_from_slice(&1u64.to_le_bytes()); // 1 dim
         bytes[24..32].copy_from_slice(&33u64.to_le_bytes()); // unaligned offset
@@ -1387,7 +1437,7 @@ mod tests {
 
     #[test]
     fn test_excessive_num_nodes() {
-        let mut bytes = vec![0u8; HEADER_SIZE];
+        let mut bytes = vec![0u8; HEADER_PREFIX_LEN];
         bytes[0..8].copy_from_slice(b"AETHFEAT");
         bytes[8..16].copy_from_slice(&u64::MAX.to_le_bytes()); // Absurd num_nodes
 
@@ -1402,7 +1452,7 @@ mod tests {
 
     #[test]
     fn test_wrong_magic() {
-        let mut bytes = vec![0u8; HEADER_SIZE + 100];
+        let mut bytes = vec![0u8; HEADER_PREFIX_LEN + 100];
         bytes[0..8].copy_from_slice(b"BADMAGIC"); // Wrong magic
         bytes[8..16].copy_from_slice(&10u64.to_le_bytes());
         bytes[16..24].copy_from_slice(&4u64.to_le_bytes());
@@ -1414,20 +1464,47 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// A width of zero is refused both ways, and a refused save leaves the
+    /// file that was there.
     #[test]
-    fn test_zero_feature_dim() {
-        let mut bytes = vec![0u8; HEADER_SIZE];
-        bytes[0..8].copy_from_slice(b"AETHFEAT");
-        bytes[8..16].copy_from_slice(&10u64.to_le_bytes()); // 10 nodes
-        bytes[16..24].copy_from_slice(&0u64.to_le_bytes()); // 0 dims (invalid)
+    fn zero_width_matrices_are_neither_written_nor_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("features.bin");
+        save_features(&path, [1.0f32], 1, 1).unwrap();
+        for save in [save_features_f16, save_features_bf16] {
+            assert!(save(&path, &[], 10, 0).is_err());
+        }
+        let err = save_features(&path, [], 10, 0).unwrap_err();
+        assert!(err.to_string().contains("feature_dim"), "{err}");
+        assert_eq!(FeatureStore::load(&path).unwrap().num_nodes(), 1);
 
-        let temp_file = NamedTempFile::new().unwrap();
-        std::fs::write(temp_file.path(), &bytes).unwrap();
+        let mut bytes = vec![0u8; 1024];
+        bytes[0..8].copy_from_slice(FEATURE_MAGIC);
+        bytes[8..16].copy_from_slice(&10u64.to_le_bytes());
+        bytes[24..32].copy_from_slice(&512u64.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let err = FeatureStore::load(&path).err().unwrap();
+        assert!(err.to_string().contains("feature_dim"), "{err}");
+    }
 
-        let result = FeatureStore::load(temp_file.path());
-        // Zero feature_dim could be considered valid (empty features) or invalid
-        // The important thing is it doesn't panic
-        let _ = result;
+    /// Every load is counted once, in decoded bytes whatever the file holds.
+    #[test]
+    fn telemetry_counts_every_read_path_alike() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f16.bin");
+        save_features_f16(&path, &[1.5; 10 * 8], 10, 8).unwrap();
+        let store = FeatureStore::load(&path).unwrap().with_telemetry();
+        store.get_batch(&[1u32, 2, 3]).unwrap();
+        store.get_batch_into(&[4, 5], &mut [0.0; 16]).unwrap();
+        store.get_into(6, &mut [0.0; 8]).unwrap();
+        assert!(store.get_batch(&[10u32]).is_err());
+        let t = store.telemetry().unwrap();
+        assert_eq!(
+            (t.batch_gets, t.single_gets, t.total_nodes_loaded),
+            (2, 1, 6)
+        );
+        assert_eq!(t.total_features_loaded, 6 * 8);
+        assert_eq!(t.total_bytes_loaded, 6 * 8 * 4);
     }
 
     #[test]
@@ -1442,7 +1519,7 @@ mod tests {
     #[test]
     fn test_overflow_in_data_size() {
         // num_nodes * feature_dim would overflow
-        let mut bytes = vec![0u8; HEADER_SIZE];
+        let mut bytes = vec![0u8; HEADER_PREFIX_LEN];
         bytes[0..8].copy_from_slice(b"AETHFEAT");
         bytes[8..16].copy_from_slice(&(u64::MAX / 2).to_le_bytes()); // huge nodes
         bytes[16..24].copy_from_slice(&1000u64.to_le_bytes()); // dims that cause overflow
@@ -1658,6 +1735,41 @@ mod tests {
         assert!(node_features.iter().all(|&x| x == 42.0));
     }
 
+    /// Split and unsplit gathers agree for every dtype and shape: batches
+    /// smaller than the thread count, uneven chunks, repeats, and one large
+    /// enough to split without waiting for a fault.
+    #[test]
+    fn split_gather_matches_the_serial_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (num_nodes, dim) = (5000usize, 33usize);
+        let features: Vec<f32> = (0..num_nodes * dim).map(|i| (i % 4093) as f32).collect();
+        for dtype in [FeatureDtype::F32, FeatureDtype::F16, FeatureDtype::BF16] {
+            let path = dir.path().join("f.bin");
+            write_feature_file(&path, &features, num_nodes, dim, dtype).unwrap();
+            let store = FeatureStore::load(&path).unwrap();
+            let large = GatherPlan::SPLIT_BYTES / store.gather.row_bytes + 1;
+            for batch in [1usize, 7, 65, 1000, large] {
+                let nodes: Vec<NodeId> = (0..batch)
+                    .map(|i| (i * 7919 % num_nodes) as NodeId)
+                    .collect();
+                let mut want = vec![0f32; batch * dim];
+                for (&n, row) in nodes.iter().zip(want.chunks_exact_mut(dim)) {
+                    store.get_into(n, row).unwrap();
+                }
+                assert!(
+                    store.get_batch(&nodes).unwrap() == want,
+                    "{dtype:?} {batch}"
+                );
+                let mut got = vec![0f32; batch * dim + 3];
+                store.get_batch_into(&nodes, &mut got).unwrap();
+                assert!(got[..batch * dim] == want, "{dtype:?} {batch} into");
+                let mut split = vec![-1f32; batch * dim];
+                store.gather_split(&nodes, &mut split);
+                assert!(split == want, "{dtype:?} {batch} split");
+            }
+        }
+    }
+
     /// The out-of-core path must be indistinguishable from the mapped one
     /// at the API, and must actually be paging (faults > 0) under a budget
     /// far smaller than the store.
@@ -1681,7 +1793,7 @@ mod tests {
         let page_size = crate::internal::uffd::page_size();
         let weights = Arc::new(PageWeights::from_node_degrees(
             &degrees,
-            mapped.features_start_offset as u64,
+            mapped.header.features_start_offset,
             feature_dim * 4,
             page_size,
         ));
@@ -1713,6 +1825,14 @@ mod tests {
         );
 
         // Single-row reads take the same path.
-        assert_eq!(paged.get(1234).unwrap(), mapped.get(1234).unwrap());
+        let mut row = vec![0f32; mapped.feature_dim()];
+        paged.get_into(1234, &mut row).unwrap();
+        assert_eq!(row, mapped.get(1234).unwrap());
+
+        // Lending accessors refuse: the bytes could fail after the return.
+        assert!(paged.is_paged() && !mapped.is_paged());
+        for err in [paged.get(1234).unwrap_err(), paged.features().unwrap_err()] {
+            assert!(err.to_string().contains("get_batch"), "{err}");
+        }
     }
 }

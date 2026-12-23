@@ -67,30 +67,33 @@ fn main_preregisters_mrs_ships_to_caller_threads() {
     }
     .expect("server reg_mr");
     let server_rkey = server_mr.rkey();
-    let server_qps: Vec<RdmaQp> = (0..NUM_SHARDS)
+    let server_qps: Vec<_> = (0..NUM_SHARDS)
         .map(|_| RdmaQp::create(&server_ctx, &DEFAULT_QP_CAP).expect("server qp"))
         .collect();
 
     // -------- client side --------
     let client_ctx = Arc::new(RdmaContext::open(256, ROCE_V2_GID_INDEX).expect("client open"));
-    let pool = Arc::new(
-        ShardedQpPool::new(
-            &client_ctx,
-            ShardedConfig {
-                num_shards: NUM_SHARDS,
-                qp_cap: DEFAULT_QP_CAP,
-                worker_cores: vec![],
-                ..Default::default()
-            },
-        )
-        .expect("pool"),
-    );
+    let pool = ShardedQpPool::create(
+        &client_ctx,
+        ShardedConfig {
+            num_shards: NUM_SHARDS,
+            qp_cap: DEFAULT_QP_CAP,
+            worker_cores: vec![],
+            ..Default::default()
+        },
+    )
+    .expect("pool");
     let client_eps = pool.endpoints(&client_ctx);
     let server_eps: Vec<_> = server_qps.iter().map(|q| q.endpoint(&server_ctx)).collect();
-    for (sqp, cep) in server_qps.iter().zip(&client_eps) {
-        sqp.connect(&server_ctx, cep).unwrap();
-    }
-    pool.connect_all(&client_ctx, &server_eps).unwrap();
+    let _server_qps: Vec<RdmaQp> = server_qps
+        .into_iter()
+        .zip(&client_eps)
+        .map(|(qp, peer)| qp.connect(&server_ctx, peer).expect("server connect"))
+        .collect();
+    let pool = Arc::new(
+        pool.connect_all(&client_ctx, &server_eps)
+            .expect("client connect_all"),
+    );
 
     // Pre-register N MRs in the main thread and keep them in a Vec,
     // one MR per caller thread. Move each via the thread closure.
@@ -152,8 +155,10 @@ fn main_preregisters_mrs_ships_to_caller_threads() {
                     let feat_bytes = &slot[schema.feature_offset_in_slot
                         ..schema.feature_offset_in_slot + FEATURE_DIM * 4];
                     let got: Vec<f32> = feat_bytes
-                        .chunks_exact(4)
-                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c))
                         .collect();
                     if got != expected[node] {
                         errors.push(format!(

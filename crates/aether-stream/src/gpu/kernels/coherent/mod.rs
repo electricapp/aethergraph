@@ -1,5 +1,6 @@
 //! K3.3 coherent placement apply via the driver (Grace NVLink-C2C).
 
+use crate::gpu::driver::{bind, check};
 use aethergraph_core::{CoherentAllocation, CoherentPlacementHint};
 use cudarc::driver::{CudaStream, sys};
 use std::sync::Arc;
@@ -18,16 +19,16 @@ pub fn apply_coherent_placement(
     alloc: CoherentAllocation,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let ctx = stream.context();
-    ctx.bind_to_thread()?;
+    bind(ctx)?;
     let device = ctx.cu_device();
     let bytes = usize::try_from(alloc.bytes)?;
     let advise = |advice: sys::CUmem_advise, location: sys::CUdevice| {
         // SAFETY: the range is the caller's allocation on this context,
         // which is current; `advice` and `location` are valid values.
         let res = unsafe { sys::cuMemAdvise(alloc.device_ptr, bytes, advice, location) };
-        driver_ok(res, "cuMemAdvise")
+        check(res, "cuMemAdvise")
     };
-    match alloc.hint {
+    let applied = match alloc.hint {
         CoherentPlacementHint::PreferCpu => advise(
             sys::CUmem_advise::CU_MEM_ADVISE_SET_PREFERRED_LOCATION,
             CU_DEVICE_CPU,
@@ -49,15 +50,8 @@ pub fn apply_coherent_placement(
             let res = unsafe {
                 sys::cuMemPrefetchAsync(alloc.device_ptr, bytes, device, stream.cu_stream())
             };
-            driver_ok(res, "cuMemPrefetchAsync")
+            check(res, "cuMemPrefetchAsync")
         }
-    }
-}
-
-fn driver_ok(res: sys::CUresult, what: &str) -> Result<(), Box<dyn std::error::Error>> {
-    if res == sys::CUresult::CUDA_SUCCESS {
-        Ok(())
-    } else {
-        Err(format!("{what} failed: {res:?}").into())
-    }
+    };
+    Ok(applied?)
 }

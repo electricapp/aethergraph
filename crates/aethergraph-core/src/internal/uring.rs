@@ -1,26 +1,26 @@
-//! io_uring utilities for proper O_DIRECT and SQPOLL usage.
+//! io_uring utilities: ring setup, thread ownership and batch reads.
 //!
-//! This module provides the low-level primitives needed for correct io_uring usage:
-//! - O_DIRECT file opening (required for IOPOLL)
-//! - SQPOLL-aware submission (check NEED_WAKEUP before syscall)
+//! [`open_ring`] is where every store gets its rings. They submit from the
+//! thread that reads, unless the deployment opted into a kernel poller with
+//! `AETHERGRAPH_SQPOLL=1` or `AETHERGRAPH_SQPOLL_CPU=<cpu>` (see [`Poller`]).
 //!
 //! The aligned landing buffers O_DIRECT requires live in
 //! [`crate::internal::aligned`].
 
 #![cfg(target_os = "linux")]
 
-use crate::internal::{
-    aligned::AlignedBufferPool, device::provided_buffers::ProvidedBufferRingSpec,
-};
+use crate::internal::{aligned::AlignedBufferPool, device::ProvidedBufferRingSpec};
 use anyhow::{Context, Result};
 use io_uring::types::BufRingEntry;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::fs::File;
+use std::marker::PhantomData;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::time::{Duration, Instant};
 use tracing::{debug, trace, warn};
 
 /// Default io_uring SQ/CQ depth.
@@ -54,7 +54,6 @@ struct ProvidedBufferRing {
 // owning lane thread therefore cannot introduce concurrent descriptor mutation.
 unsafe impl Send for ProvidedBufferRing {}
 
-#[allow(dead_code)] // helpers used once the descriptor ring is registered
 impl ProvidedBufferRing {
     fn new(spec: ProvidedBufferRingSpec, buf_len: u32) -> Result<Self> {
         anyhow::ensure!(
@@ -86,14 +85,7 @@ impl ProvidedBufferRing {
         let buffer_bytes = entries
             .checked_mul(buf_len as usize)
             .context("provided-buffer landing slab size overflows usize")?;
-        let mut buffers = Vec::<u8>::new();
-        buffers
-            .try_reserve_exact(buffer_bytes)
-            .context("failed to allocate provided-buffer landing slab")?;
-        // SAFETY: `u8` permits every bit pattern; the reservation above makes
-        // `buffer_bytes` bytes available and the kernel fills them before a
-        // selected buffer is consumed.
-        unsafe { buffers.set_len(buffer_bytes) };
+        let mut buffers = vec![0u8; buffer_bytes];
 
         for bid in 0..spec.entries {
             let offset = usize::from(bid) * buf_len as usize;
@@ -137,13 +129,17 @@ impl ProvidedBufferRing {
         .context("failed to register provided-buffer ring")
     }
 
-    /// Return `bid` to the provided-buffer ring so the kernel can select it again.
-    fn republish(&self, bid: u16) -> Result<()> {
-        anyhow::ensure!(
-            bid < self.spec.entries,
-            "buffer id {bid} out of range for {}-entry ring",
-            self.spec.entries
-        );
+    /// The first `len` bytes of buffer `bid`.
+    ///
+    /// `bid` must be checked out: the kernel writes a published buffer.
+    fn payload(&self, bid: u16, len: usize) -> &[u8] {
+        let start = usize::from(bid) * self.buf_len as usize;
+        &self.buffers[start..start + len]
+    }
+
+    /// Return checked-out buffer `bid` to the ring for the kernel to select.
+    fn republish(&self, bid: u16) {
+        debug_assert!(bid < self.spec.entries);
         let mask = self.spec.entries - 1;
         // SAFETY: `ring` is the live descriptor array.
         let tail_ptr = unsafe { BufRingEntry::tail(self.ring.as_ptr()) };
@@ -155,13 +151,34 @@ impl ProvidedBufferRing {
         let entry_ptr = unsafe { self.ring.as_ptr().add(slot) };
         // SAFETY: `entry_ptr` points inside the descriptor ring.
         let entry = unsafe { &mut *entry_ptr };
+        // Field by field: slot 0's reserved word is the ring tail.
         let offset = usize::from(bid) * self.buf_len as usize;
         entry.set_addr(self.buffers.as_ptr().wrapping_add(offset) as u64);
         entry.set_len(self.buf_len);
         entry.set_bid(bid);
-        core::sync::atomic::fence(Ordering::Release);
         tail_atom.store(tail.wrapping_add(1), Ordering::Release);
-        Ok(())
+    }
+}
+
+/// A completed [`UringHandle::read_buffer_select`]: the bytes read, in the
+/// landing buffer the kernel picked. Dropping it hands the buffer back.
+pub struct SelectedBuffer<'a> {
+    ring: &'a ProvidedBufferRing,
+    bid: u16,
+    len: usize,
+}
+
+impl std::ops::Deref for SelectedBuffer<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.ring.payload(self.bid, self.len)
+    }
+}
+
+impl Drop for SelectedBuffer<'_> {
+    fn drop(&mut self) {
+        self.ring.republish(self.bid);
     }
 }
 
@@ -223,28 +240,9 @@ impl DirectIoAlignment {
     }
 
     fn from_statx(file: &File) -> Option<Self> {
-        // STATX_DIOALIGN, from <linux/stat.h>.
-        const STATX_DIOALIGN: libc::c_uint = 0x0000_2000;
-        // SAFETY: an all-zero statx is a valid out-parameter the kernel fills.
-        let mut st: libc::statx = unsafe { std::mem::zeroed() };
-        // SAFETY: `file` provides a live fd; with AT_EMPTY_PATH and an empty
-        // path the fd itself is the target, and `st` is a valid out-pointer.
-        let rc = unsafe {
-            libc::statx(
-                file.as_raw_fd(),
-                c"".as_ptr(),
-                libc::AT_EMPTY_PATH,
-                STATX_DIOALIGN,
-                &mut st,
-            )
-        };
-        // The mask reports what the kernel actually filled in; a kernel that
-        // does not know the flag succeeds and simply leaves it clear. Zero
-        // alignments mean the file cannot do O_DIRECT, which the open itself
-        // then reports.
-        if rc != 0 || st.stx_mask & STATX_DIOALIGN == 0 {
-            return None;
-        }
+        let st = statx_dio(file)?;
+        // Zero alignments mean the file cannot do O_DIRECT, which the open
+        // itself then reports.
         let offset = st.stx_dio_offset_align as usize;
         let memory = st.stx_dio_mem_align as usize;
         (offset.is_power_of_two() && memory.is_power_of_two()).then_some(Self { offset, memory })
@@ -262,11 +260,32 @@ impl std::fmt::Display for DirectIoAlignment {
     }
 }
 
-/// The logical block size ext4 or XFS checks O_DIRECT reads against: the
-/// block device's, from sysfs. `None` for any other filesystem or a device
-/// sysfs does not describe.
-fn block_fs_logical_block_size(file: &File) -> Option<usize> {
-    use std::os::unix::fs::MetadataExt;
+/// `file`'s statx with its O_DIRECT alignments filled in, or `None` where
+/// the kernel does not report them (`STATX_DIOALIGN`, Linux 6.1).
+pub(crate) fn statx_dio(file: &File) -> Option<libc::statx> {
+    // STATX_DIOALIGN, from <linux/stat.h>.
+    const STATX_DIOALIGN: libc::c_uint = 0x0000_2000;
+    // SAFETY: an all-zero statx is a valid out-parameter the kernel fills.
+    let mut st: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` provides a live fd; with AT_EMPTY_PATH and an empty
+    // path the fd itself is the target, and `st` is a valid out-pointer.
+    let rc = unsafe {
+        libc::statx(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            STATX_DIOALIGN,
+            &mut st,
+        )
+    };
+    // A kernel that does not know the flag succeeds and leaves it clear in
+    // the mask.
+    (rc == 0 && st.stx_mask & STATX_DIOALIGN != 0).then_some(st)
+}
+
+/// Whether `file` lives on ext4 or XFS, which map file blocks straight onto
+/// their block device and leave them there.
+pub(crate) fn on_ext4_or_xfs(file: &File) -> bool {
     const EXT_SUPER_MAGIC: libc::c_long = 0xEF53;
     const XFS_SUPER_MAGIC: libc::c_long = 0x5846_5342;
 
@@ -274,11 +293,19 @@ fn block_fs_logical_block_size(file: &File) -> Option<usize> {
     let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: `file` is a live fd and `fs` a valid out-pointer.
     if unsafe { libc::fstatfs(file.as_raw_fd(), &mut fs) } != 0 {
-        return None;
+        return false;
     }
     #[allow(clippy::unnecessary_cast)] // f_type's width differs by target.
     let fs_type = fs.f_type as libc::c_long;
-    if fs_type != EXT_SUPER_MAGIC && fs_type != XFS_SUPER_MAGIC {
+    fs_type == EXT_SUPER_MAGIC || fs_type == XFS_SUPER_MAGIC
+}
+
+/// The logical block size ext4 or XFS checks O_DIRECT reads against: the
+/// block device's, from sysfs. `None` for any other filesystem or a device
+/// sysfs does not describe.
+fn block_fs_logical_block_size(file: &File) -> Option<usize> {
+    use std::os::unix::fs::MetadataExt;
+    if !on_ext4_or_xfs(file) {
         return None;
     }
     let dev = file.metadata().ok()?.dev();
@@ -390,11 +417,11 @@ pub fn open_direct_or_fallback(path: impl AsRef<Path>) -> Result<(File, bool)> {
 
 /// One ring plus its reusable landing buffers.
 ///
-/// The landing buffers live with the ring under one lock, so per-batch
+/// The landing buffers live with the ring on its thread, so per-batch
 /// buffer setup amortizes to steady state: a batch lands in the previous
 /// batch's allocation, and buffers only grow when a larger batch arrives.
 pub struct UringLane {
-    pub handle: UringHandle,
+    pub handle: UringHandle<OneThread>,
     /// Reusable O_DIRECT landing slots.
     pool: Option<AlignedBufferPool>,
     /// Reusable buffered-I/O landing bytes, stored as `f32` lanes so the
@@ -415,7 +442,7 @@ enum NvmeSlot {
 }
 
 impl UringLane {
-    pub fn new(handle: UringHandle) -> Self {
+    pub fn new(handle: UringHandle<OneThread>) -> Self {
         Self {
             handle,
             pool: None,
@@ -508,17 +535,62 @@ impl UringLane {
     }
 }
 
-/// Optional CPU to pin SQPOLL kernel threads to, read once from
-/// `AETHERGRAPH_SQPOLL_CPU`. Unpinned SQPOLL threads migrate freely and can
-/// land on the cores running samplers; deployments that pin their compute
-/// threads should park the poller on a housekeeping core.
-fn sqpoll_cpu() -> Option<u32> {
-    static CPU: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    *CPU.get_or_init(|| {
-        std::env::var("AETHERGRAPH_SQPOLL_CPU")
-            .ok()
-            .and_then(|v| v.parse().ok())
-    })
+/// Whether rings get a kernel thread that polls their submission queue
+/// (SQPOLL, and IOPOLL on an O_DIRECT file), and which CPU it is pinned to.
+///
+/// Off by default. A poller spares the reading thread its `io_uring_enter`
+/// calls, which can shorten a batch that arrives after a pause, but it keeps
+/// a core spinning through pauses of up to [`POLLER_IDLE_MS`], and slows
+/// batches that follow each other closely. Every ring gets its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Poller {
+    Off,
+    On { cpu: Option<u32> },
+}
+
+/// How long a poller spins without work before it sleeps.
+const POLLER_IDLE_MS: u32 = 1000;
+
+impl Poller {
+    /// The process's choice, read once from `AETHERGRAPH_SQPOLL` and
+    /// `AETHERGRAPH_SQPOLL_CPU`.
+    fn configured() -> Self {
+        static POLLER: std::sync::OnceLock<Poller> = std::sync::OnceLock::new();
+        *POLLER.get_or_init(|| {
+            let var = |name| std::env::var(name).ok();
+            Self::parse(
+                var("AETHERGRAPH_SQPOLL").as_deref(),
+                var("AETHERGRAPH_SQPOLL_CPU").as_deref(),
+            )
+        })
+    }
+
+    /// `enable` decides when given; otherwise naming a CPU is the opt-in.
+    fn parse(enable: Option<&str>, cpu: Option<&str>) -> Self {
+        let pinned = cpu.and_then(|v| match v.trim().parse() {
+            Ok(cpu) => Some(cpu),
+            Err(_) => {
+                warn!("AETHERGRAPH_SQPOLL_CPU={v} is not a CPU number; ignored");
+                None
+            }
+        });
+        match enable.map(str::trim) {
+            Some("1") => Self::On { cpu: pinned },
+            Some("0" | "") => Self::Off,
+            Some(other) => {
+                warn!("AETHERGRAPH_SQPOLL={other} is neither 0 nor 1; no kernel poller");
+                Self::Off
+            }
+            None => pinned.map_or(Self::Off, |cpu| Self::On { cpu: Some(cpu) }),
+        }
+    }
+
+    fn cpu(self) -> Option<u32> {
+        match self {
+            Self::Off => None,
+            Self::On { cpu } => cpu,
+        }
+    }
 }
 
 /// Build a ring with no kernel poller, taking the modern setup flags the
@@ -541,18 +613,48 @@ fn sqpoll_cpu() -> Option<u32> {
 /// and defers it to the next `io_uring_enter` with `GETEVENTS` — exactly
 /// the submit-then-wait shape of a batch gather. It requires
 /// `SINGLE_ISSUER`, and both demand that every submission come from the
-/// task that *created* the ring. That holds only because a [`RingPool`]
-/// lane builds its ring on its own thread and never lets it leave; a ring
-/// shared through a mutex and driven from a blocking pool would fail
-/// submission with `EEXIST`. Pass `single_issuer = false` for any ring not
-/// owned by exactly one thread for its whole life.
+/// task that *created* the ring; the kernel refuses any other with `EEXIST`.
+/// Pass `single_issuer = true` only for a [`UringHandle<OneThread>`], which
+/// cannot leave that thread.
 ///
 /// Each flag is dropped individually if the kernel rejects it, so an older
 /// kernel loses only the flags it lacks.
+///
+/// Recent kernels charge a ring's queues, about 100 bytes an entry, to the
+/// user's locked-memory limit along with every registered buffer. When that
+/// runs short the ring gets shallower: it then takes more trips to fill the
+/// device queue, where no ring at all would mean one read at a time.
 fn build_plain_ring(
     entries: u32,
     single_issuer: bool,
 ) -> Result<(io_uring::IoUring, &'static str)> {
+    /// A ring this shallow fits a limit of a few pages.
+    const MIN_ENTRIES: u32 = 64;
+    let mut depth = entries;
+    loop {
+        match build_plain_ring_of(depth, single_issuer) {
+            Err(e) if e.raw_os_error() == Some(libc::ENOMEM) && depth > MIN_ENTRIES => {
+                depth = (depth / 4).max(MIN_ENTRIES);
+            }
+            built => {
+                if built.is_ok() && depth < entries {
+                    warn!(
+                        depth,
+                        "locked-memory limit (ulimit -l) too low for a full io_uring; \
+                         using a shallower one"
+                    );
+                }
+                return built.context("failed to create io_uring");
+            }
+        }
+    }
+}
+
+/// [`build_plain_ring`] at exactly `entries` deep.
+fn build_plain_ring_of(
+    entries: u32,
+    single_issuer: bool,
+) -> std::io::Result<(io_uring::IoUring, &'static str)> {
     // Most capable first; each attempt drops what the previous could not
     // get. The returned label names the rung actually reached, so a silent
     // fall to a lesser setup is observable rather than something that has
@@ -590,13 +692,12 @@ fn build_plain_ring(
                 debug!(tier, ?flags, "io_uring initialized without a kernel poller");
                 return Ok((ring, tier));
             }
+            // No flag changes how much memory the queues take.
+            Err(e) if e.raw_os_error() == Some(libc::ENOMEM) => return Err(e),
             Err(e) => last_err = Some(e),
         }
     }
-    Err(anyhow::Error::from(last_err.unwrap_or_else(|| {
-        std::io::Error::other("io_uring setup failed")
-    })))
-    .context("failed to create io_uring")
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("io_uring setup failed")))
 }
 
 /// Name the rung a flag set corresponds to, for logging and assertions.
@@ -617,6 +718,11 @@ fn ring_tier(flags: &[&str]) -> &'static str {
 /// A job handed to a ring-owning thread.
 type RingJob<T> = Box<dyn FnOnce(&mut T) + Send + 'static>;
 
+/// Lane count for a store's ring pool: one per CPU, at most four.
+pub fn default_lanes() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 4))
+}
+
 /// A pool of rings, each owned outright by one thread.
 ///
 /// Each lane is created *on* its own thread and never leaves it. Callers
@@ -625,155 +731,156 @@ type RingJob<T> = Box<dyn FnOnce(&mut T) + Send + 'static>;
 ///
 /// That property is what the ring setup depends on. `SINGLE_ISSUER`, and
 /// `DEFER_TASKRUN` which requires it, both demand that every submission
-/// come from the task that created the ring — see [`build_plain_ring`].
-/// Sharing a ring behind a lock cannot promise that when the caller runs
-/// on a pool thread chosen per task, as `spawn_blocking` does.
+/// come from the task that created the ring — see [`build_plain_ring`]. So
+/// `T` need not be `Send`: it is built, used and dropped on its lane.
 ///
 /// Owning the ring on a known thread also keeps the async caller off the
 /// tokio blocking pool: awaiting a lane's reply occupies no blocking slot
 /// for the length of a gather.
-pub struct RingPool<T: Send + 'static> {
-    /// One queue per lane thread. Dropping these ends the threads.
-    txs: Vec<crossbeam_channel::Sender<RingJob<T>>>,
-    /// Round-robin cursor over `txs`.
-    next: std::sync::atomic::AtomicUsize,
-    workers: Vec<std::thread::JoinHandle<()>>,
+pub struct RingPool<T: 'static> {
+    /// The one queue every lane takes jobs from: whichever lane is free
+    /// serves next, and a dead lane simply stops taking. Declared before
+    /// `_threads` so dropping the pool closes it before joining them.
+    jobs: crossbeam_channel::Sender<RingJob<T>>,
+    /// Lanes that came up.
+    live: usize,
+    _threads: LaneThreads,
 }
 
-impl<T: Send + 'static> RingPool<T> {
+/// A pool's threads, joined on drop: a lane owns its ring, so the join is
+/// what guarantees no submission outlives the pool.
+struct LaneThreads(Vec<std::thread::JoinHandle<()>>);
+
+impl Drop for LaneThreads {
+    fn drop(&mut self) {
+        for handle in self.0.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl<T: 'static> RingPool<T> {
     /// Spawn `lanes` threads, each building its own `T` with `make`.
     ///
     /// `make` runs on the lane thread, which is the whole point: a ring
     /// built here is submitted to only by this thread for its lifetime.
-    /// Lanes whose `make` returns `None` are dropped from the pool;
-    /// `None` overall means not one came up.
+    /// Lanes whose `make` returns `None` never join the pool; `None`
+    /// overall means not one came up.
     pub fn new<F>(lanes: usize, name: &str, make: F) -> Option<Self>
     where
         F: Fn(usize) -> Option<T> + Send + Clone + 'static,
     {
-        // Each lane reports its own index with its outcome: reports arrive
-        // in whatever order the lanes finish building, so pairing them
-        // with senders by arrival order would keep a dead lane's queue and
-        // drop a live one's.
-        let (ready_tx, ready_rx) = crossbeam_channel::bounded::<(usize, bool)>(lanes.max(1));
-        let mut txs = Vec::with_capacity(lanes);
-        let mut workers = Vec::with_capacity(lanes);
+        let (jobs, queue) = crossbeam_channel::unbounded::<RingJob<T>>();
+        let (ready_tx, ready_rx) = crossbeam_channel::bounded::<()>(lanes);
+        let mut threads = Vec::with_capacity(lanes);
 
         for idx in 0..lanes {
-            let (tx, rx) = crossbeam_channel::unbounded::<RingJob<T>>();
+            let queue = queue.clone();
             let make = make.clone();
             let ready_tx = ready_tx.clone();
             let spawned = std::thread::Builder::new()
                 .name(format!("{name}-{idx}"))
                 .spawn(move || {
                     let Some(mut resource) = make(idx) else {
-                        let _ = ready_tx.send((idx, false));
+                        trace!("ring lane {idx} did not initialize");
                         return;
                     };
-                    let _ = ready_tx.send((idx, true));
+                    let _ = ready_tx.send(());
                     drop(ready_tx);
-                    // Ends when every sender is dropped, i.e. on pool drop.
-                    while let Ok(job) = rx.recv() {
+                    // Ends when the sender is dropped, i.e. on pool drop.
+                    while let Ok(job) = queue.recv() {
                         job(&mut resource);
                     }
                 });
             match spawned {
-                Ok(handle) => {
-                    txs.push((idx, tx));
-                    workers.push(handle);
-                }
+                Ok(handle) => threads.push(handle),
                 Err(e) => warn!("failed to spawn ring lane {idx}: {e}"),
             }
         }
+        // Only lanes hold receivers, so the queue closes once all are gone.
+        drop(queue);
         drop(ready_tx);
 
-        // Wait for every lane to report, so a pool that returns Some really
-        // has rings behind it rather than threads that failed to build one.
-        // A lane whose `make` panicked never reports; the channel closes
-        // once every lane thread has either reported or exited.
-        let mut ready = vec![false; lanes];
-        while let Ok((idx, ok)) = ready_rx.recv() {
-            ready[idx] = ok;
-        }
-        let live: Vec<_> = txs
-            .into_iter()
-            .filter_map(|(idx, tx)| {
-                if !ready[idx] {
-                    // The thread exited; its queue would never be serviced.
-                    trace!("ring lane {idx} did not initialize");
-                }
-                ready[idx].then_some(tx)
-            })
-            .collect();
-        if live.is_empty() {
+        // Ends once every lane has reported or exited, so a pool that
+        // returns Some really has rings behind it.
+        let live = ready_rx.iter().count();
+        let threads = LaneThreads(threads);
+        if live == 0 {
             return None;
         }
-        debug!("{name}: {} ring lane(s) initialized", live.len());
-        Some(Self {
-            txs: live,
-            next: std::sync::atomic::AtomicUsize::new(0),
-            workers,
-        })
+        let pool = Self {
+            jobs,
+            live,
+            _threads: threads,
+        };
+        debug!("{name}: {} ring lane(s) initialized", pool.lanes());
+        Some(pool)
     }
 
-    /// Number of live lanes.
+    /// Number of lanes that came up.
     pub fn lanes(&self) -> usize {
-        self.txs.len()
+        self.live
     }
 
-    /// Run `job` on the next lane and hand back its result.
+    /// Run `job` on the next free lane and hand back its result.
     ///
     /// The returned receiver resolves when the lane finishes. An `Err`
-    /// means the lane thread died (it panicked mid-job), which the caller
-    /// should treat the same as an I/O failure.
+    /// means the lane died running this job (it panicked) or none is left,
+    /// which the caller should treat the same as an I/O failure.
     pub fn submit<R, F>(&self, job: F) -> tokio::sync::oneshot::Receiver<R>
     where
         R: Send + 'static,
         F: FnOnce(&mut T) -> R + Send + 'static,
     {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        let idx = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % self.txs.len();
-        let boxed: RingJob<T> = Box::new(move |resource| {
+        self.enqueue(Box::new(move |resource| {
             // A dropped receiver (caller cancelled) is not an error; the
             // work still ran to completion on the lane, which is what keeps
             // the ring's own invariants intact.
             let _ = reply_tx.send(job(resource));
-        });
-        if self.txs[idx].send(boxed).is_err() {
-            // Sender alive but receiver gone means the lane thread exited;
-            // dropping reply_tx surfaces that as a receive error.
-            trace!("ring lane {idx} is gone; job dropped");
-        }
+        }));
         reply_rx
     }
-}
 
-impl<T: Send + 'static> Drop for RingPool<T> {
-    fn drop(&mut self) {
-        // Close the queues first so each loop sees a disconnect and ends,
-        // then wait: the lane owns its ring, and joining before the thread
-        // returns is what guarantees no submission outlives the pool.
-        self.txs.clear();
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
+    /// Run `job` on the next free lane and wait for its result on this
+    /// thread. `None` is [`submit`](Self::submit)'s `Err`.
+    pub fn run<R, F>(&self, job: F) -> Option<R>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut T) -> R + Send + 'static,
+    {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.enqueue(Box::new(move |resource| {
+            let _ = reply_tx.send(job(resource));
+        }));
+        reply_rx.recv().ok()
+    }
+
+    fn enqueue(&self, job: RingJob<T>) {
+        if self.jobs.send(job).is_err() {
+            // Dropping the job drops its reply channel, which the caller sees.
+            trace!("every ring lane is gone; job dropped");
         }
     }
 }
 
-/// SQPOLL-aware io_uring wrapper.
+/// Owner of a ring any thread may submit to, one at a time.
+#[derive(Debug)]
+pub enum AnyThread {}
+
+/// Owner of a ring only the thread that built it may submit to. Not `Send`,
+/// so neither is a [`UringHandle`] or a [`UringLane`] marked with it.
+#[derive(Debug)]
+pub struct OneThread(PhantomData<*const ()>);
+
+/// An io_uring and what is registered with it.
 ///
-/// Handles the complexity of SQPOLL mode correctly:
-/// - Only calls io_uring_enter() when the kernel thread needs wakeup
-/// - Uses registered file descriptors properly
-/// - Manages IOPOLL completion polling
-pub struct UringHandle {
+/// `Owner` says which threads may use it. [`Self::new_thread_owned`] takes
+/// setup flags that tie the ring to its creator, and a batch that can
+/// neither submit nor drain aborts the process, so that constructor exists
+/// only for [`OneThread`]. The polled ones suit either.
+pub struct UringHandle<Owner = AnyThread> {
     ring: io_uring::IoUring,
-    /// SQ/CQ depth the ring was built with.
-    entries: u32,
-    /// Whether SQPOLL is enabled
-    sqpoll_enabled: bool,
-    /// Whether IOPOLL is enabled
-    iopoll_enabled: bool,
     /// Registered file descriptor index (if any)
     registered_fd: Option<u32>,
     /// Registered fixed-buffer region as (base address, length), if any.
@@ -784,9 +891,35 @@ pub struct UringHandle {
     /// [`build_plain_ring`]. `"sqpoll"` for the kernel-poller rings, which
     /// do not use that ladder.
     tier: &'static str,
+    _owner: PhantomData<Owner>,
 }
 
-impl UringHandle {
+impl UringHandle<OneThread> {
+    /// A ring for the calling thread, which keeps it for its whole life.
+    ///
+    /// That ownership is what lets the ring ask for `SINGLE_ISSUER` and
+    /// `DEFER_TASKRUN`; see [`build_plain_ring`].
+    ///
+    /// No SQPOLL: the point of deferred task-work is to avoid a kernel
+    /// poller burning a core, and the two are mutually exclusive anyway.
+    pub fn new_thread_owned(entries: u32) -> Result<Self> {
+        let (ring, tier) = build_plain_ring(entries, true)?;
+        Ok(Self::over(ring, tier))
+    }
+}
+
+impl<Owner> UringHandle<Owner> {
+    fn over(ring: io_uring::IoUring, tier: &'static str) -> Self {
+        Self {
+            ring,
+            registered_fd: None,
+            registered_buf: None,
+            provided_buf_ring: None,
+            tier,
+            _owner: PhantomData,
+        }
+    }
+
     /// Create an io_uring handle with SQPOLL + IOPOLL for `file`.
     ///
     /// The kernel rejects every polled read on a file not opened with
@@ -799,26 +932,13 @@ impl UringHandle {
     /// * `entries` - Number of SQ/CQ entries (power of 2, typically 256)
     /// * `sqpoll_idle_ms` - Kernel thread idle timeout in ms (typically 1000)
     pub fn new_polled(entries: u32, sqpoll_idle_ms: u32, _file: DirectFile<'_>) -> Result<Self> {
-        // Try full SQPOLL + IOPOLL first
         let mut builder = io_uring::IoUring::builder();
         builder.setup_sqpoll(sqpoll_idle_ms).setup_iopoll();
-        if let Some(cpu) = sqpoll_cpu() {
+        if let Some(cpu) = Poller::configured().cpu() {
             builder.setup_sqpoll_cpu(cpu);
         }
         match builder.build(entries) {
-            Ok(ring) => {
-                debug!("io_uring initialized with SQPOLL + IOPOLL");
-                Ok(Self {
-                    ring,
-                    entries,
-                    sqpoll_enabled: true,
-                    iopoll_enabled: true,
-                    registered_fd: None,
-                    registered_buf: None,
-                    provided_buf_ring: None,
-                    tier: "sqpoll",
-                })
-            }
+            Ok(ring) => Ok(Self::over(ring, "sqpoll")),
             Err(e) => {
                 warn!("SQPOLL/IOPOLL failed ({}), trying SQPOLL-only", e);
                 // Full fallback chain: SQPOLL+IOPOLL -> SQPOLL-only -> standard io_uring
@@ -836,81 +956,22 @@ impl UringHandle {
     /// * `entries` - Number of SQ/CQ entries (power of 2, typically 256)
     /// * `sqpoll_idle_ms` - Kernel thread idle timeout in ms (typically 1000)
     pub fn new_sqpoll_only(entries: u32, sqpoll_idle_ms: u32) -> Result<Self> {
-        // Try SQPOLL without IOPOLL
         let mut builder = io_uring::IoUring::builder();
         builder.setup_sqpoll(sqpoll_idle_ms);
-        if let Some(cpu) = sqpoll_cpu() {
+        if let Some(cpu) = Poller::configured().cpu() {
             builder.setup_sqpoll_cpu(cpu);
         }
         match builder.build(entries) {
-            Ok(ring) => {
-                debug!("io_uring initialized with SQPOLL (no IOPOLL)");
-                Ok(Self {
-                    ring,
-                    entries,
-                    sqpoll_enabled: true,
-                    iopoll_enabled: false,
-                    registered_fd: None,
-                    registered_buf: None,
-                    provided_buf_ring: None,
-                    tier: "sqpoll",
-                })
-            }
+            Ok(ring) => Ok(Self::over(ring, "sqpoll")),
             Err(e) => {
                 warn!("SQPOLL failed ({}), trying standard io_uring", e);
-                // Fallback to standard io_uring, with the cheap modern
-                // setup flags where the kernel has them. Not single-issuer:
-                // this constructor makes no promise about which thread
-                // submits afterwards.
+                // Standard io_uring, with the cheap modern setup flags where
+                // the kernel has them. Not single-issuer: this constructor
+                // makes no promise about which thread submits afterwards.
                 let (ring, tier) = build_plain_ring(entries, false)?;
-                Ok(Self {
-                    ring,
-                    entries,
-                    sqpoll_enabled: false,
-                    iopoll_enabled: false,
-                    registered_fd: None,
-                    registered_buf: None,
-                    provided_buf_ring: None,
-                    tier,
-                })
+                Ok(Self::over(ring, tier))
             }
         }
-    }
-
-    /// A ring for a caller that owns it on one thread for its whole life —
-    /// a [`RingPool`] lane.
-    ///
-    /// That ownership is what lets the ring ask for `SINGLE_ISSUER` and
-    /// `DEFER_TASKRUN`; see [`build_plain_ring`]. Calling this and then
-    /// submitting from a second thread fails at submission with `EEXIST`,
-    /// so it is deliberately separate from [`Self::new`] rather than a
-    /// flag on it.
-    ///
-    /// No SQPOLL: the point of deferred task-work is to avoid a kernel
-    /// poller burning a core, and the two are mutually exclusive anyway.
-    pub fn new_thread_owned(entries: u32) -> Result<Self> {
-        let (ring, tier) = build_plain_ring(entries, true)?;
-        Ok(Self {
-            ring,
-            entries,
-            sqpoll_enabled: false,
-            iopoll_enabled: false,
-            registered_fd: None,
-            registered_buf: None,
-            provided_buf_ring: None,
-            tier,
-        })
-    }
-
-    /// SQ/CQ depth this ring was built with.
-    pub fn entries(&self) -> u32 {
-        self.entries
-    }
-
-    /// Completion-queue capacity: the most reads that can be in flight
-    /// before completions spill to the kernel's overflow list.
-    pub fn cq_entries(&self) -> u32 {
-        self.ring.params().cq_entries()
     }
 
     /// Whether completions post only on an `io_uring_enter` that carries
@@ -1048,73 +1109,61 @@ impl UringHandle {
         self.provided_buf_ring.is_some()
     }
 
-    /// Submit one `Read` with `IOSQE_BUFFER_SELECT` against the registered
-    /// provided-buffer group. Returns the CQE buffer id on success.
+    /// Read up to `len` bytes at `offset` into a buffer the kernel picks from
+    /// the registered provided-buffer group.
     ///
-    /// The selected buffer stays checked out until
-    /// [`Self::republish_provided_buffer`] — do not republish before copying
-    /// the payload out, or the kernel may overwrite it.
-    ///
-    /// Requires a prior [`Self::register_provided_buffer_ring`]. Completions
-    /// are matched by `user_data` so a shared ring with prior CQEs cannot
-    /// return the wrong entry.
+    /// The payload is the bytes actually read, so a read ending at end of
+    /// file yields fewer than `len`. Requires a prior
+    /// [`Self::register_provided_buffer_ring`].
     #[allow(dead_code)]
     pub fn read_buffer_select(
         &mut self,
         fd: std::os::fd::RawFd,
         len: u32,
         offset: u64,
-    ) -> Result<u16> {
+    ) -> Result<SelectedBuffer<'_>> {
         use io_uring::{cqueue, opcode, squeue, types};
 
-        let bgid = self
-            .provided_buffer_ring_bgid()
+        let deferred = self.defers_taskrun();
+        let pbuf = self
+            .provided_buf_ring
+            .as_ref()
             .context("no provided-buffer ring registered")?;
-        // Unique cookie for this SQE; avoid colliding with other submitters.
-        let user_data = 0xAE71_B5E1_0001u64;
-        let read = opcode::Read::new(types::Fd(fd), std::ptr::null_mut(), len)
-            .offset(offset)
-            .buf_group(bgid)
-            .build()
-            .flags(squeue::Flags::BUFFER_SELECT)
-            .user_data(user_data);
-        // SAFETY: SQE is fully initialized; BUFFER_SELECT makes `buf` unused.
+        let (bgid, entries) = (pbuf.spec.bgid, pbuf.spec.entries);
+        let mut done = None;
+        // SAFETY: with BUFFER_SELECT the kernel writes only the group's own
+        // landing slab, which `self` keeps registered and allocated.
         unsafe {
-            self.ring
-                .submission()
-                .push(&read)
-                .context("submission queue full")?;
+            drive_batch(
+                &mut self.ring,
+                deferred,
+                1,
+                |_| {
+                    opcode::Read::new(types::Fd(fd), std::ptr::null_mut(), len)
+                        .offset(offset)
+                        .buf_group(bgid)
+                        .build()
+                        .flags(squeue::Flags::BUFFER_SELECT)
+                },
+                |cqe| {
+                    done = Some((cqe.result(), cqueue::buffer_select(cqe.flags())));
+                    true
+                },
+            );
         }
-
-        let cqe = loop {
-            if let Some(cqe) = self.ring.completion().next() {
-                anyhow::ensure!(
-                    cqe.user_data() == user_data,
-                    "buffer-select read saw foreign CQE user_data={:#x}; drain the ring first",
-                    cqe.user_data()
-                );
-                break cqe;
-            }
-            self.ring.submit_and_wait(1)?;
-        };
-        let res = cqe.result();
+        let (res, bid) = done.context("buffer-select read never completed")?;
         if res < 0 {
             return Err(std::io::Error::from_raw_os_error(-res))
                 .context("buffer-select read failed");
         }
-        let bid = cqueue::buffer_select(cqe.flags()).context("CQE missing buffer id")?;
-        Ok(bid)
-    }
-
-    /// Return a buffer id from [`Self::read_buffer_select`] to the PBUF ring
-    /// after the caller has finished reading its payload.
-    #[allow(dead_code)]
-    pub fn republish_provided_buffer(&self, bid: u16) -> Result<()> {
-        let ring = self
-            .provided_buf_ring
-            .as_ref()
-            .context("no provided-buffer ring registered")?;
-        ring.republish(bid)
+        let bid = bid
+            .filter(|&b| b < entries)
+            .context("CQE names no buffer of this group")?;
+        Ok(SelectedBuffer {
+            ring: pbuf,
+            bid,
+            len: res as usize,
+        })
     }
 
     /// Registered fixed-buffer region as (base address, length), if any.
@@ -1124,92 +1173,16 @@ impl UringHandle {
 
     /// Check if SQPOLL is enabled.
     pub fn is_sqpoll(&self) -> bool {
-        self.sqpoll_enabled
+        self.ring.params().is_setup_sqpoll()
     }
 
     /// Check if IOPOLL is enabled.
     pub fn is_iopoll(&self) -> bool {
-        self.iopoll_enabled
-    }
-
-    /// Submit entries, respecting SQPOLL mode.
-    ///
-    /// With SQPOLL: Only calls io_uring_enter if kernel thread needs wakeup.
-    /// Without SQPOLL: Always submits.
-    ///
-    /// This function syncs the SQ internally before checking NEED_WAKEUP to avoid
-    /// race conditions where the flag changes between sync and check.
-    pub fn submit(&mut self) -> Result<usize> {
-        if self.sqpoll_enabled {
-            // IMPORTANT: Sync SQ immediately before checking NEED_WAKEUP.
-            // This ensures we read the latest flag from shared memory.
-            // Without this sync, the flag could be stale, causing missed wakeups.
-            self.sq_sync();
-
-            // With SQPOLL, check if kernel thread needs wakeup
-            // Must read from the actual SQ shared memory, not from params
-            if self.submission().need_wakeup() {
-                trace!("SQPOLL kernel thread sleeping, waking up");
-                self.ring
-                    .submitter()
-                    .submit()
-                    .context("io_uring submit failed")
-            } else {
-                // Kernel thread is polling, no syscall needed!
-                trace!("SQPOLL active, no syscall needed");
-                Ok(0)
-            }
-        } else {
-            self.ring
-                .submitter()
-                .submit()
-                .context("io_uring submit failed")
-        }
-    }
-
-    /// Submit and wait for at least `want` completions.
-    pub fn submit_and_wait(&self, want: usize) -> Result<usize> {
-        self.ring
-            .submitter()
-            .submit_and_wait(want)
-            .context("io_uring submit_and_wait failed")
-    }
-
-    /// Get access to submission queue (shared proxy; owned wrapper in io-uring 0.7).
-    pub fn submission(&mut self) -> io_uring::squeue::SubmissionQueue<'_> {
-        // SAFETY: `&mut self` ensures no other reference to the shared SQ exists.
-        unsafe { self.ring.submission_shared() }
-    }
-
-    /// Get access to completion queue (shared proxy; owned wrapper in io-uring 0.7).
-    pub fn completion(&mut self) -> io_uring::cqueue::CompletionQueue<'_> {
-        // SAFETY: `&mut self` ensures no other reference to the shared CQ exists.
-        unsafe { self.ring.completion_shared() }
-    }
-
-    /// Split into (submitter, sq, cq) for concurrent access.
-    pub fn split(
-        &mut self,
-    ) -> (
-        io_uring::Submitter<'_>,
-        io_uring::squeue::SubmissionQueue<'_>,
-        io_uring::cqueue::CompletionQueue<'_>,
-    ) {
-        self.ring.split()
-    }
-
-    /// Sync submission queue.
-    pub fn sq_sync(&mut self) {
-        self.ring.submission().sync();
-    }
-
-    /// Sync completion queue.
-    pub fn cq_sync(&mut self) {
-        self.ring.completion().sync();
+        self.ring.params().is_setup_iopoll()
     }
 }
 
-impl Drop for UringHandle {
+impl<Owner> Drop for UringHandle<Owner> {
     fn drop(&mut self) {
         self.unregister_provided_buffer_ring();
         self.unregister_buffer_region();
@@ -1225,64 +1198,53 @@ impl Drop for UringHandle {
     }
 }
 
-/// Build one `UringHandle` for reading `file` on the feature hot path. Picks
-/// the best tier the kernel and the file permit:
+/// A ring for reading `file` from the calling thread, with `file`
+/// registered.
 ///
-/// 1. O_DIRECT file + SQPOLL + IOPOLL — zero-syscall NVMe polling
-/// 2. SQPOLL only — reduced syscalls; any buffered file lands here, as does
-///    a direct one whose IOPOLL construction fails
-/// 3. `None` — even SQPOLL refused (kernel too old / missing perms)
-///
-/// Emits one `debug!` line describing which tier was taken. Caller is
-/// responsible for `register_fd` if FD-register is wanted.
-pub fn create_feature_uring(file: &File) -> Option<UringHandle> {
-    let direct = DirectFile::of(file);
-    let built = match direct {
-        Some(direct) => UringHandle::new_polled(DEFAULT_RING_ENTRIES, 1000, direct),
-        None => UringHandle::new_sqpoll_only(DEFAULT_RING_ENTRIES, 1000),
+/// The one place stores get rings, so a deployment's [`Poller`] choice holds
+/// for all of them. `None` when the kernel refuses io_uring, and the caller
+/// takes its portable path.
+pub fn open_ring(file: &File) -> Option<UringHandle<OneThread>> {
+    let mut handle = match Poller::configured() {
+        Poller::Off => match UringHandle::new_thread_owned(DEFAULT_RING_ENTRIES) {
+            Ok(handle) => handle,
+            Err(e) => {
+                warn!("io_uring unavailable: {e:#}");
+                return None;
+            }
+        },
+        Poller::On { .. } => create_polled_uring(file)?,
     };
-    let handle = match built {
-        Ok(h) => h,
-        Err(e) => {
-            warn!("Failed to create io_uring: {}", e);
-            return None;
-        }
-    };
-    if handle.is_sqpoll() && handle.is_iopoll() && direct.is_some() {
-        debug!("io_uring: SQPOLL + IOPOLL + O_DIRECT (near-zero-syscall)");
-    } else if handle.is_sqpoll() {
-        debug!("io_uring: SQPOLL (reduced syscalls, no IOPOLL)");
-    } else {
-        debug!("io_uring: standard (batched I/O)");
+    // Name the rung reached, not the one asked for: the ladders degrade
+    // silently, and only this tells which setup a deployment runs on.
+    debug!(
+        tier = handle.tier(),
+        sqpoll = handle.is_sqpoll(),
+        iopoll = handle.is_iopoll(),
+        "io_uring ready"
+    );
+    if let Err(e) = handle.register_fd(file) {
+        warn!("file not registered with its ring: {e:#}");
     }
     Some(handle)
 }
 
-/// A feature ring for a [`RingPool`] lane, which owns it on one thread.
+/// A ring with a kernel poller for reading `file`, from the best tier the
+/// kernel and the file permit:
 ///
-/// Prefers the thread-owned setup (`SINGLE_ISSUER` + `DEFER_TASKRUN`) and
-/// falls back to the shared-safe constructors, so a kernel too old for
-/// those still gets a working lane rather than none.
-///
-/// An O_DIRECT `file` still buys IOPOLL only in the SQPOLL path, which
-/// deferred task-work excludes; on a kernel that supports both, the
-/// deferred ring is the better trade for a batch gather — no core spent
-/// polling, and completion work batched into the `io_uring_enter` the
-/// gather already makes.
-pub fn create_owned_feature_uring(file: &File) -> Option<UringHandle> {
-    match UringHandle::new_thread_owned(DEFAULT_RING_ENTRIES) {
-        Ok(handle) => {
-            // Name the rung reached, not the one asked for: the ladder
-            // degrades silently and this is the only place that difference
-            // is visible without a benchmark.
-            debug!(tier = handle.tier(), "io_uring: thread-owned lane");
-            Some(handle)
-        }
-        Err(e) => {
-            debug!("thread-owned io_uring unavailable ({e}); using the shared setup");
-            create_feature_uring(file)
-        }
-    }
+/// 1. O_DIRECT file + SQPOLL + IOPOLL — zero-syscall NVMe polling
+/// 2. SQPOLL only — reduced syscalls; any buffered file lands here, as does
+///    a direct one whose IOPOLL construction fails
+/// 3. no poller, where the kernel withholds SQPOLL
+/// 4. `None` — io_uring refused altogether
+pub fn create_polled_uring<Owner>(file: &File) -> Option<UringHandle<Owner>> {
+    let built = match DirectFile::of(file) {
+        Some(direct) => UringHandle::new_polled(DEFAULT_RING_ENTRIES, POLLER_IDLE_MS, direct),
+        None => UringHandle::new_sqpoll_only(DEFAULT_RING_ENTRIES, POLLER_IDLE_MS),
+    };
+    built
+        .inspect_err(|e| warn!("io_uring unavailable: {e:#}"))
+        .ok()
 }
 
 /// Whether a [`batch_read`] error means this ring and fd cannot serve the
@@ -1304,87 +1266,227 @@ pub fn is_ring_unsupported(err: &anyhow::Error) -> bool {
         .any(|io| matches!(io.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EINVAL)))
 }
 
-/// An `io_uring_enter` failure that clears on retry.
-fn is_transient_enter_error(e: &std::io::Error) -> bool {
-    matches!(
-        e.raw_os_error(),
-        Some(libc::EINTR | libc::EAGAIN | libc::EBUSY)
-    )
+/// How long a ring with I/O in flight may refuse every `io_uring_enter`.
+const RING_STALL_LIMIT: Duration = Duration::from_secs(60);
+
+/// What to do about a failed `io_uring_enter` on a ring with I/O in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnterFailure {
+    /// Interrupted by a signal: enter again.
+    Retry,
+    /// The kernel is short of a resource: enter again after a pause.
+    BackOff,
+    /// Entering will not start working again.
+    Fatal,
+}
+
+impl EnterFailure {
+    fn classify(e: &std::io::Error, stalled_for: Duration) -> Self {
+        match e.raw_os_error() {
+            Some(libc::EINTR) => Self::Retry,
+            Some(libc::EAGAIN | libc::EBUSY | libc::ENOMEM) if stalled_for < RING_STALL_LIMIT => {
+                Self::BackOff
+            }
+            _ => Self::Fatal,
+        }
+    }
+}
+
+/// Paces re-entry into a ring that has I/O in flight.
+///
+/// The kernel may still write the batch's buffers, so there is no caller to
+/// hand an error to: a ring that will not work again aborts the process
+/// rather than let that memory be freed under the device.
+#[derive(Default)]
+struct EnterPacer {
+    /// When the current run of failures began, and the next pause.
+    stalled: Option<(Instant, Duration)>,
+}
+
+impl EnterPacer {
+    fn settle(&mut self, entered: std::io::Result<usize>, in_flight: usize) {
+        let Err(e) = entered else {
+            self.stalled = None;
+            return;
+        };
+        let since = self.stalled.map_or(Duration::ZERO, |(at, _)| at.elapsed());
+        match EnterFailure::classify(&e, since) {
+            EnterFailure::Retry => {}
+            EnterFailure::BackOff => {
+                let (_, pause) = self
+                    .stalled
+                    .get_or_insert_with(|| (Instant::now(), Duration::from_micros(50)));
+                std::thread::sleep(*pause);
+                *pause = (*pause * 2).min(Duration::from_millis(10));
+            }
+            EnterFailure::Fatal => {
+                tracing::error!(
+                    error = %e,
+                    in_flight,
+                    "io_uring stopped accepting enters with I/O in flight; aborting \
+                     to keep the device from writing into reclaimed memory"
+                );
+                std::process::abort();
+            }
+        }
+    }
+}
+
+/// Run `total` operations through `ring`, as many in flight as its
+/// completion queue holds, and return once every submitted one completed.
+/// Yields the number of `io_uring_enter` calls it took.
+///
+/// `sqe(i)` builds operation `i` and is asked again if the queue was full;
+/// its completion carries `user_data == i`. `on_cqe` sees every completion
+/// and returns whether to keep submitting. `deferred` says the ring was set
+/// up with `DEFER_TASKRUN`.
+///
+/// The tail is one enter that submits and waits for everything left, so the
+/// kernel wakes this thread once rather than per completion.
+///
+/// # Safety
+/// Memory the operations write must stay valid until this returns, and
+/// neither closure may unwind: the kernel would keep writing.
+pub(crate) unsafe fn drive_batch<S, C>(
+    ring: &mut io_uring::IoUring<S, C>,
+    deferred: bool,
+    total: usize,
+    mut sqe: impl FnMut(usize) -> S,
+    mut on_cqe: impl FnMut(C) -> bool,
+) -> usize
+where
+    S: io_uring::squeue::EntryMarker,
+    C: io_uring::cqueue::EntryMarker,
+{
+    let (submitter, mut sq, mut cq) = ring.split();
+    // Past a CQ's worth in flight the kernel spills completions to an
+    // overflow list, a slow path that can lose them under memory pressure.
+    let depth = cq.capacity();
+    // The device starts on each stride while the next is being built.
+    let stride = (sq.capacity() / 4).max(1);
+
+    // A completion no batch claimed would be counted against this one.
+    let stale = cq.by_ref().count();
+    if stale > 0 {
+        warn!("io_uring: discarded {stale} stale completions from a previous batch");
+    }
+
+    let (mut pushed, mut completed, mut enters) = (0usize, 0usize, 0usize);
+    let mut submitting = true;
+    let mut pacer = EnterPacer::default();
+    loop {
+        if submitting {
+            let goal = total.min(pushed + stride).min(completed + depth);
+            while pushed < goal {
+                let entry = sqe(pushed);
+                // SAFETY: the caller keeps what the entry points at valid
+                // until this returns, which is after its completion.
+                if unsafe { sq.push(&entry) }.is_err() {
+                    break;
+                }
+                pushed += 1;
+            }
+        }
+        let in_flight = pushed - completed;
+        let more = submitting && pushed < total;
+        let want = if !more {
+            if in_flight == 0 {
+                return enters;
+            }
+            in_flight
+        } else if in_flight + stride > depth {
+            // No room for the next stride until this many finish.
+            stride.min(in_flight)
+        } else {
+            0
+        };
+
+        sq.sync();
+        let entered = if want == 0 && deferred {
+            // Deferred task-work posts completions only on an enter that
+            // carries GETEVENTS, which a plain submit does not.
+            // SAFETY: no extended argument, and a valid flag.
+            unsafe {
+                submitter.enter::<libc::sigset_t>(
+                    sq.len() as u32,
+                    0,
+                    io_uring::EnterFlags::GETEVENTS.bits(),
+                    None,
+                )
+            }
+        } else {
+            submitter.submit_and_wait(want)
+        };
+        enters += 1;
+        sq.sync();
+        cq.sync();
+        for cqe in &mut cq {
+            completed += 1;
+            submitting &= on_cqe(cqe);
+        }
+        pacer.settle(entered, pushed - completed);
+    }
+}
+
+/// Longest single read handed to the kernel, which truncates anything past
+/// `INT_MAX` rounded down to a page. A power of two keeps every piece of a
+/// split O_DIRECT read aligned.
+const MAX_READ_BYTES: usize = 1 << 30;
+
+/// `reads` with everything past `max` bytes cut into consecutive pieces.
+fn split_long_reads(reads: &[(u64, *mut u8, usize)], max: usize) -> Vec<(u64, *mut u8, usize)> {
+    reads
+        .iter()
+        .flat_map(|&(offset, ptr, len)| {
+            (0..len.div_ceil(max)).map(move |i| {
+                let at = i * max;
+                (offset + at as u64, ptr.wrapping_add(at), max.min(len - at))
+            })
+        })
+        .collect()
 }
 
 /// Perform a batch of reads using io_uring with proper SQPOLL handling.
 ///
 /// Caller-supplied buffers: each tuple is `(file_offset, dest_buffer_ptr, length)`.
 /// This is the canonical batch-read path — the feature-store gather
-/// (`features::gather::uring_gather_rows`) and `async_graph` funnel through
+/// (`features::gather::uring_gather`) and `async_graph` funnel through
 /// here so SQPOLL/short-read fixes apply in one place.
 ///
 /// Every SQE handed to the kernel is reaped before this function returns,
 /// success or failure: the kernel may DMA into a read's buffer until its
 /// CQE arrives, so returning early on the first failed completion would
-/// let the caller free buffers the kernel is still writing. Errors
-/// (failed reads, short reads) are recorded and the first one is
-/// returned only after all submitted entries have completed. This also
-/// keeps the ring clean for the next batch — a leftover CQE would be
-/// misattributed to the next batch's `user_data` index space.
-///
-/// At most one CQ's worth of reads is ever in flight, so a batch larger
-/// than the ring never spills completions to the kernel's overflow list.
+/// let the caller free buffers the kernel is still writing. The first
+/// failed or short read stops further submission and is returned once
+/// everything already submitted has completed.
 ///
 /// # Safety
 /// Each `dest_buffer_ptr` must point to writable memory of at least `length` bytes
 /// and remain valid for the duration of this call.
-pub unsafe fn batch_read(
-    handle: &mut UringHandle,
+pub unsafe fn batch_read<Owner>(
+    handle: &mut UringHandle<Owner>,
     fd: i32,
     reads: &[(u64, *mut u8, usize)], // (offset, dest_ptr, length)
 ) -> Result<()> {
     use io_uring::{opcode, types};
 
-    if reads.is_empty() {
-        return Ok(());
-    }
-
-    // A negative fd would be handed straight to the kernel as a read target;
-    // failures then surface only as CQE errors, and a persistently failing
-    // wait can drive the drain loop to `process::abort()`. Reject it up front.
-    // (When a registered fd is in use the raw `fd` is ignored — see below — so
-    // this only matters for the non-registered path, but checking always is
-    // cheap and keeps the contract simple.)
-    if handle.registered_fd_index().is_none() {
-        anyhow::ensure!(fd >= 0, "batch_read called with invalid fd {fd}");
-    }
-
-    // Validate read lengths don't exceed u32::MAX (io_uring limit)
-    for &(_, _, len) in reads {
-        anyhow::ensure!(
-            len <= u32::MAX as usize,
-            "read length {} exceeds io_uring limit of {} bytes",
-            len,
-            u32::MAX
-        );
-    }
-
-    // Defensive: discard completions left over from a previous batch on
-    // this ring. Their user_data indexes a reads slice that no longer
-    // exists, so they must not be counted against this batch.
-    let mut stale = 0usize;
-    handle.cq_sync();
-    for _cqe in handle.completion() {
-        stale += 1;
-    }
-    if stale > 0 {
-        warn!("io_uring: discarded {stale} stale completions from a previous batch");
-    }
-
-    // In io-uring 0.7, Fd and Fixed are distinct types with no unifying
-    // Target, so the choice is inlined at the opcode call site.
-    //
     // When a registered fd is present every SQE targets that registered index
     // (`types::Fixed`); the raw `fd` argument is deliberately not used in that
     // mode. Callers must pass the same file they registered — there is no
     // per-call fd override once a fd is registered on the handle.
     let registered_idx = handle.registered_fd_index();
+    if registered_idx.is_none() {
+        anyhow::ensure!(fd >= 0, "batch_read called with invalid fd {fd}");
+    }
+
+    let split;
+    let reads = if reads.iter().any(|&(_, _, len)| len > MAX_READ_BYTES) {
+        split = split_long_reads(reads, MAX_READ_BYTES);
+        split.as_slice()
+    } else {
+        reads
+    };
+
     // Reads landing entirely inside the registered fixed-buffer region use
     // `ReadFixed` (no per-op page pinning); anything else takes plain `Read`
     // on the same ring.
@@ -1395,219 +1497,65 @@ pub unsafe fn batch_read(
             p >= base && len <= region_len && p - base <= region_len - len
         })
     };
-    let is_sqpoll = handle.is_sqpoll();
-    // Under DEFER_TASKRUN a completion is posted only by an enter that
-    // carries GETEVENTS; a plain submit would leave every finished read
-    // invisible until the final drain.
-    let getevents = if handle.defers_taskrun() {
-        io_uring::EnterFlags::GETEVENTS.bits()
-    } else {
-        0
-    };
-    // During the push phase, hand accumulated SQEs to the kernel and reap
-    // available completions at this cadence — the device starts working
-    // while later SQEs are still being built, and the queue depth stays
-    // high instead of sawtoothing submit-everything → drain-everything.
-    let pipeline_stride = (handle.entries() as usize / 4).max(1);
-    let cq_capacity = (handle.cq_entries() as usize).max(1);
-
-    // Records one CQE against the batch. Every submitted SQE produces
-    // exactly one CQE, all of which must be reaped before returning.
-    let process_cqe = |cqe: io_uring::cqueue::Entry, first_err: &mut Option<anyhow::Error>| {
-        let result = cqe.result();
-        let idx = cqe.user_data() as usize;
-        let Some(&(offset, _, expected_len)) = reads.get(idx) else {
-            if first_err.is_none() {
-                *first_err = Some(anyhow::anyhow!(
-                    "io_uring completion with unknown user_data {idx}"
-                ));
-            }
-            return;
-        };
-        if result < 0 {
-            if first_err.is_none() {
-                // Keep the errno typed rather than formatting it away:
-                // callers branch on it to tell "this ring cannot serve this
-                // file" from "this read failed".
-                *first_err = Some(
-                    anyhow::Error::new(std::io::Error::from_raw_os_error(-result))
-                        .context(format!("io_uring read at offset {offset}")),
-                );
-            }
-            return;
+    // In io-uring 0.7, Fd and Fixed are distinct types with no unifying
+    // Target, so the choice is inlined at the opcode call site.
+    let sqe = |i: usize| {
+        let (offset, ptr, len) = reads[i];
+        let len = len as u32;
+        match (registered_idx, in_registered_buf(ptr, len as usize)) {
+            (Some(idx), true) => opcode::ReadFixed::new(types::Fixed(idx), ptr, len, 0)
+                .offset(offset)
+                .build(),
+            (Some(idx), false) => opcode::Read::new(types::Fixed(idx), ptr, len)
+                .offset(offset)
+                .build(),
+            (None, true) => opcode::ReadFixed::new(types::Fd(fd), ptr, len, 0)
+                .offset(offset)
+                .build(),
+            (None, false) => opcode::Read::new(types::Fd(fd), ptr, len)
+                .offset(offset)
+                .build(),
         }
-        // Short reads on local files mean truncation/corruption.
-        if ((result as usize) < expected_len) && first_err.is_none() {
-            *first_err = Some(anyhow::anyhow!(
-                "io_uring short read at offset {}: got {} bytes, expected {} \
-                 (file may be truncated or corrupted)",
-                offset,
-                result,
-                expected_len
-            ));
-        }
+        .user_data(i as u64)
     };
 
-    // Push all reads, counting how many SQEs the kernel will see. Each
-    // of them produces exactly one CQE that must be reaped — inline during
-    // the push phase or by the drain loop below — before we return.
     let mut first_err: Option<anyhow::Error> = None;
-    let mut submitted = 0usize;
-    let mut completed = 0usize;
-    {
-        let (submitter, mut sq, mut cq) = handle.split();
-
-        // Hand pending SQEs to the kernel without waiting, running
-        // deferred completion work where the ring needs it.
-        let kick = |sq: &mut io_uring::squeue::SubmissionQueue<'_>| -> std::io::Result<()> {
-            sq.sync();
-            if is_sqpoll {
-                if sq.need_wakeup() {
-                    submitter.submit()?;
-                }
-                return Ok(());
-            }
-            // SAFETY: no extended argument; the flags are GETEVENTS or none.
-            unsafe { submitter.enter::<libc::sigset_t>(sq.len() as u32, 0, getevents, None) }
-                .map(|_| ())
-        };
-
-        'push: for (i, &(offset, buf_ptr, len)) in reads.iter().enumerate() {
-            // Never put more reads in flight than the CQ holds: past that
-            // the kernel spills completions to an overflow list — a slow
-            // path, and one that can lose CQEs under memory pressure.
-            let mut wait_failures = 0u32;
-            while submitted - completed >= cq_capacity {
-                sq.sync();
-                match submitter.submit_and_wait(1) {
-                    Ok(_) => {}
-                    Err(e) if is_transient_enter_error(&e) && wait_failures < 1000 => {
-                        wait_failures += 1;
-                    }
-                    Err(e) => {
-                        first_err = Some(anyhow::Error::from(e).context("io_uring wait failed"));
-                        break 'push;
-                    }
-                }
-                cq.sync();
-                for cqe in &mut cq {
-                    completed += 1;
-                    process_cqe(cqe, &mut first_err);
-                }
-            }
-
-            let entry = match (registered_idx, in_registered_buf(buf_ptr, len)) {
-                (Some(idx), true) => {
-                    opcode::ReadFixed::new(types::Fixed(idx), buf_ptr, len as u32, 0)
-                        .offset(offset)
-                        .build()
-                }
-                (Some(idx), false) => opcode::Read::new(types::Fixed(idx), buf_ptr, len as u32)
-                    .offset(offset)
-                    .build(),
-                (None, true) => opcode::ReadFixed::new(types::Fd(fd), buf_ptr, len as u32, 0)
-                    .offset(offset)
-                    .build(),
-                (None, false) => opcode::Read::new(types::Fd(fd), buf_ptr, len as u32)
-                    .offset(offset)
-                    .build(),
-            }
-            .user_data(i as u64);
-
-            // Push to SQ, submitting if full. A submit failure stops the
-            // push phase — entries already pushed are (or will be) in
-            // flight and still need draining.
-            let mut kick_failures = 0u32;
-            // SAFETY: the buffers referenced by the SQEs live until the
-            // drain loop below has reaped every submitted entry.
-            while unsafe { sq.push(&entry) }.is_err() {
-                match kick(&mut sq) {
-                    Ok(()) => {}
-                    Err(e) if is_transient_enter_error(&e) && kick_failures < 1000 => {
-                        kick_failures += 1;
-                    }
-                    Err(e) => {
-                        first_err = Some(anyhow::Error::from(e).context("io_uring submit failed"));
-                        break 'push;
-                    }
-                }
-            }
-            submitted += 1;
-
-            // Pipeline: kick submission and reap whatever has already
-            // finished, without blocking.
-            if submitted.is_multiple_of(pipeline_stride) {
-                match kick(&mut sq) {
-                    // A transient failure just defers this kick to the next
-                    // stride or the drain.
-                    Err(e) if !is_transient_enter_error(&e) => {
-                        first_err = Some(anyhow::Error::from(e).context("io_uring submit failed"));
-                        break 'push;
-                    }
-                    _ => {}
-                }
-                cq.sync();
-                for cqe in &mut cq {
-                    completed += 1;
-                    process_cqe(cqe, &mut first_err);
-                }
-            }
-        }
-
-        sq.sync();
-    }
-
-    // Kick off the submission (respecting SQPOLL). On failure the pushed
-    // entries are still visible to the kernel — SQPOLL consumes them
-    // asynchronously and the drain loop's submit_and_wait retries the
-    // non-SQPOLL case — so draining remains mandatory.
-    if let Err(e) = handle.submit()
-        && first_err.is_none()
-    {
-        first_err = Some(e);
-    }
-
-    // Drain the remaining completions, recording (not returning) errors so
-    // the kernel is provably done with every buffer first.
-    let mut wait_failures = 0u32;
-    while completed < submitted {
-        handle.cq_sync();
-
-        for cqe in handle.completion() {
-            completed += 1;
-            process_cqe(cqe, &mut first_err);
-        }
-
-        if completed < submitted {
-            match handle.submit_and_wait(1) {
-                Ok(_) => wait_failures = 0,
+    let deferred = handle.defers_taskrun();
+    // SAFETY: the caller keeps every destination valid for this call, and
+    // the closures only index `reads` and build errors.
+    let enters = unsafe {
+        drive_batch(&mut handle.ring, deferred, reads.len(), sqe, |cqe| {
+            match check_read(cqe.user_data(), cqe.result(), reads) {
+                Ok(()) => {}
                 Err(e) => {
-                    // Returning here would free buffers the kernel may
-                    // still write into. Transient errnos (EINTR/EAGAIN/
-                    // EBUSY) clear on retry; if the wait fails persistently
-                    // we cannot prove quiescence, and aborting is the only
-                    // way to keep the kernel from corrupting freed memory.
-                    wait_failures += 1;
-                    if wait_failures >= 1000 {
-                        tracing::error!(
-                            error = %e,
-                            completed,
-                            submitted,
-                            "io_uring wait failed repeatedly with completions \
-                             outstanding; aborting to avoid use-after-free"
-                        );
-                        std::process::abort();
-                    }
-                    std::thread::yield_now();
+                    first_err.get_or_insert(e);
                 }
             }
-        }
-    }
+            first_err.is_none()
+        })
+    };
+    trace!("{} reads in {enters} io_uring enters", reads.len());
+    first_err.map_or(Ok(()), Err)
+}
 
-    match first_err {
-        Some(e) => Err(e),
-        None => Ok(()),
+/// Check one completion against the read it belongs to.
+fn check_read(user_data: u64, result: i32, reads: &[(u64, *mut u8, usize)]) -> Result<()> {
+    let &(offset, _, expected) = reads
+        .get(user_data as usize)
+        .with_context(|| format!("io_uring completion with unknown user_data {user_data}"))?;
+    if result < 0 {
+        // The errno stays typed: callers branch on it to tell "this ring
+        // cannot serve this file" from "this read failed".
+        return Err(std::io::Error::from_raw_os_error(-result))
+            .with_context(|| format!("io_uring read at offset {offset}"));
     }
+    // Short reads on local files mean truncation/corruption.
+    anyhow::ensure!(
+        result as usize >= expected,
+        "io_uring short read at offset {offset}: got {result} bytes, expected {expected} \
+         (file may be truncated or corrupted)"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1689,11 +1637,53 @@ mod tests {
         println!("io_uring setup tier reached: {tier}");
     }
 
+    /// A thread-owned ring used off its thread aborts the process, so it must
+    /// not compile: with `Send`, both impls below would apply and the call
+    /// would be ambiguous. A polled ring stays free to move.
+    #[test]
+    fn only_thread_owned_rings_are_tied_to_their_thread() {
+        trait NotSend<Proof> {
+            fn check() {}
+        }
+        struct IsSend;
+        impl<T: ?Sized> NotSend<()> for T {}
+        impl<T: ?Sized + Send> NotSend<IsSend> for T {}
+        fn is_send<T: Send>() {}
+
+        <UringHandle<OneThread> as NotSend<_>>::check();
+        <UringLane as NotSend<_>>::check();
+        is_send::<UringHandle<AnyThread>>();
+        is_send::<RingPool<UringLane>>();
+    }
+
+    #[test]
+    fn a_kernel_poller_is_an_explicit_choice() {
+        use Poller::{Off, On};
+        for (enable, cpu, want) in [
+            (None, None, Off),
+            (Some("1"), None, On { cpu: None }),
+            (Some("1"), Some("3"), On { cpu: Some(3) }),
+            (None, Some("3"), On { cpu: Some(3) }),
+            (Some("0"), Some("3"), Off),
+            (Some("yes"), None, Off),
+            (None, Some("cpu3"), Off),
+            (Some("1"), Some("cpu3"), On { cpu: None }),
+        ] {
+            assert_eq!(Poller::parse(enable, cpu), want, "{enable:?} {cpu:?}");
+        }
+    }
+
+    /// `run` answers like `submit`, from a plain thread or a runtime's.
+    #[tokio::test]
+    async fn run_waits_for_the_lane_on_any_thread() {
+        let pool = RingPool::new(1, "test-run", Some).expect("lanes construct");
+        assert_eq!(pool.run(|idx| *idx + 5), Some(5));
+        assert_eq!(pool.run(|_| -> u8 { panic!("lane dies") }), None);
+        assert_eq!(pool.run(|idx| *idx), None, "no lane is left");
+    }
+
     /// The pool's whole reason for existing is that a lane's resource is
-    /// touched by exactly one thread. If that ever stopped holding, a ring
-    /// built with `SINGLE_ISSUER` would start failing submission with
-    /// `EEXIST` — a runtime error far from its cause — so it is asserted
-    /// here directly.
+    /// touched by exactly one thread, which it promises in place of `Send`.
     #[test]
     fn every_job_on_a_lane_runs_on_that_lane_thread() {
         // Each lane's resource records the thread that built it.
@@ -1738,14 +1728,13 @@ mod tests {
         assert_eq!(rx.blocking_recv().ok(), Some(7));
     }
 
-    /// Lanes report in the order they finish building, not by index. A
-    /// slow lane that fails must not take a live lane's queue with it:
-    /// every job has to reach a lane that answers.
+    /// Every job reaches a lane that came up, whichever order the lanes
+    /// finish building in.
     #[test]
-    fn a_failed_lane_never_displaces_a_live_one() {
-        let pool = RingPool::new(4, "test-pairing", |idx| {
+    fn jobs_go_only_to_lanes_that_came_up() {
+        let pool = RingPool::new(4, "test-partial", |idx| {
             if idx == 0 {
-                // Report last, after every live lane has already said yes.
+                // Fail last, after every live lane has already reported.
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 None
             } else {
@@ -1755,11 +1744,143 @@ mod tests {
         .expect("three lanes construct");
         assert_eq!(pool.lanes(), 3);
 
-        let answered: std::collections::BTreeSet<usize> = (0..12)
-            .map(|_| pool.submit(|idx: &mut usize| *idx))
-            .map(|rx| rx.blocking_recv().expect("every job reaches a live lane"))
-            .collect();
-        assert_eq!(answered, [1, 2, 3].into_iter().collect());
+        for _ in 0..12 {
+            let lane = pool.submit(|idx: &mut usize| *idx).blocking_recv().unwrap();
+            assert!((1..4).contains(&lane), "lane {lane} never came up");
+        }
+        assert!(RingPool::new(2, "test-none", |_| None::<()>).is_none());
+    }
+
+    /// A lane that panics loses the job that killed it and no other.
+    #[test]
+    fn a_dead_lane_takes_no_further_jobs() {
+        let pool = RingPool::new(2, "test-dead", Some).expect("lanes construct");
+        assert!(
+            pool.submit(|_| panic!("lane dies"))
+                .blocking_recv()
+                .is_err(),
+            "the caller learns its job died"
+        );
+        for i in 0..20 {
+            assert_eq!(pool.submit(move |_| i).blocking_recv(), Ok(i));
+        }
+    }
+
+    /// While one lane is held up, the other serves everything queued.
+    #[test]
+    fn a_busy_lane_does_not_hold_up_queued_jobs() {
+        let pool = RingPool::new(2, "test-busy", Some).expect("lanes construct");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let held = pool.submit(move |_| {
+            started_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        started_rx.recv().unwrap();
+        for i in 0..8 {
+            assert_eq!(pool.submit(move |_| i).blocking_recv(), Ok(i));
+        }
+        release_tx.send(()).unwrap();
+        held.blocking_recv().unwrap();
+    }
+
+    #[test]
+    fn only_lasting_shortages_and_dead_rings_are_fatal() {
+        let classify = |errno, secs| {
+            EnterFailure::classify(
+                &std::io::Error::from_raw_os_error(errno),
+                Duration::from_secs(secs),
+            )
+        };
+        assert_eq!(classify(libc::EINTR, 3600), EnterFailure::Retry);
+        for errno in [libc::EAGAIN, libc::EBUSY, libc::ENOMEM] {
+            assert_eq!(classify(errno, 1), EnterFailure::BackOff);
+            assert_eq!(classify(errno, 3600), EnterFailure::Fatal);
+        }
+        assert_eq!(classify(libc::EEXIST, 0), EnterFailure::Fatal);
+    }
+
+    #[test]
+    fn long_reads_split_into_consecutive_pieces() {
+        let base = std::ptr::without_provenance_mut::<u8>(0x1000);
+        let reads = [(100u64, base, 25usize), (7, base, 10), (0, base, 0)];
+        let got = split_long_reads(&reads, 10);
+        assert_eq!(
+            got,
+            vec![
+                (100, base, 10),
+                (110, base.wrapping_add(10), 10),
+                (120, base.wrapping_add(20), 5),
+                (7, base, 10),
+            ]
+        );
+    }
+
+    /// A batch that fits the queue costs one enter however many operations
+    /// it holds, and one larger than the queue never overfills it.
+    #[test]
+    fn batches_complete_in_few_enters() {
+        let Ok(mut ring) = io_uring::IoUring::new(64) else {
+            println!("io_uring not available; skipping");
+            return;
+        };
+        let mut run = |total: usize| {
+            let mut seen = vec![0u32; total];
+            let nop = |i: usize| io_uring::opcode::Nop::new().build().user_data(i as u64);
+            // SAFETY: Nop references no memory and the closures cannot
+            // unwind on in-range indices.
+            let enters = unsafe {
+                drive_batch(
+                    &mut ring,
+                    false,
+                    total,
+                    nop,
+                    |cqe: io_uring::cqueue::Entry| {
+                        seen[cqe.user_data() as usize] += 1;
+                        true
+                    },
+                )
+            };
+            assert!(
+                seen.iter().all(|&n| n == 1),
+                "each operation completes once"
+            );
+            enters
+        };
+        assert_eq!(run(0), 0);
+        assert_eq!(run(16), 1);
+        // 16 per stride, plus the tail.
+        assert!(run(1000) <= 1000 / 16 + 2);
+    }
+
+    /// After `on_cqe` says stop, what was submitted still drains and
+    /// nothing more goes out.
+    #[test]
+    fn a_stopped_batch_drains_and_leaves_the_ring_clean() {
+        let Ok(mut ring) = io_uring::IoUring::new(8) else {
+            println!("io_uring not available; skipping");
+            return;
+        };
+        let (mut built, mut done) = (0usize, 0usize);
+        // SAFETY: Nop references no memory; the closures cannot unwind.
+        unsafe {
+            drive_batch(
+                &mut ring,
+                false,
+                1000,
+                |i| {
+                    built += 1;
+                    io_uring::opcode::Nop::new().build().user_data(i as u64)
+                },
+                |_: io_uring::cqueue::Entry| {
+                    done += 1;
+                    false
+                },
+            );
+        }
+        assert_eq!(built, done, "every operation submitted was reaped");
+        assert!(built < 1000, "submission stopped");
+        assert_eq!(ring.completion().count(), 0);
     }
 
     fn alignment(offset: usize, memory: usize) -> DirectIoAlignment {
@@ -1836,7 +1957,7 @@ mod tests {
 
         let (file, direct) = open_direct_or_fallback(temp.path()).unwrap();
         assert_eq!(DirectFile::of(&file).is_some(), direct);
-        if let Some(handle) = create_feature_uring(&buffered) {
+        if let Some(handle) = create_polled_uring::<AnyThread>(&buffered) {
             assert!(!handle.is_iopoll(), "a buffered file must never get IOPOLL");
         }
     }
@@ -1883,16 +2004,7 @@ mod tests {
                 return;
             }
         };
-        let mut handle = UringHandle {
-            ring,
-            entries: 8,
-            sqpoll_enabled: false,
-            iopoll_enabled: false,
-            registered_fd: None,
-            registered_buf: None,
-            provided_buf_ring: None,
-            tier,
-        };
+        let mut handle = UringHandle::<AnyThread>::over(ring, tier);
 
         let spec = ProvidedBufferRingSpec::userspace(1, 8);
         match handle.register_provided_buffer_ring(spec, 4096) {
@@ -1913,7 +2025,7 @@ mod tests {
 
     #[cfg(all(test, target_os = "linux"))]
     #[test]
-    fn provided_buffer_select_read_returns_bid() {
+    fn provided_buffer_reads_return_their_own_bytes() {
         use std::io::Write;
         use tempfile::NamedTempFile;
 
@@ -1924,38 +2036,37 @@ mod tests {
                 return;
             }
         };
-        let mut handle = UringHandle {
-            ring,
-            entries: 8,
-            sqpoll_enabled: false,
-            iopoll_enabled: false,
-            registered_fd: None,
-            registered_buf: None,
-            provided_buf_ring: None,
-            tier,
-        };
+        let mut handle = UringHandle::<AnyThread>::over(ring, tier);
         let spec = ProvidedBufferRingSpec::userspace(2, 4);
         if let Err(e) = handle.register_provided_buffer_ring(spec, 4096) {
             println!("PBUF unsupported ({e}); skipping BUFFER_SELECT smoke");
             return;
         }
 
+        // Each page of the file is filled with its own index.
         let mut temp = NamedTempFile::new().unwrap();
-        let payload = vec![0xABu8; 4096];
-        temp.write_all(&payload).unwrap();
+        for page in 0..12u8 {
+            temp.write_all(&[page; 4096]).unwrap();
+        }
+        temp.write_all(&[12; 100]).unwrap();
         temp.flush().unwrap();
         let file = File::open(temp.path()).unwrap();
-        match handle.read_buffer_select(file.as_raw_fd(), 4096, 0) {
-            Ok(bid) => {
-                assert!(bid < spec.entries, "bid {bid} within ring");
-                // Smoke path: no payload inspect; return the bid so the ring
-                // does not permanently drain under repeated calls.
-                handle.republish_provided_buffer(bid).unwrap();
-            }
-            Err(e) => {
-                // Some kernels register PBUF but reject BUFFER_SELECT on
-                // regular files; treat as skip rather than hard fail.
-                println!("BUFFER_SELECT read skipped ({e})");
+        // More reads than buffers, so each must come back to the ring.
+        for page in 0..13u8 {
+            let want = if page == 12 { 100 } else { 4096 };
+            match handle.read_buffer_select(file.as_raw_fd(), 4096, u64::from(page) * 4096) {
+                Ok(buf) => {
+                    assert!(buf.bid < spec.entries, "bid {} within ring", buf.bid);
+                    assert_eq!(buf.len(), want, "page {page}");
+                    assert!(buf.iter().all(|&b| b == page), "page {page} contents");
+                }
+                Err(e) => {
+                    // Some kernels register PBUF but reject BUFFER_SELECT on
+                    // regular files; treat as skip rather than hard fail.
+                    assert_eq!(page, 0, "read {page} failed after others worked: {e:#}");
+                    println!("BUFFER_SELECT read skipped ({e})");
+                    break;
+                }
             }
         }
         handle.unregister_provided_buffer_ring();
@@ -1987,7 +2098,7 @@ mod tests {
             println!("O_DIRECT unavailable here; skipping");
             return;
         };
-        match UringHandle::new_polled(32, 1000, direct) {
+        match UringHandle::<AnyThread>::new_polled(32, 1000, direct) {
             Ok(handle) => {
                 println!("SQPOLL enabled: {}", handle.is_sqpoll());
                 println!("IOPOLL enabled: {}", handle.is_iopoll());
@@ -2002,7 +2113,7 @@ mod tests {
     #[test]
     fn test_uring_handle_sqpoll_only() {
         // Test SQPOLL-only mode (no IOPOLL)
-        let result = UringHandle::new_sqpoll_only(32, 1000);
+        let result = UringHandle::<AnyThread>::new_sqpoll_only(32, 1000);
 
         match result {
             Ok(handle) => {
@@ -2030,7 +2141,7 @@ mod tests {
         temp.flush().unwrap();
 
         let file = File::open(temp.path()).unwrap();
-        let Some(mut handle) = create_feature_uring(&file) else {
+        let Some(mut handle) = create_polled_uring::<AnyThread>(&file) else {
             println!("io_uring not available; skipping");
             return;
         };
@@ -2080,7 +2191,7 @@ mod tests {
             return;
         };
         println!("ring tier: {}", handle.tier());
-        assert!(handle.cq_entries() < rows as u32);
+        assert!(handle.ring.params().cq_entries() < rows as u32);
 
         let mut out = vec![0u8; rows * 512];
         // Reversed order, so each read's destination differs from its
@@ -2121,7 +2232,7 @@ mod tests {
         temp.flush().unwrap();
 
         let file = File::open(temp.path()).unwrap();
-        let Some(handle) = create_feature_uring(&file) else {
+        let Some(handle) = create_polled_uring(&file) else {
             println!("io_uring not available; skipping");
             return;
         };
@@ -2164,7 +2275,7 @@ mod tests {
         temp.write_all(&[0u8; 4096]).unwrap();
         let (file, _) = open_direct_or_fallback(temp.path()).unwrap();
         if let Some(direct) = DirectFile::of(&file)
-            && let Ok(handle) = UringHandle::new_polled(32, 1000, direct)
+            && let Ok(handle) = UringHandle::<AnyThread>::new_polled(32, 1000, direct)
         {
             if handle.is_sqpoll() && handle.is_iopoll() {
                 println!("Full SQPOLL+IOPOLL mode available");
@@ -2176,7 +2287,7 @@ mod tests {
         }
 
         // Try SQPOLL-only mode
-        if let Ok(handle) = UringHandle::new_sqpoll_only(32, 1000) {
+        if let Ok(handle) = UringHandle::<AnyThread>::new_sqpoll_only(32, 1000) {
             if handle.is_sqpoll() {
                 println!("SQPOLL-only mode available");
             } else {

@@ -32,15 +32,13 @@ criterion = "0.8"
 rand = "0.10"
 proptest = "1"
 tempfile.workspace = true
-# loom is opt-in: a separate `cargo test --features loom` run exercises the
-# lock-free CAS paths under loom's interleaving model.
+# loom is opt-in: `cargo test --features loom` model-checks the reader gate
+# and commit publication, compiled from the shipped sources.
 loom = "0.7"
 
 [features]
 default = []
-# Enables loom-backed model checking of the writer-guard CAS and dirty bitmap.
-# Build a separate binary in CI:
-#   cargo test -p aether-graph --features loom --test loom_writer_guard
+# Builds the loom model checks in tests/loom_*.rs. The library is unaffected.
 loom = []
 # Enables the append-only write-ahead log + replay-based recovery. Off by
 # default: callers who want crash durability opt in explicitly.
@@ -55,17 +53,15 @@ io-uring = ["dep:io-uring"]
 name = "ctree_bench"
 harness = false
 
-[[test]]
-name = "loom_writer_guard"
-path = "tests/loom_writer_guard.rs"
-required-features = ["loom"]
+[[bench]]
+name = "wal_bench"
+harness = false
+required-features = ["wal"]
 
 [[test]]
-name = "loom_pin_reclaim"
-path = "tests/loom_pin_reclaim.rs"
+name = "loom_latest"
 required-features = ["loom"]
 
 [[test]]
 name = "loom_read_gate"
-path = "tests/loom_read_gate.rs"
 required-features = ["loom"]

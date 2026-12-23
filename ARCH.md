@@ -38,15 +38,21 @@ instant startup.
   allocations
 - Local indices assigned during sampling — no post-sort, no binary search for
   edge remapping
-- Floyd's O(k) sampling with 256-byte stack bitmap for small degree nodes
+- Floyd's O(k) sampling, with a generation-stamped table for degrees up to 256
 - Double-buffered frontiers — `mem::swap` instead of allocating per hop
+- One hop kernel (`loader/kernel.rs`) for every mode and for graphs in memory or
+  on disk. It draws row positions first, then resolves them in blocks, so the
+  edge entries and dedup slots of a block are prefetched together — or read from
+  NVMe in one submission — without changing what is sampled.
+- Disjoint and temporal batches give each seed its own subgraph and are laid out
+  stage by stage, as in PyG: every seed, then every subgraph's hop-1 nodes, and
+  so on.
 
 **Heterogeneous sampling:**
 
 - Multiple CSR matrices (one per edge type) with per-type local node IDs.
-- Per-edge-type fanout. Stack-copied edge type IDs in the hot loop to avoid
-  borrow conflicts.
-- Macro-inlined Floyd's to avoid `&mut self` conflicts with bitmap.
+- Per-edge-type fanout, with the homogeneous sampler's draws, dedup and block
+  prefetching.
 
 **Cache-locality reordering (Rabbit Order, Arai et al. IPDPS 2016):**
 
@@ -72,35 +78,56 @@ instant startup.
 
 ## Feature I/O paths
 
-Four ways a feature row reaches a tensor, chosen at open time and each falling
-back to the one below it.
+Four ways a feature row reaches a tensor, chosen at open time.
+`AsyncFeatureStore` takes the first the host and the file support: passthrough,
+the io_uring gather, then positional reads. The loaders map a file that fits in
+half of memory, since copying a cached row beats any read; past that each worker
+gathers through an io_uring of its own, and falls back to the mapping.
+`FeatureStore` always maps, or pages with `load_paged`.
 
 **NVMe passthrough** (`nvme-passthru`). `IORING_OP_URING_CMD` against `/dev/ng*`
 with rows resolved to LBAs through FIEMAP, so a read skips the block layer
-entirely. Probed at store-open; a row that is not stably mapped drops the whole
-batch to the io_uring gather.
+entirely. It issues the same coalesced runs as the io_uring gather, cut at
+extent boundaries and the device's transfer limit. Probed at store-open and
+refused wherever the raw blocks might not be the file's bytes: any filesystem
+but ext4 and XFS, encrypted or compressed files, XFS realtime files, and
+namespaces formatted with per-block metadata. A batch with an unmapped row goes
+to the io_uring gather.
 
-**io_uring gather** (`io-uring`). O_DIRECT plus IOPOLL where the layout allows
-it, falling back to SQPOLL-only on an unaligned payload. Each ring is owned by
-one thread — work arrives as a closure over that thread's lane — so the ring
-keeps a single submitter and can run `DEFER_TASKRUN` with `SINGLE_ISSUER`. Files
-and landing buffers are registered, so reads land via `ReadFixed` and the kernel
-skips the per-op page pin. The real O_DIRECT alignment comes from
-`statx(STATX_DIOALIGN)` rather than a hardcoded 512, because a 4Kn device
-rejects a merely 512-aligned layout with `EINVAL`.
+**io_uring gather** (always built on Linux). O_DIRECT where the layout allows
+it, the page cache otherwise. Each ring is owned by one thread — work arrives as
+a closure over that thread's lane — so the ring keeps a single submitter and can
+run `DEFER_TASKRUN` with `SINGLE_ISSUER`; an older kernel gets the best setup it
+has. The type of such a ring is not `Send`, so code that would use one off its
+thread does not compile. Files and landing buffers are registered, so reads land
+via `ReadFixed` and the kernel skips the per-op page pin. The real O_DIRECT
+alignment comes from `statx(STATX_DIOALIGN)` rather than a hardcoded 512,
+because a 4Kn device rejects a merely 512-aligned layout with `EINVAL`.
+
+A kernel poller (SQPOLL, plus IOPOLL on O_DIRECT files) is opt-in, for every
+ring at once: `AETHERGRAPH_SQPOLL=1`, or `AETHERGRAPH_SQPOLL_CPU=<cpu>` to pin
+it too. It trades a spinning core for fewer syscalls, and in our measurements
+loses more often than it wins; the numbers are in DEPLOYMENT.md.
 
 **mmap** (portable). `MADV_RANDOM` so readahead does not fault 128 KiB per
-useful row, plus `MADV_HUGEPAGE` on the payload, since TB-scale random gathers
-are dTLB-bound at 4 KiB pages.
+useful row. A batch that runs into absent pages asks the kernel for all its rows
+at once and shares the waiting among threads, rather than taking one fault at a
+time. The payload takes no huge-page hint: on a file mapping that hint wins over
+`MADV_RANDOM`, and each cold fault would read 2 MiB.
 
 **userfaultfd pager** (`uffd`). Registers an anonymous region and services
 faults from the file under a fixed residency budget, so the process holds a
 bounded number of pages rather than whatever the kernel chose to keep. Eviction
-is degree-weighted: pass node degrees and a hub's pages outlive a leaf's.
+is degree-weighted: pass node degrees and a hub's pages outlive a leaf's. A
+batch first asks the kernel to read its absent pages in the background, because
+one thread services the faults. Rows are always copied out, never lent, so a
+page that failed to load is reported.
 
-Above all four, `SharedFeatureStore` (`shm`) holds one copy of the matrix in a
-sealed memfd and passes the descriptor over `SCM_RIGHTS`, so N worker processes
-map the same physical pages read-only instead of each paying for their own.
+`SharedFeatureStore` (`shm`) is the mapped store over a sealed memfd instead of
+the file: the owner copies the file in, header included, and passes the
+descriptor over `SCM_RIGHTS`. Processes mapping one file already share its
+page-cache pages; the memfd's pages cannot be dropped like file pages or changed
+by anyone.
 
 ## aether-graph — Dynamic Graph Engine
 
@@ -125,25 +152,27 @@ C-tree for degree 45 node:
 
 - 90% of nodes (degree < 15) fit in a single chunk — 1 cache line read, same as
   CSR
-- Edge insert: path-copy affected nodes, arena bump-alloc (single `fetch_add`),
-  atomic root swap
-- Readers see a consistent snapshot via functional persistence — the tree
-  reached from the root a reader loaded stays intact for the lifetime of its
-  `ReadGuard`, which is also what holds off recycling of the slots the writer
-  has retired
+- Edge insert, one edge or a batch: plan the update without writing, reserve
+  exactly the slots it needs, build the new nodes, swap the root atomically.
+  Everything that can fail comes before the first write, so a full arena refuses
+  an insert without side effects
+- Live reads see a consistent neighbor list via functional persistence — the
+  tree reached from the root a reader loaded stays intact until the reader
+  leaves the gate, which is what holds off recycling of retired slots
 - C-tree balance: scapegoat scheme (α = 2/3) — an insert that pushes its path
   past the α-height bound rebuilds the highest weight-unbalanced subtree, so
-  depth stays O(log degree) even for monotonically increasing neighbor IDs
-- Arena: pre-allocated contiguous region (max 32 GiB — u32 slot indices with a
-  tag bit), zero-alloc writes; superseded nodes are logged as they are replaced
-  and recycled once no reader or pinned snapshot can still observe them, so
-  steady-state footprint tracks live edges rather than total inserts;
-  `DynamicGraph::compact` repacks every live tree into a fresh arena and
-  reclaims any slot the recycler missed
-- Snapshots: each writer commit publishes an immutable `Snapshot` (CoW
-  root-table pages, shared with the previous commit); `acquire()` clones it,
-  pinning its epoch so reclamation holds off. Pinned reads are gate-free — zero
-  per-vertex synchronization while ingest keeps committing
+  depth stays O(log degree) even for monotonically increasing neighbor IDs. A
+  batch that touches most of a subtree repacks it instead
+- Arena: contiguous region (max 32 GiB — u32 slot indices with a tag bit) that
+  the OS commits as it fills, zero-alloc writes; superseded nodes are recycled
+  once no reader or held snapshot can still observe them, so steady-state
+  footprint tracks live edges rather than total inserts. `DynamicGraph::compact`
+  repacks every tree into a fresh arena, optionally of another size
+- Snapshots: each commit updates a radix table of roots, in place when no reader
+  holds the previous commit, else copy-on-write. `acquire()` clones an `Arc` to
+  it, which holds off reclamation of everything it reaches. Snapshot reads are
+  gate-free — zero per-vertex synchronization while ingest keeps committing —
+  and `snapshot_csr` exports exactly one commit
 - 9M inserts/sec, 38M neighbor reads/sec (criterion benchmarks)
 
 ## aether-stream — Real-Time Feature Serving
@@ -153,15 +182,18 @@ Linux-only kernel-bypass engine. Compiles to empty crate on macOS/Windows.
 **Seqlock slot layout (RDMA-safe):**
 
 ```
-[head_version: u64] [features: f32 × dim] [tail_version: u64]
+[version: u64] [features: f32 × dim] [stamp: u64]
 ```
 
 Writers claim the head by CAS (even → odd; same-node writers serialize by
-spinning), copy features with volatile ops, then store tail and head to the next
-even value. Local readers re-load head after the copy. RDMA readers issue two
-sequential bulk reads into separate staging regions; a row is accepted only when
-both snapshots carry the same even, nonzero head == tail AND identical payload
-bytes — sound without any PCIe read-ordering assumption.
+spinning), copy features as relaxed atomic words, store a 64-bit stamp over the
+new version and payload in the tail word, then publish the head at the next even
+value. Local readers re-load head after the copy. RDMA readers issue one READ
+per row and accept it only when the version is even and nonzero and the stamp
+matches the bytes that arrived, whatever order the NIC fetched them in; a torn
+row is read again, a row never written is an error.
+`aethergraph_core::feature_stamp` defines the stamp, `common.cuh` mirrors it for
+the kernels, and both are tested against the same known answers.
 
 **ibverbs FFI:** 19 extern C functions, 16 `#[repr(C)]` structs. Non-opaque
 `IbvMr` (rkey/lkey fields). `IbvQp` with correct field offsets through `qp_num`.
@@ -180,12 +212,14 @@ capsule → `torch.from_dlpack()`.
 Seed Nodes
     │
     ▼
-NeighborLoader (prefetch thread)
+NeighborLoader (worker threads, results in submission order)
     │
-    ├── sample_neighbors() ─── CSR (mmap'd from NVMe)
+    ├── sample() ───────────── CSR (mmap'd from NVMe)
     │                          Floyd's O(k), zero-alloc
     │
-    ├── get_batch() ────────── FeatureStore (mmap or io_uring)
+    ├── get_batch() ────────── features (io_uring, mmap, or RDMA into VRAM)
+    │
+    ├── int64 conversion
     │
     └── PyO3 boundary ──────── numpy via from_vec (zero-copy)
                                 │
@@ -232,24 +266,24 @@ Raw Ethernet frames (UDP)
     │
     ▼
 ┌──────────────────────┐
-│   FeatureTable       │  ← seqlock write (head CAS even→odd → write → tail even → head even)
+│   FeatureTable       │  ← seqlock write (head CAS even→odd → write → stamp → head even)
 │  (HugePage RAM)      │
 └──────────────────────┘
     │                         GPU Node
     ├── TCP Control Plane ──► fetch_advertisement() → base_addr, rkey, schema
     │                         connect_with_qp() → QP endpoint exchange
     │                                │
-    └── RDMA READ ×2 ◄───────────── RdmaFeatureClient::gather(node_ids)
-                                     │  (two sequential snapshots per slot,
-                                     │   cuFlushGPUDirectRDMAWrites after each)
+    └── RDMA READ ◄──────────────── RdmaFeatureClient::gather(node_ids)
+                                     │  (one per row, then one
+                                     │   cuFlushGPUDirectRDMAWrites)
                                      ▼
-                              GpuGatherBuffer (VRAM staging ×2, nvidia-peermem
+                              GpuGatherBuffer (VRAM staging, nvidia-peermem
                               or dma-buf)
                                      │
                                      ▼
                               SeqlockValidator (CUDA kernel)
-                              if both snapshots: head == tail, even, nonzero,
-                              and payloads identical → compact to output
+                              if version even, nonzero, and stamp matches
+                              version + payload → compact to output
                               else → retry
                                      │
                                      ▼
@@ -273,8 +307,8 @@ HeteroGraph:
 HeteroNeighborSampler:
   For each hop:
     For each (node_type, local_id) in frontier:
-      For each edge_type where src_type == node_type:
-        sample fanout neighbors from CSR
+      For each edge_type where dst_type == node_type:
+        sample fanout sources from the incoming adjacency
         assign local indices during sampling (zero post-processing)
 ```
 
@@ -283,27 +317,27 @@ HeteroNeighborSampler:
 | Type                    | Crate         | Purpose                                          |
 | ----------------------- | ------------- | ------------------------------------------------ |
 | `Graph`                 | core          | Static CSR, mmap'd from NVMe                     |
-| `HeteroGraph`           | core          | Multi-relational CSR (one per edge type)         |
+| `HeteroGraph`           | core          | Multi-relational incoming CSR (one per relation) |
 | `DynamicGraph`          | aether-graph  | Lock-free C-tree, concurrent R/W                 |
 | `NeighborSampler`       | core          | Floyd's O(k) sampling, zero-alloc                |
 | `reorder_rabbit`        | core          | Rabbit Order permutation (modularity merge)      |
 | `rabbit_partitions`     | core          | Community labels from the same dendrogram        |
 | `HeteroNeighborSampler` | core          | Typed multi-hop, pre-computed local indices      |
-| `NeighborLoader`        | core          | Prefetch thread, io_uring features               |
+| `NeighborLoader`        | core          | Ordered worker pool, features read ahead         |
 | `FeatureTable`          | aether-stream | Seqlock feature table for RDMA                   |
 | `RdmaFeatureClient`     | aether-stream | GPUDirect RDMA gather API                        |
 | `Chunk`                 | aether-graph  | 64-byte sorted neighbor chunk (1 cache line)     |
-| `Arena`                 | aether-graph  | Bump allocator for C-tree nodes                  |
-| `CTree`                 | aether-graph  | Balanced tree of chunks (functional persistence) |
+| `Snapshot`              | aether-graph  | One commit of a `DynamicGraph`, pinned           |
+| `CTreeSet`              | aether-graph  | One C-tree as a standalone sorted set            |
 | `SharedMemoryRing`      | aether-mem    | Lock-free slab with HugePages                    |
 
 ## Platform Support
 
-| Platform | Static Graph | Dynamic Graph | Feature I/O       | Streaming     |
-| -------- | ------------ | ------------- | ----------------- | ------------- |
-| Linux    | mmap         | C-tree        | io_uring + SQPOLL | AF_XDP + RDMA |
-| macOS    | mmap         | C-tree        | mmap + madvise    | N/A           |
-| Windows  | mmap         | C-tree        | mmap              | N/A           |
+| Platform | Static Graph | Dynamic Graph | Feature I/O    | Streaming     |
+| -------- | ------------ | ------------- | -------------- | ------------- |
+| Linux    | mmap         | C-tree        | io_uring       | AF_XDP + RDMA |
+| macOS    | mmap         | C-tree        | mmap + madvise | N/A           |
+| Windows  | mmap         | C-tree        | mmap           | N/A           |
 
 Linux-only subsystems, each behind a cargo feature and each runtime-probed so a
 build carrying it still runs where the kernel or hardware does not:
@@ -322,26 +356,12 @@ with zig from a non-Linux machine. `cargo check` on macOS builds none of them.
 
 ## Binary Formats
 
-Every on-disk format starts with a 32-bit magic plus a 32-bit `version` integer.
-The version is **monotonically increasing** — old wheels MUST refuse to load a
-newer-version file rather than mis-parsing it. Adding backward-compatibility for
-an older version requires a deliberate code change + a golden-file regression
-test (see `crates/aethergraph-core/tests/golden/`).
+There is one version of each format, v1, and one reader for it. Graph files and
+the WAL name it in their header and are refused if it says anything else. The
+exact bytes of each graph file are pinned by
+`crates/aethergraph-core/tests/golden_format.rs`.
 
 ### Graph (static CSR, `.bin`)
-
-| Version | Magic                   | Status  | Notes                                                 |
-| ------- | ----------------------- | ------- | ----------------------------------------------------- |
-| **v1**  | `0x41455448` (`"AETH"`) | current | Flat arrays, mmap-able in place.                      |
-| **v2**  | `0x41455448` (`"AETH"`) | current | Succinct-coded. Same header, decodes to owned arrays. |
-
-Both are emitted today and `load` dispatches on `header.version`. v2 replaces
-the flat arrays with Elias-Fano offsets and StreamVByte-coded edge deltas,
-typically 2-4x smaller at rest. It cannot be mapped in place — a v2 file always
-decodes into owned arrays, so `storage="mmap"` raises on one. Written with
-`graph.save(path, compressed=True)`.
-
-Layout (v1):
 
 ```
 [Header: 32 bytes — see `aethergraph_core::internal::mmap::Header`]
@@ -349,55 +369,56 @@ Layout (v1):
   version             u32  =  1
   num_nodes           u64
   num_edges           u64
-  has_weights         u32  (0 = absent, 1 = present)
-  integrity_checksum  u32  (0 = absent; CRC32 (IEEE) of offsets+edges otherwise;
-                            verified only under Full validation — large files
-                            default to OffsetsOnly, which skips the body hash)
+  flags               u32  bit 0 = weights, bit 1 = timestamps, bit 2 = compressed
+  integrity_checksum  u32  CRC32 (IEEE) of every other byte of the file
 
-[Offsets: (num_nodes + 1) × 8 bytes, u64 LE]
-[Edges:   num_edges × 4 bytes,        u32 LE]
-[Weights: num_edges × 4 bytes,        f32 LE] (only if has_weights = 1)
+Flat payload, each section zero-padded to 8 bytes:
+[Offsets:    (num_nodes + 1) × 8 bytes, u64 LE]
+[Edges:      num_edges × 4 bytes,       u32 LE]
+[Weights:    num_edges × 4 bytes,       f32 LE] (if present)
+[Timestamps: num_edges × 8 bytes,       f64 LE] (if present)
+
+Compressed payload, unpadded:
+[Offsets:    Elias-Fano record]
+[Edges:      StreamVByte record of zigzag deltas]
+[Weights, timestamps: as above]
 ```
+
+Flat files can be mapped in place. Compressed ones, written with
+`graph.save(path, compressed=True)`, always decode into owned arrays, so
+`storage="mmap"` raises on one. An edge costs by its distance from the one
+before it, so they are smallest with ascending neighbor lists.
+
+A flat file's checksum is verified under Full validation only — large files
+default to OffsetsOnly, which skips the body hash; a compressed file's always
+is.
 
 `num_nodes` is at most `u32::MAX` (node ids are `u32`, and `u32::MAX` itself is
 never an id). Every loaded `Graph` records how much it has proven — `HeaderOnly`
-(lengths and first/last offsets), `OffsetsOnly` (plus monotone offsets), `Full`
-(plus every destination in range) — and never reports less than was asked for.
-An mmap load proves exactly the requested level; owned and v2 loads read every
-byte and are always `Full`. `validate_with_mode` raises the level once, and
-whole-graph rebuilds (`permute`, Rabbit Order) prove `Full` before touching the
-arrays. Saves write a temporary sibling, fsync it, and rename it over the
-target, so a graph still mapped from that path keeps reading its old contents.
+(lengths and first/last offsets, the only parts it reads), `OffsetsOnly` (plus
+monotone offsets), `Full` (plus every destination in range, weights finite and
+non-negative, no NaN timestamp) — and never reports less than was asked for. An
+mmap load proves exactly the requested level; owned and compressed loads read
+every byte and are always `Full`. `validate_with_mode` raises the level once,
+and whole-graph rebuilds (`permute`, Rabbit Order) prove `Full` before touching
+the arrays. Saves write a randomly named temporary sibling, fsync it, and rename
+it over the target, so a graph still mapped from that path keeps reading its old
+contents.
 
-Forward-compat policy:
-
-- A wheel that knows version N MUST reject version N+1 with a clear error
-  message ("file format version N+1 is newer than this wheel knows about (max
-  N)"), not attempt a best-effort parse.
-- Removing a field from a struct = bump major version.
-- Adding a trailing optional section = same magic, bump version, MUST read
-  header.version before deciding whether to consume the new bytes.
+`graph_info` (Python: `Graph.file_shape`) reads the header alone.
 
 ### Hetero graph (multi-relational CSR, `.bin`)
 
-| Version | Magic        | Status  | Notes                          |
-| ------- | ------------ | ------- | ------------------------------ |
-| **v1**  | `"AETHHETG"` | current | One CSR section per edge type. |
-
-Layout (v1): 64-byte header (magic, `version` u32, type counts, reserved),
-node/edge type tables, then per-edge-type CSR sections. u32 sections (edges,
-weights) are zero-padded to 8-byte boundaries so every offsets array stays
-u64-aligned. See `aethergraph_core::internal::mmap_hetero` for field-level
-detail. The loader bounds-checks every section against the file length with
-checked arithmetic — corrupt or truncated files fail at load, not at access.
+64-byte header (magic `"AETHHETG"`, `version` u32, type counts, CRC32 of every
+other byte, reserved), node/edge type tables with length-prefixed names, then
+one incoming adjacency per edge type: offsets, sources, and optional weights and
+timestamps, each zero-padded to 8 bytes. Sampling reads that direction, so a
+loaded graph samples straight from the mapping. See
+`aethergraph_core::internal::mmap_hetero` for field-level detail. The loader
+bounds-checks every section against the file length — corrupt or truncated files
+fail at load, not at access.
 
 ### Features (`.bin`)
-
-| Version | Magic        | Status  | Notes                        |
-| ------- | ------------ | ------- | ---------------------------- |
-| **v1**  | `"AETHFEAT"` | current | Row-major, f32 / f16 / bf16. |
-
-Layout (v1):
 
 ```
 [Header: 32 bytes]
@@ -419,20 +440,6 @@ or F16C on x86-64 and NEON on aarch64 for f16, AVX2 for bf16, with a scalar
 fallback. `FeatureDtype::row_decoder()` resolves that choice at the batch
 boundary and the per-row path is a register-held branch.
 
-### Golden-file regression tests
-
-`crates/aethergraph-core/tests/golden_format.rs` round-trips the v1 graph and
-feature formats from committed byte vectors. Any silent layout drift (field
-reorder, padding change, magic typo) fails CI on the first affected commit.
-
-To add support for v2 of any format:
-
-1. Bump the `VERSION` constant in the producer.
-2. Add the new struct alongside the old one (do NOT mutate the existing one).
-3. Branch in the loader on `header.version`.
-4. Commit a golden file at the new version and a regression test that loads BOTH
-   v1 (existing golden) and v2 (new golden).
-
 ## PyG Compatibility
 
 | Feature                 | Homogeneous  | Heterogeneous                     |
@@ -451,20 +458,14 @@ To add support for v2 of any format:
 
 ## Determinism guarantees
 
-| API                                          | Determinism                                                                                                                                                                                                                                      |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `NeighborSampler::sample_neighbors`          | Bit-deterministic given `seed`.                                                                                                                                                                                                                  |
-| `NeighborSampler::sample_neighbors_temporal` | Bit-deterministic given `seed`.                                                                                                                                                                                                                  |
-| `NeighborSampler::sample_neighbors_disjoint` | Bit-deterministic given `seed`.                                                                                                                                                                                                                  |
-| `ParallelBatchSampler::sample_batches`       | **Statistically** reproducible given `seed`. Rayon work-stealing can permute per-batch order across runs. Set `SamplingConfig::deterministic = true` to fall back to serial execution and get bit-deterministic output at 2–8× lower throughput. |
-| `Graph::reorder_rabbit`                      | **Statistically** reproducible. Concurrent union-find may converge to one of several valid dendrograms depending on thread interleaving. No deterministic mode (yet).                                                                            |
-| `HeteroNeighborSampler::sample_neighbors`    | Bit-deterministic given `seed`.                                                                                                                                                                                                                  |
-| RDMA gather paths                            | Statistical only (network reordering / NIC-level interleaving).                                                                                                                                                                                  |
-
-Tests that need bit-equality MUST set `SamplingConfig::deterministic = true`
-(Python: `SamplingConfig(..., deterministic=True)`). Tests that just need
-statistical equivalence (mean fanout, expected hop coverage) can leave the
-default.
+| API                                    | Determinism                                                                                           |
+| -------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `NeighborSampler::sample`              | Bit-deterministic given `seed`, in every mode, from memory or NVMe.                                   |
+| `ParallelBatchSampler::sample_batches` | Bit-deterministic given `seed` at any thread count: each batch draws from its position in the stream. |
+| `NeighborLoader`                       | As above, and batches arrive in submission order with or without a seed.                              |
+| `Graph::reorder_rabbit`                | Bit-deterministic.                                                                                    |
+| `HeteroNeighborSampler::sample`        | Bit-deterministic given `seed`.                                                                       |
+| RDMA gather paths                      | Statistical only (network reordering / NIC-level interleaving).                                       |
 
 ## Epoch / version model
 
@@ -475,7 +476,7 @@ version before issuing a multi-source read.
 
 | Subsystem                        | Role     | Contract                                                                                                                                                                                                            |
 | -------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `DynamicGraph`                   | Producer | Advances the clock once on each clean writer-guard drop. **Panic-poisoned drops do NOT advance** — readers must never observe a version that claims to include partial edits.                                       |
+| `DynamicGraph`                   | Producer | Advances the clock once per commit. **A guard that panics or fails to commit does NOT advance it** — readers must never observe a version that claims to include partial edits.                                     |
 | Future: versioned `FeatureStore` | Producer | Will advance on each batch commit, sharing the same clock with the graph.                                                                                                                                           |
 | Reader code (sampler)            | Consumer | Pins `current_epoch` before fan-out; passes it to subsystems for range-checked reads. The RDMA gather path serves latest-value reads only — a seqlock slot holds one version and cannot serve historical snapshots. |
 
@@ -501,11 +502,11 @@ Three independent layers, each used independently.
 
 **2. Atomic counters (zero-cost when unread)**
 
-| Subsystem            | Collector              | Exposed via                                                                                  |
-| -------------------- | ---------------------- | -------------------------------------------------------------------------------------------- |
-| Neighborhood sampler | `SamplingTelemetry`    | `NeighborSampler::with_telemetry` (Rust); `SamplingTelemetry()` in `SamplingConfig` (Python) |
-| Feature store        | `FeatureLoadTelemetry` | `FeatureStore::with_telemetry` (Rust); `FeatureStore.load(..., telemetry=True)` (Python)     |
-| Prefetch loader      | `PrefetchStats`        | `NeighborLoader::stats` (always available)                                                   |
+| Subsystem            | Collector              | Exposed via                                                                              |
+| -------------------- | ---------------------- | ---------------------------------------------------------------------------------------- |
+| Neighborhood sampler | `SamplingTelemetry`    | `SamplingConfig::telemetry` (Rust); `SamplingTelemetry()` in `SamplingConfig` (Python)   |
+| Feature store        | `FeatureLoadTelemetry` | `FeatureStore::with_telemetry` (Rust); `FeatureStore.load(..., telemetry=True)` (Python) |
+| Prefetch loader      | `PrefetchStats`        | `NeighborLoader::stats` (always available)                                               |
 
 All three are `Arc`-shared, lock-free, and have negligible overhead. Call
 `summary()` / `stats()` to drain at scrape time.
@@ -520,7 +521,7 @@ use aethergraph_core::metrics::MetricsSnapshot;
 let snap = MetricsSnapshot::collect(
     Some(&sampling_telemetry),
     feature_store.telemetry(),
-    Some(&loader.stats_arc()),
+    Some(loader.stats()),
 );
 let exposition: String = snap.to_prometheus();   // serve at GET /metrics
 ```
@@ -544,52 +545,57 @@ use aether_graph::DynamicGraph;
 let g = DynamicGraph::open_with_wal("/var/lib/aethergraph/edges.wal", 1_000_000, 8 << 20)?;
 ```
 
-**Record format** (24 bytes per insert):
+A 16-byte header (magic, version 1) is followed by 12-byte records:
 
-| Bytes  | Field | Notes                                                            |
-| ------ | ----- | ---------------------------------------------------------------- |
-| 0..8   | epoch | `EpochClock` value at insert time. Reserved for future MVCC use. |
-| 8..12  | src   | u32 little-endian                                                |
-| 12..16 | dst   | u32 little-endian                                                |
-| 16..20 | \_pad | reserved (record-type tag for future deletes / annotations)      |
-| 20..24 | crc32 | CRC32 (IEEE) of bytes [0..20]                                    |
+| Bytes | Field | Notes                                                       |
+| ----- | ----- | ----------------------------------------------------------- |
+| 0..4  | src   | u32 little-endian; `u32::MAX`, never a vertex, marks a mark |
+| 4..8  | dst   | u32 little-endian; for a mark, the record's own position    |
+| 8..12 | crc32 | CRC32 (IEEE) of bytes [0..8]                                |
 
-Fixed-size records keep replay branchless; the per-record CRC catches partial
-writes from a kernel that crashed mid-flush.
+A **mark** says that everything before it was already fsynced. One is written
+first thing after a sync and one on close, which is what lets recovery tell a
+torn tail from a damaged log.
 
 **Durability contract:**
 
-- `Writer::insert_edge` appends one record to a `BufWriter` **before**
-  publishing the edge; a failed append publishes nothing, poisons the graph, and
-  returns `InsertError::WalAppend`. No fsync per record.
-- `Writer::drop` (clean path) calls `fdatasync(2)` — one syscall per
-  writer-guard regardless of edge count. Returns control after the data is
-  durable.
-- WAL append failure inside `insert_edge`, or fsync failure on drop, **poisons
-  the graph**. Subsequent `writer()` calls return `WriterError::Poisoned`.
-  Recovery requires destroying the in-memory graph and re-opening the WAL.
-- A panic-poisoned guard discards its still-buffered records instead of flushing
-  them; bytes the 64 KiB `BufWriter` already spilled to the OS may survive and
-  replay as a valid prefix.
+- `Writer::insert_edge` appends one record to an in-memory buffer **before**
+  publishing the edge; a failed append publishes nothing and returns
+  `InsertError::WalAppend`. No fsync per record.
+- `Writer::commit` calls `fdatasync(2)` once per writer guard, regardless of
+  edge count, and returns `Ok` only once the data is durable. With the
+  `io-uring` feature on Linux, the write and the fsync are one linked
+  submission.
+- Dropping a guard commits too, but can only log a failure. Callers that
+  acknowledge writes call `commit`; the Python `insert_edge*` methods do, and
+  raise `OSError`.
+- A guard that cannot commit, or that panics, **poisons the graph**: later
+  `writer()` calls return `WriterError::Poisoned`, and snapshots stay at the
+  last commit. The log is cut back to that commit too. Recovery means re-opening
+  the WAL.
 - The WAL file holds an exclusive advisory lock for its lifetime; a second
   `open_with_wal` on the same path fails with `WalError::Locked`.
-- Streaming ingest (`aether_graph::ingest`) commits — drops and reacquires the
-  writer guard, fsyncing and advancing the epoch clock — every 65,536 edges and
-  at every batch boundary.
+- Streaming ingest (`aether_graph::ingest`) commits every 65,536 edges, once an
+  edge has waited 100 ms, and when its source goes idle or ends.
 
 **Recovery:**
 
-`open_with_wal` reads every record in order, invoking `Writer::insert_edge`
-internally to rebuild the in-memory state. The shared `EpochClock` advances once
-per replayed record, so `current_epoch()` after recovery equals the number of
-records replayed. A live run advances the clock once per writer-guard drop, so
-the two agree only when each guard inserted exactly one edge — never compare
-epoch values across a restart. If the file ends in a torn record (CRC mismatch /
-short read), recovery truncates back to the last clean boundary and fsyncs the
-truncation before any new append, so a later crash cannot resurrect the
-discarded bytes. A record referencing a vertex ≥ the `num_vertices` being
-recovered into, or an arena too small for the log's contents, aborts recovery
-with an error rather than silently dropping records.
+`open_with_wal` replays every record, in batches of about a million, under one
+writer guard. The shared `EpochClock` advances once for the whole recovery —
+never compare epoch values across a restart. A record that fails its CRC means
+one of two things:
+
+- **A mark follows it.** The record was durable once, so the file is damaged.
+  Recovery fails with `WalError::Corrupt`, naming the byte, and changes nothing.
+- **No mark follows it.** It belongs to a commit that was being written when the
+  process died. Recovery cuts the file there and fsyncs before any new append.
+
+Damage to the very last commit of a run that crashed after syncing it looks like
+the second case; the format cannot tell them apart.
+
+A record referencing a vertex ≥ the `num_vertices` being recovered into, or an
+arena too small for the log's contents, aborts recovery with an error rather
+than silently dropping records.
 
 **What is NOT in scope today:**
 
@@ -598,6 +604,3 @@ with an error rather than silently dropping records.
   manually.
 - Per-batch atomicity — a single `Writer` guard's inserts are not a transaction.
   A crash mid-guard recovers a prefix, not all-or-nothing.
-- Async / `io_uring` — sync writes via `BufWriter` + `fdatasync`. Enough for the
-  typical Kafka-driven ingest rate; the I/O path can be swapped later without
-  changing the on-disk format.

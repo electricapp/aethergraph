@@ -4,11 +4,14 @@
 //! single-consumer rings with shared `AtomicU32` producer/consumer pointers
 //! and a power-of-two mask for wraparound.
 //!
+//! Userspace is exactly one side of each ring, and the type says which:
+//! [`ProducerRing`] for FILL/TX, [`ConsumerRing`] for RX/COMPLETION.
+//!
 //! Each side keeps a private mirror of its own index plus a cached view of
 //! the peer's (the libbpf `cached_prod`/`cached_cons` pattern): batch
 //! operations then touch the shared, kernel-visible atomics once per batch
-//! — one acquire refresh when the cache runs out and one release publish
-//! per advance — instead of re-loading them per descriptor.
+//! — one acquire refresh when the cached view cannot cover the batch and one
+//! release publish — instead of re-loading them per descriptor.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -44,181 +47,288 @@ pub struct RxTxDesc {
     pub options: u32,
 }
 
+const _: () = assert!(size_of::<RxTxDesc>() == 16);
+
 /// FILL/COMPLETION descriptor (just a UMEM offset).
 pub type UmemDesc = u64;
 
-/// A kernel-mmap'd SPSC ring for AF_XDP.
-///
-/// Wraps raw pointers to the producer index, consumer index, and descriptor
-/// array in the mmap'd region. The ring size must be a power of two;
-/// `mask = size - 1` handles wraparound.
-///
-/// # Safety
-/// The caller must ensure the mmap'd region remains valid for the lifetime
-/// of this struct. Userspace is exactly one side of each ring — producer
-/// for FILL/TX, consumer for RX/COMPLETION — with the kernel as the peer;
-/// the shared producer/consumer indices are atomics. The private index
-/// mirrors are plain fields whose mutation requires `&mut self`, and the
-/// type is deliberately not `Sync`, so concurrent userspace access is a
-/// compile error rather than a safety condition.
-pub struct XdpRing<T: Copy> {
+/// Where one ring's shared words and descriptors sit in its mapping.
+struct RingMap<T> {
     producer: *const AtomicU32,
     consumer: *const AtomicU32,
-    /// Kernel-owned ring flags (carries `XDP_RING_NEED_WAKEUP`). Lives in the
-    /// same mmap'd region as the producer/consumer pointers.
     flags: *const AtomicU32,
-    ring: *mut T,
+    descs: *mut T,
+    /// Ring size minus one; the size is a power of two.
     mask: u32,
-    /// Private consumer index (published on advance).
-    local_cons: u32,
-    /// Cached view of the kernel's producer index, refreshed only when it
-    /// says the ring is empty.
-    cached_prod: u32,
-    /// Private producer index (published on advance).
-    local_prod: u32,
-    /// Cached view of the kernel's consumer index, refreshed only when it
-    /// says the ring is full.
-    cached_cons: u32,
 }
 
-// SAFETY: the raw pointers target a kernel-shared mmap'd region valid for
-// the struct's lifetime, and the shared indices are atomics; the private
-// mirrors are plain fields that move with the struct. XdpRing is not Sync,
-// so the moved-to thread's access is exclusive.
-unsafe impl<T: Copy> Send for XdpRing<T> {}
-
-impl<T: Copy> XdpRing<T> {
-    /// Construct from raw mmap'd pointers.
-    ///
+impl<T: Copy> RingMap<T> {
     /// # Safety
-    /// - `base` must point to a valid mmap'd region for this ring
-    /// - `offsets` must contain correct offsets from `getsockopt(XDP_MMAP_OFFSETS)`
-    /// - `ring_size` must be a power of two
-    pub unsafe fn from_mmap(base: *mut u8, offsets: &XdpRingOffset, ring_size: u32) -> Self {
+    /// See [`ProducerRing::from_mmap`].
+    unsafe fn new(base: *mut u8, offsets: &XdpRingOffset, ring_size: u32) -> Self {
         debug_assert!(ring_size.is_power_of_two());
-        // SAFETY: per the function's safety contract above.
-        let producer = unsafe { base.add(offsets.producer as usize) } as *const AtomicU32;
-        // SAFETY: per the function's safety contract above.
-        let consumer = unsafe { base.add(offsets.consumer as usize) } as *const AtomicU32;
-        // SAFETY: per the function's safety contract above.
-        let flags = unsafe { base.add(offsets.flags as usize) } as *const AtomicU32;
-        // SAFETY: per the function's safety contract above.
-        let ring = unsafe { base.add(offsets.desc as usize) } as *mut T;
-        // Seed the private mirrors from the ring's current state.
-        // SAFETY: the pointers were just derived from the valid mapping.
-        let initial_prod = unsafe { (*producer).load(Ordering::Acquire) };
-        // SAFETY: same mapping.
-        let initial_cons = unsafe { (*consumer).load(Ordering::Acquire) };
+        // SAFETY: the caller vouches for the mapping and its offsets.
+        let at = |offset: u64| unsafe { base.add(offset as usize) };
         Self {
-            producer,
-            consumer,
-            flags,
-            ring,
+            producer: at(offsets.producer).cast(),
+            consumer: at(offsets.consumer).cast(),
+            flags: at(offsets.flags).cast(),
+            descs: at(offsets.desc).cast(),
             mask: ring_size - 1,
-            local_cons: initial_cons,
-            cached_prod: initial_prod,
-            local_prod: initial_prod,
-            cached_cons: initial_cons,
         }
     }
 
-    /// Whether the kernel has flagged this ring as needing a syscall wakeup.
+    fn producer(&self) -> &AtomicU32 {
+        // SAFETY: points into the ring's mapping, valid for its lifetime.
+        unsafe { &*self.producer }
+    }
+
+    fn consumer(&self) -> &AtomicU32 {
+        // SAFETY: as above.
+        unsafe { &*self.consumer }
+    }
+
+    fn flags(&self) -> &AtomicU32 {
+        // SAFETY: as above.
+        unsafe { &*self.flags }
+    }
+
+    /// The descriptor `index` lands on; always inside the ring.
+    fn desc(&self, index: u32) -> *mut T {
+        // SAFETY: the masked index is below the ring size.
+        unsafe { self.descs.add((index & self.mask) as usize) }
+    }
+}
+
+/// The side of a FILL or TX ring userspace writes.
+pub struct ProducerRing<T: Copy> {
+    map: RingMap<T>,
+    /// Next index to write; mirrors the shared producer index.
+    next: u32,
+    /// The kernel's consumer index as last read.
+    consumed: u32,
+}
+
+// SAFETY: the pointers target a kernel-shared mapping valid for the struct's
+// lifetime, wherever it moves, and the shared indices are atomics. It is not
+// `Sync`, so the receiving thread is the only one on this side of the ring.
+unsafe impl<T: Copy + Send> Send for ProducerRing<T> {}
+
+impl<T: Copy> ProducerRing<T> {
+    /// Wrap a mapped ring.
     ///
-    /// Zero-copy / busy-poll drivers stop draining the FILL ring (and stop
-    /// pulling from TX) once they catch up, setting `XDP_RING_NEED_WAKEUP`.
-    /// When this returns `true`, userspace must issue `recvfrom`/`sendto` on
-    /// the socket fd to resume the driver; otherwise the busy-poll loop spins
-    /// forever without the kernel ever moving frames.
+    /// # Safety
+    /// `base` must map this ring, with `offsets` from
+    /// `getsockopt(XDP_MMAP_OFFSETS)` and `ring_size` (a power of two)
+    /// entries, for as long as the value lives. Userspace must be the only
+    /// producer, through this value alone.
+    pub unsafe fn from_mmap(base: *mut u8, offsets: &XdpRingOffset, ring_size: u32) -> Self {
+        // SAFETY: forwarded contract.
+        let map = unsafe { RingMap::new(base, offsets, ring_size) };
+        let next = map.producer().load(Ordering::Acquire);
+        let consumed = map.consumer().load(Ordering::Acquire);
+        Self {
+            map,
+            next,
+            consumed,
+        }
+    }
+
+    /// Entries that can be written now, up to `want`. The kernel's index is
+    /// re-read only when the cached view falls short.
+    #[inline]
+    pub fn room(&mut self, want: u32) -> u32 {
+        let size = self.map.mask + 1;
+        if size - self.next.wrapping_sub(self.consumed) < want {
+            self.consumed = self.map.consumer().load(Ordering::Acquire);
+        }
+        (size - self.next.wrapping_sub(self.consumed)).min(want)
+    }
+
+    /// Entries that can be written now.
+    pub fn free_slots(&mut self) -> u32 {
+        self.room(u32::MAX)
+    }
+
+    /// Write entries until `entries` ends or the ring is full, then publish
+    /// them with one release store. Returns how many were taken.
+    ///
+    /// # Safety
+    /// Every entry must name UMEM the caller has given up to the kernel.
+    #[inline]
+    pub unsafe fn produce(&mut self, entries: impl ExactSizeIterator<Item = T>) -> u32 {
+        let free = self.room(u32::try_from(entries.len()).unwrap_or(u32::MAX));
+        let mut written = 0;
+        for entry in entries.take(free as usize) {
+            // SAFETY: `written < free`, so the kernel has consumed this slot
+            // and will not read it until the store below.
+            unsafe { self.map.desc(self.next.wrapping_add(written)).write(entry) };
+            written += 1;
+        }
+        if written > 0 {
+            self.next = self.next.wrapping_add(written);
+            self.map.producer().store(self.next, Ordering::Release);
+        }
+        written
+    }
+
+    /// Whether the kernel needs a syscall to resume this ring.
+    ///
+    /// A driver that has caught up stops polling and raises
+    /// `XDP_RING_NEED_WAKEUP`; `recvfrom` (FILL) or `sendto` (TX) on the
+    /// socket resumes it.
     #[inline]
     pub fn needs_wakeup(&self) -> bool {
-        // SAFETY: `flags` points into the ring's mmap'd region, valid for the
-        // ring's lifetime.
-        let flags = unsafe { (*self.flags).load(Ordering::Acquire) };
-        flags & super::constants::XDP_RING_NEED_WAKEUP != 0
+        self.map.flags().load(Ordering::Acquire) & super::constants::XDP_RING_NEED_WAKEUP != 0
+    }
+}
+
+/// The side of an RX or COMPLETION ring userspace reads.
+pub struct ConsumerRing<T: Copy> {
+    map: RingMap<T>,
+    /// Next index to read; mirrors the shared consumer index.
+    next: u32,
+    /// The kernel's producer index as last read.
+    produced: u32,
+}
+
+// SAFETY: see `ProducerRing`.
+unsafe impl<T: Copy + Send> Send for ConsumerRing<T> {}
+
+impl<T: Copy> ConsumerRing<T> {
+    /// Wrap a mapped ring.
+    ///
+    /// # Safety
+    /// As [`ProducerRing::from_mmap`], with userspace the only consumer.
+    pub unsafe fn from_mmap(base: *mut u8, offsets: &XdpRingOffset, ring_size: u32) -> Self {
+        // SAFETY: forwarded contract.
+        let map = unsafe { RingMap::new(base, offsets, ring_size) };
+        let next = map.consumer().load(Ordering::Acquire);
+        let produced = map.producer().load(Ordering::Acquire);
+        Self {
+            map,
+            next,
+            produced,
+        }
     }
 
-    /// Number of entries available for consumption (consumer side).
-    ///
-    /// The kernel's producer index is re-read only when the cached view is
-    /// exhausted, so a drain of N descriptors costs one acquire load, not N.
+    /// Entries that can be read now, up to `want`. The kernel's index is
+    /// re-read only when the cached view falls short, so a batch costs at
+    /// most one acquire load.
     #[inline]
+    pub fn ready(&mut self, want: u32) -> u32 {
+        if self.produced.wrapping_sub(self.next) < want {
+            self.produced = self.map.producer().load(Ordering::Acquire);
+        }
+        self.produced.wrapping_sub(self.next).min(want)
+    }
+
+    /// Entries that can be read now.
     pub fn available(&mut self) -> u32 {
-        let cons = self.local_cons;
-        if self.cached_prod == cons {
-            // SAFETY: ring pointers are valid for the ring's lifetime.
-            self.cached_prod = unsafe { (*self.producer).load(Ordering::Acquire) };
+        self.ready(u32::MAX)
+    }
+
+    /// Hand up to `max` entries to `each`, then return their slots to the
+    /// kernel with one release store. Returns how many were read.
+    #[inline]
+    pub fn consume(&mut self, max: u32, mut each: impl FnMut(T)) -> u32 {
+        let count = self.ready(max);
+        for i in 0..count {
+            // SAFETY: `i < available`, so the kernel has published this
+            // entry and will not reuse it until the store below.
+            each(unsafe { self.map.desc(self.next.wrapping_add(i)).read() });
         }
-        self.cached_prod.wrapping_sub(cons)
-    }
-
-    /// Peek at the entry at `consumer + offset` without advancing
-    /// (consumer side). No shared-index access at all.
-    ///
-    /// # Safety
-    /// Caller must ensure `offset < available()`.
-    #[inline]
-    pub unsafe fn peek(&self, offset: u32) -> T {
-        let idx = (self.local_cons.wrapping_add(offset)) & self.mask;
-        // SAFETY: caller guarantees `offset < available()`, so `idx` is in-bounds.
-        let slot = unsafe { self.ring.add(idx as usize) };
-        // SAFETY: `slot` is a valid pointer into the ring.
-        unsafe { *slot }
-    }
-
-    /// Advance the consumer pointer by `count` (consumer side): one release
-    /// store publishes the whole batch to the kernel.
-    ///
-    /// # Safety
-    /// Caller must have consumed `count` entries via `peek`.
-    #[inline]
-    pub unsafe fn advance_consumer(&mut self, count: u32) {
-        let cons = self.local_cons.wrapping_add(count);
-        self.local_cons = cons;
-        // SAFETY: ring pointers are valid for the ring's lifetime.
-        unsafe { (*self.consumer).store(cons, Ordering::Release) };
-    }
-
-    /// Number of free slots for production (producer side).
-    ///
-    /// The kernel's consumer index is re-read only when the cached view
-    /// says the ring is full.
-    #[inline]
-    pub fn free_slots(&mut self) -> u32 {
-        let size = self.mask + 1;
-        let prod = self.local_prod;
-        let free = size.wrapping_sub(prod.wrapping_sub(self.cached_cons));
-        if free == 0 {
-            // SAFETY: ring pointers are valid for the ring's lifetime.
-            self.cached_cons = unsafe { (*self.consumer).load(Ordering::Acquire) };
-            return size.wrapping_sub(prod.wrapping_sub(self.cached_cons));
+        if count > 0 {
+            self.next = self.next.wrapping_add(count);
+            self.map.consumer().store(self.next, Ordering::Release);
         }
-        free
+        count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIZE: u32 = 4;
+    const OFFSETS: XdpRingOffset = XdpRingOffset {
+        producer: 0,
+        consumer: 4,
+        flags: 8,
+        desc: 16,
+    };
+
+    /// Both sides of one ring over ordinary memory, indices about to wrap.
+    fn pair(memory: &mut [u64; 8]) -> (ProducerRing<u64>, ConsumerRing<u64>) {
+        let start = u32::MAX - 1;
+        memory[0] = u64::from(start) | (u64::from(start) << 32);
+        let base = memory.as_mut_ptr().cast::<u8>();
+        // SAFETY: 16 bytes of indices and flags, then SIZE descriptors, all
+        // inside `memory`, which outlives both rings.
+        let producer = unsafe { ProducerRing::from_mmap(base, &OFFSETS, SIZE) };
+        // SAFETY: as above.
+        let consumer = unsafe { ConsumerRing::from_mmap(base, &OFFSETS, SIZE) };
+        (producer, consumer)
     }
 
-    /// Write an entry at `producer + offset` without advancing (producer
-    /// side). No shared-index access at all.
-    ///
-    /// # Safety
-    /// Caller must ensure `offset < free_slots()`.
-    #[inline]
-    pub unsafe fn enqueue_at(&self, offset: u32, entry: T) {
-        let idx = (self.local_prod.wrapping_add(offset)) & self.mask;
-        // SAFETY: caller guarantees `offset < free_slots()`, so `idx` is in-bounds.
-        let slot = unsafe { self.ring.add(idx as usize) };
-        // SAFETY: `slot` is a valid mutable pointer into the ring.
-        unsafe { *slot = entry };
+    fn drain(ring: &mut ConsumerRing<u64>, max: u32) -> Vec<u64> {
+        let mut got = Vec::new();
+        ring.consume(max, |v| got.push(v));
+        got
     }
 
-    /// Advance the producer pointer by `count` (producer side): one release
-    /// store publishes the whole batch to the kernel.
-    ///
-    /// # Safety
-    /// Caller must have written `count` entries via `enqueue_at`.
-    #[inline]
-    pub unsafe fn advance_producer(&mut self, count: u32) {
-        let prod = self.local_prod.wrapping_add(count);
-        self.local_prod = prod;
-        // SAFETY: ring pointers are valid for the ring's lifetime.
-        unsafe { (*self.producer).store(prod, Ordering::Release) };
+    fn send(ring: &mut ProducerRing<u64>, entries: impl ExactSizeIterator<Item = u64>) -> u32 {
+        // SAFETY: plain numbers; no kernel reads this ring.
+        unsafe { ring.produce(entries) }
+    }
+
+    #[test]
+    fn entries_cross_the_index_wrap_in_order() {
+        let mut memory = [0u64; 8];
+        let (mut tx, mut rx) = pair(&mut memory);
+        for round in 0..5u64 {
+            let sent = [round * 10, round * 10 + 1, round * 10 + 2];
+            assert_eq!(send(&mut tx, sent.into_iter()), 3);
+            assert_eq!(drain(&mut rx, u32::MAX), sent);
+        }
+    }
+
+    #[test]
+    fn a_full_ring_takes_only_what_fits() {
+        let mut memory = [0u64; 8];
+        let (mut tx, mut rx) = pair(&mut memory);
+        let ten = || (0..10u32).map(u64::from);
+        assert_eq!(send(&mut tx, ten()), SIZE);
+        assert_eq!(tx.free_slots(), 0);
+        assert_eq!(send(&mut tx, ten()), 0);
+        assert_eq!(drain(&mut rx, 1), [0]);
+        assert_eq!(tx.free_slots(), 1);
+        assert_eq!(send(&mut tx, [99].into_iter()), 1);
+        assert_eq!(drain(&mut rx, u32::MAX), [1, 2, 3, 99]);
+        assert_eq!(rx.available(), 0);
+    }
+
+    /// An entry pulled from the iterator but not published would leak the
+    /// frame behind it.
+    #[test]
+    fn produce_never_takes_an_entry_it_cannot_publish() {
+        let mut memory = [0u64; 8];
+        let (mut tx, _rx) = pair(&mut memory);
+        let mut pulled = 0;
+        let published = send(&mut tx, [7; 10].into_iter().inspect(|_| pulled += 1));
+        assert_eq!(published, pulled);
+    }
+
+    /// A cached view that covers part of a batch must not cut the batch
+    /// short when the peer has moved on.
+    #[test]
+    fn a_batch_is_not_limited_by_a_stale_view() {
+        let mut memory = [0u64; 8];
+        let (mut tx, mut rx) = pair(&mut memory);
+        send(&mut tx, [1, 2, 3].into_iter());
+        assert_eq!(drain(&mut rx, 1), [1]);
+        send(&mut tx, [4].into_iter());
+        assert_eq!(drain(&mut rx, 3), [2, 3, 4]);
+        assert_eq!(send(&mut tx, [5, 6, 7, 8].into_iter()), 4);
     }
 }

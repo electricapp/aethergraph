@@ -1,25 +1,34 @@
 #!/usr/bin/env bash
-# Parse every Tier A CUDA unit with clang++ -fsyntax-only.
+# Check every Tier A CUDA unit with clang++: parse it for the device, then
+# run it on the CPU.
 #
 # NVRTC compiles the kernels from source strings at runtime, so a typo in a
-# .cu file is invisible to cargo. This runs the same concatenation the Rust
-# modules build (common.cuh + the unit) through clang, with
-# scripts/cu_host_shim.hpp standing in for the CUDA builtins.
+# .cu file is invisible to cargo. The parse runs the same concatenation the
+# Rust modules build (common.cuh + the unit) through clang, with
+# scripts/cu_host_shim.hpp standing in for the CUDA builtins. It targets
+# nvptx64-nvidia-cuda, which is what makes clang accept the PTX register
+# constraints (`l`, `r`, `f`); a host target rejects every one. The
+# `static_assert`s on structs shared with the host are checked here too.
 #
-# Targets nvptx64-nvidia-cuda, which is what makes clang accept the PTX
-# register constraints (`l`, `r`, `f`); a host target rejects every one.
+# The run compiles the same units for this machine, a thread per GPU thread,
+# and compares each kernel with a sequential version of it
+# (crates/aether-stream/tests/kernels/host_exec.cpp).
 #
-# Syntax and types only — the inline PTX bodies are opaque strings here and
-# NVRTC passes them through unassembled too, so a bad opcode needs ptxas
-# (`ptxas_assembles_every_unit`) and a wrong answer needs a GPU.
+# Neither sees the inline PTX: a bad opcode needs ptxas
+# (`ptxas_assembles_every_unit`), and memory ordering needs a GPU.
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KERNELS="$REPO_ROOT/crates/aether-stream/src/gpu/kernels"
+HOST_EXEC="$REPO_ROOT/crates/aether-stream/tests/kernels/host_exec.cpp"
 SHIM="$REPO_ROOT/scripts/cu_host_shim.hpp"
 
 if ! command -v clang++ >/dev/null 2>&1; then
+  if [ -n "${CI:-}" ]; then
+    echo "error: clang++ not on PATH" >&2
+    exit 1
+  fi
   echo "skipping: clang++ not on PATH"
   exit 0
 fi
@@ -55,3 +64,10 @@ if [ ${#FAILED[@]} -gt 0 ]; then
   exit 1
 fi
 echo "All CUDA units parse."
+
+echo
+clang++ -std=c++17 -O1 -pthread -DAETHER_HOST_EXEC \
+  -include "$SHIM" -I "$KERNELS" -Wno-pragma-once-outside-header \
+  "$HOST_EXEC" -o "$WORK/host_exec"
+"$WORK/host_exec"
+echo "All CUDA units compute what they should."

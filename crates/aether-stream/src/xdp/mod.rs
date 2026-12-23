@@ -7,5 +7,5 @@ pub mod constants;
 pub mod rings;
 pub mod socket;
 
-pub use rings::XdpRing;
-pub use socket::XdpSocket;
+pub use rings::{ConsumerRing, ProducerRing};
+pub use socket::{BindMode, XdpSocket};

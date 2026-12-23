@@ -29,32 +29,22 @@
 //! a caller to make them look used. Each carries a `TODO(deferred)` at its
 //! definition naming what it waits on.
 
-#[cfg(feature = "rdma")]
-pub mod ffi;
-
-#[cfg(feature = "rdma")]
 pub mod context;
-
-#[cfg(feature = "rdma")]
-pub mod qp;
-
-#[cfg(feature = "rdma")]
 pub mod control;
-
-#[cfg(feature = "rdma")]
-pub mod layout;
-
-#[cfg(feature = "rdma")]
 pub mod event;
-
-#[cfg(feature = "rdma")]
+#[macro_use]
+pub mod ffi;
+pub mod layout;
+pub mod qp;
+mod session;
 pub mod sharded;
-
-#[cfg(feature = "rdma")]
 pub mod srq;
 
 #[cfg(feature = "efa")]
 pub mod efa_ffi;
+
+#[cfg(any(feature = "efa", feature = "gpudirect"))]
+mod retry;
 
 #[cfg(feature = "efa")]
 pub mod srd;

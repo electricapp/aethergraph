@@ -39,14 +39,14 @@ jobs:
 
       - name: Install cargo-audit + cargo-deny
         run: |
-          cargo install cargo-audit@0.21.2 --locked
-          cargo install cargo-deny@0.19.5 --locked
+          cargo install cargo-audit@0.23.0 --locked
+          cargo install cargo-deny@0.22.3 --locked
 
       - name: Advisory + yanked audit (committed lockfile)
         # Mirror `[advisories.ignore]` in deny.toml — cargo-audit has no local config.
         run: |
-          cargo audit --deny warnings --ignore RUSTSEC-2024-0436
-          cargo audit --deny yanked --ignore RUSTSEC-2024-0436
+          cargo audit --deny warnings --ignore RUSTSEC-2026-0543
+          cargo audit --deny yanked --ignore RUSTSEC-2026-0543
 
       - name: License / bans / sources policy
         run: cargo deny check --config deny.toml

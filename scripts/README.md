@@ -25,7 +25,7 @@ Installs build deps + ibverbs + (optionally) EFA + Rust on a fresh Ubuntu 24.04
 instance. Idempotent — rerunning after an AMI refresh is safe.
 
 ```bash
-# Default: toolchain + ibverbs + Rust 1.94.1
+# Default: toolchain + ibverbs + Rust 1.100.0
 ssh ubuntu@<ip> bash ~/aether-scripts/bootstrap_node.sh
 
 # EFA-equipped instance (c6gn.16xlarge, c7gn.16xlarge, p4d.24xlarge, etc.)

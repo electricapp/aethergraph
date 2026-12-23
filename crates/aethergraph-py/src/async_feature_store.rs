@@ -6,12 +6,13 @@ use pyo3::prelude::*;
 use pyo3_async_runtimes::tokio::future_into_py;
 use std::sync::Arc;
 
+use crate::error::NodeIds;
+
 /// Python wrapper for AsyncFeatureStore (io_uring-accelerated feature loading).
 ///
-/// # Performance Tiers
-/// 1. Linux + io_uring + SQPOLL + IOPOLL: Zero-syscall async I/O (best)
-/// 2. Linux + io_uring (standard): Async I/O with syscalls (good)
-/// 3. Tokio spawn_blocking: Multi-threaded sync fallback (works everywhere)
+/// Batches are read together: through NVMe passthrough or io_uring on Linux,
+/// O_DIRECT where the row size allows it, and by positional reads on a thread
+/// pool everywhere else.
 ///
 /// # Example
 /// ```python
@@ -46,11 +47,6 @@ impl PyAsyncFeatureStore {
     /// # Arguments
     /// - path: Path to async feature file created with save_async_features()
     /// - telemetry: If true, instrument the store with a load-telemetry collector
-    ///
-    /// # Performance
-    /// - Linux with SQPOLL: Zero-syscall parallel reads, 5-15x faster
-    /// - Linux standard: Async io_uring with syscalls
-    /// - Other platforms: Async with tokio spawn_blocking
     ///
     /// # Example
     /// ```python
@@ -103,9 +99,8 @@ impl PyAsyncFeatureStore {
     /// # Returns
     /// numpy array of shape [feature_dim]
     ///
-    /// # Performance
-    /// - io_uring: ~5-10μs per node (Linux with SQPOLL)
-    /// - fallback: ~10-100μs per node
+    /// One positional read. For more than one node, `get_batch` reads them
+    /// together.
     fn get<'py>(&self, py: Python<'py>, node: NodeId) -> PyResult<Bound<'py, PyAny>> {
         let store = Arc::clone(&self.inner);
 
@@ -123,22 +118,18 @@ impl PyAsyncFeatureStore {
     /// This is the key performance API - issues many parallel async reads.
     ///
     /// # Arguments
-    /// - nodes: List of node IDs
+    /// - nodes: List, integer numpy array, or CPU tensor of node IDs
     ///
     /// # Returns
     /// numpy array of shape [len(nodes), feature_dim]
-    ///
-    /// # Performance
-    /// - io_uring with SQPOLL: ~100μs for 1000 nodes (zero syscalls!)
-    /// - io_uring standard: ~500μs for 1000 nodes
-    /// - tokio fallback: ~10ms for 1000 nodes
     ///
     /// # Example
     /// ```python
     /// features = await store.get_batch([0, 1, 2, 100, 500])
     /// assert features.shape == (5, 768)
     /// ```
-    fn get_batch<'py>(&self, py: Python<'py>, nodes: Vec<NodeId>) -> PyResult<Bound<'py, PyAny>> {
+    fn get_batch<'py>(&self, py: Python<'py>, nodes: NodeIds) -> PyResult<Bound<'py, PyAny>> {
+        let nodes = nodes.into_vec();
         let store = Arc::clone(&self.inner);
         let feature_dim = self.inner.feature_dim();
 

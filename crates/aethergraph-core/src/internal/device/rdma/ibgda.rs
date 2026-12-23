@@ -6,7 +6,8 @@
 //! through the doorbell record in claim order.
 
 use super::Mlx5RdmaReadWqe;
-use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use crate::internal::device::ring::SubmissionRing;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 /// mlx5 WQE basic-block size (bytes). One RDMA READ WQE occupies one BB
 /// (48-byte payload + 16-byte pad).
@@ -27,9 +28,8 @@ const _: () = assert!(core::mem::size_of::<Mlx5DoorbellRecord>() == 8);
 
 impl Mlx5DoorbellRecord {
     /// Publish `posted` — the count of WQEs the HCA may now fetch — as the
-    /// send counter. Callers publish in claim order (see
-    /// [`IbgdaQueue::post_rdma_read`]), so the value only ever moves past
-    /// WQEs that are fully written.
+    /// send counter. [`SubmissionRing::publish`] orders this store after the
+    /// WQE writes it covers.
     fn publish_send(&self, posted: u16) {
         self.send_db
             .store(u32::from(posted).to_be(), Ordering::Release);
@@ -56,6 +56,9 @@ impl Mlx5DoorbellRecord {
 pub enum IbgdaError {
     /// More than `depth` WQEs are outstanding; retire CQEs first.
     QueueFull,
+    /// Not a length one data segment can carry
+    /// ([`Mlx5RdmaReadWqe::valid_byte_count`]).
+    BadLength(u32),
 }
 
 /// Host-side IBGDA queue view used as the CPU oracle for GPU producers.
@@ -66,66 +69,31 @@ pub enum IbgdaError {
 #[derive(Debug)]
 pub struct IbgdaQueue {
     pub qpn: u32,
-    pub depth: u16,
-    /// Next index to claim.
-    pub next_wqe: AtomicU16,
-    /// Count of WQEs written and published through the doorbell record.
-    pub ready: AtomicU16,
-    /// Lowest incomplete WQE index (advanced by [`Self::retire`]).
-    pub cq_head: AtomicU16,
+    /// Send-queue indices. The doorbell counter is free-running, so all
+    /// `depth` WQEs may be outstanding.
+    pub sq: SubmissionRing,
     pub dbr: Mlx5DoorbellRecord,
 }
 
 impl IbgdaQueue {
-    pub fn new(qpn: u32, depth: u16) -> Option<Self> {
-        if depth == 0 || !depth.is_power_of_two() || qpn > 0x00ff_ffff {
+    /// Deepest send queue: a full batch must move the 16-bit doorbell
+    /// counter, which 65536 would leave unchanged.
+    pub const MAX_DEPTH: u32 = 1 << 15;
+
+    pub fn new(qpn: u32, depth: u32) -> Option<Self> {
+        if depth > Self::MAX_DEPTH || qpn > 0x00ff_ffff {
             return None;
         }
         Some(Self {
             qpn,
-            depth,
-            next_wqe: AtomicU16::new(0),
-            ready: AtomicU16::new(0),
-            cq_head: AtomicU16::new(0),
+            sq: SubmissionRing::new(depth, depth)?,
             dbr: Mlx5DoorbellRecord::default(),
         })
     }
 
-    /// In-flight posts: `next_wqe - cq_head`.
-    pub fn in_flight(&self) -> u16 {
-        self.next_wqe
-            .load(Ordering::Acquire)
-            .wrapping_sub(self.cq_head.load(Ordering::Acquire))
-    }
-
-    /// Retire `n` completed WQEs so slots can be reused.
-    pub fn retire(&self, n: u16) {
-        self.cq_head.fetch_add(n, Ordering::Release);
-    }
-
-    /// Claim the next WQE index, or [`IbgdaError::QueueFull`].
-    fn try_claim_wqe(&self) -> Result<u16, IbgdaError> {
-        loop {
-            let idx = self.next_wqe.load(Ordering::Acquire);
-            let head = self.cq_head.load(Ordering::Acquire);
-            if idx.wrapping_sub(head) >= self.depth {
-                return Err(IbgdaError::QueueFull);
-            }
-            match self.next_wqe.compare_exchange_weak(
-                idx,
-                idx.wrapping_add(1),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(idx),
-                Err(_) => continue,
-            }
-        }
-    }
-
     /// CPU-path: build WQE, write into `ring` at 64-byte BB stride, then
     /// publish it through the doorbell record once every earlier claim is
-    /// published.
+    /// published. Returns the 16-bit WQE index.
     ///
     /// # Safety
     /// `ring` must be a byte buffer of at least `depth * MLX5_WQE_BB` bytes.
@@ -138,11 +106,14 @@ impl IbgdaQueue {
         remote_address: u64,
         rkey: u32,
     ) -> Result<u16, IbgdaError> {
-        let idx = self.try_claim_wqe()?;
-        let slot = (idx & (self.depth - 1)) as usize;
+        if !Mlx5RdmaReadWqe::valid_byte_count(byte_count) {
+            return Err(IbgdaError::BadLength(byte_count));
+        }
+        let index = self.sq.try_claim().ok_or(IbgdaError::QueueFull)?;
+        let wqe_index = index as u16;
         let wqe = Mlx5RdmaReadWqe::new(
             self.qpn,
-            idx,
+            wqe_index,
             local_address,
             lkey,
             byte_count,
@@ -150,23 +121,15 @@ impl IbgdaQueue {
             rkey,
         );
         // SAFETY: caller sized `ring` for `depth` 64-byte BBs.
-        let dst = unsafe { ring.add(slot * MLX5_WQE_BB) as *mut Mlx5RdmaReadWqe };
-        // SAFETY: `dst` is the start of a BB; WQE is 48 bytes within it.
+        let dst = unsafe { ring.add(self.sq.slot(index) * MLX5_WQE_BB) }.cast();
+        // SAFETY: `dst` is the start of a BB this producer alone holds; the
+        // WQE is 48 bytes within it.
         unsafe {
             core::ptr::write_volatile(dst, wqe);
         }
-        // Publish in claim order: wait until every lower index is out, so
-        // the doorbell never covers a slot another producer is still
-        // writing. The producer holding `ready` has already claimed, so it
-        // is running and will get there.
-        while self.ready.load(Ordering::Acquire) != idx {
-            core::hint::spin_loop();
-        }
-        let next = idx.wrapping_add(1);
-        // Release: the WQE write above is visible before the doorbell.
-        self.dbr.publish_send(next);
-        self.ready.store(next, Ordering::Release);
-        Ok(idx)
+        self.sq
+            .publish(index, |count| self.dbr.publish_send(count as u16));
+        Ok(wqe_index)
     }
 }
 
@@ -179,6 +142,8 @@ mod tests {
         assert!(IbgdaQueue::new(1, 0).is_none());
         assert!(IbgdaQueue::new(1, 3).is_none());
         assert!(IbgdaQueue::new(0x0100_0000, 16).is_none());
+        assert!(IbgdaQueue::new(1, 1 << 16).is_none());
+        assert!(IbgdaQueue::new(1, 1 << 15).is_some());
         assert!(IbgdaQueue::new(7, 16).is_some());
     }
 
@@ -202,16 +167,32 @@ mod tests {
         let mut ring = vec![0u8; 4 * MLX5_WQE_BB];
         for _ in 0..4 {
             // SAFETY: `ring` is 4 work-queue BBs — the queue's depth — and outlives the call.
-            assert!(unsafe { q.post_rdma_read(ring.as_mut_ptr(), 0, 0, 0, 0, 0) }.is_ok());
+            assert!(unsafe { q.post_rdma_read(ring.as_mut_ptr(), 0, 0, 8, 0, 0) }.is_ok());
         }
         assert_eq!(
             // SAFETY: as above.
-            unsafe { q.post_rdma_read(ring.as_mut_ptr(), 0, 0, 0, 0, 0) },
+            unsafe { q.post_rdma_read(ring.as_mut_ptr(), 0, 0, 8, 0, 0) },
             Err(IbgdaError::QueueFull)
         );
-        q.retire(2);
+        q.sq.retire(2);
         // SAFETY: as above.
-        assert!(unsafe { q.post_rdma_read(ring.as_mut_ptr(), 0, 0, 0, 0, 0) }.is_ok());
+        assert!(unsafe { q.post_rdma_read(ring.as_mut_ptr(), 0, 0, 8, 0, 0) }.is_ok());
+    }
+
+    /// A length the data segment would read as something else is refused
+    /// before it takes a slot.
+    #[test]
+    fn unencodable_lengths_take_no_slot() {
+        let q = IbgdaQueue::new(0x42, 4).unwrap();
+        let mut ring = vec![0u8; 4 * MLX5_WQE_BB];
+        for len in [0, 1 << 31, u32::MAX] {
+            assert_eq!(
+                // SAFETY: `ring` is the queue's depth and outlives the call.
+                unsafe { q.post_rdma_read(ring.as_mut_ptr(), 0, 0, len, 0, 0) },
+                Err(IbgdaError::BadLength(len))
+            );
+        }
+        assert_eq!(q.sq.in_flight(), 0);
     }
 
     /// The HCA reads `dbrec[1]` as a big-endian 32-bit counter.
@@ -260,6 +241,6 @@ mod tests {
             }
         });
         assert_eq!(q.dbr.send_index() as usize, THREADS * PER);
-        assert_eq!(q.ready.load(Ordering::Acquire) as usize, THREADS * PER);
+        assert_eq!(q.sq.published() as usize, THREADS * PER);
     }
 }

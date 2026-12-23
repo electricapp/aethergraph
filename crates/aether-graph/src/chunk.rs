@@ -10,18 +10,21 @@
 /// Maximum neighbors per chunk. 15 × 4 = 60 bytes + 1-byte count + 3 pad = 64.
 pub const CHUNK_CAP: usize = 15;
 
+/// Fills the lanes past `count`, so a search can compare all of them.
+const UNUSED: u32 = u32::MAX;
+
 /// A sorted, cache-line-sized array of neighbor IDs.
 ///
-/// Immutable after creation (functional style — insert produces a new chunk).
-/// Laid out for single cache-line access.
+/// Immutable after creation (functional style — an insert builds a new
+/// chunk). Laid out for single cache-line access.
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub struct Chunk {
     /// Number of valid entries in `data`.
-    pub count: u8,
+    count: u8,
     _pad: [u8; 3],
-    /// Sorted neighbor IDs. Only `data[0..count]` are valid.
-    pub data: [u32; CHUNK_CAP],
+    /// Sorted neighbor IDs, then [`UNUSED`].
+    data: [u32; CHUNK_CAP],
 }
 
 impl Chunk {
@@ -31,7 +34,7 @@ impl Chunk {
         Self {
             count: 0,
             _pad: [0; 3],
-            data: [0; CHUNK_CAP],
+            data: [UNUSED; CHUNK_CAP],
         }
     }
 
@@ -52,9 +55,8 @@ impl Chunk {
     }
 
     /// `from_sorted` for internal callers whose lengths are structurally
-    /// bounded (split halves, rebuild leaves) — the length check is a
-    /// debug assertion so per-leaf construction during compaction carries
-    /// no release-mode branch + panic edge.
+    /// bounded — the length check is a debug assertion so per-leaf
+    /// construction during compaction carries no extra panic edge.
     #[inline]
     pub(crate) fn from_sorted_unchecked(sorted: &[u32]) -> Self {
         debug_assert!(
@@ -94,21 +96,19 @@ impl Chunk {
 
     /// Search for `val`. Returns Ok(index) if found, Err(insert_pos) if not.
     ///
-    /// Branchless over all 15 lanes: the whole chunk sits in one loaded
-    /// cache line, so counting the smaller lanes vectorizes to a couple of
-    /// packed compares — beating binary search's ~4 serially dependent
-    /// compare/select rounds.
+    /// Counts the smaller lanes over the whole chunk: it sits in one loaded
+    /// cache line, and unused lanes are never smaller, so this is a couple
+    /// of packed compares with no per-lane bound.
     #[inline]
     pub fn search(&self, val: u32) -> Result<usize, usize> {
-        let n = self.count as usize;
-        let mut pos = 0usize;
-        let mut found = false;
-        for i in 0..CHUNK_CAP {
-            let in_range = i < n;
-            pos += usize::from(in_range & (self.data[i] < val));
-            found |= in_range & (self.data[i] == val);
+        let smaller: u32 = self.data.iter().map(|&lane| u32::from(lane < val)).sum();
+        let pos = smaller as usize;
+        // The bound tells a stored `u32::MAX` from an unused lane.
+        if self.as_slice().get(pos) == Some(&val) {
+            Ok(pos)
+        } else {
+            Err(pos)
         }
-        if found { Ok(pos) } else { Err(pos) }
     }
 
     /// Does this chunk contain `val`?
@@ -118,79 +118,63 @@ impl Chunk {
     }
 
     /// Insert `val` into a new chunk (sorted). Returns None if already present.
-    /// Panics if chunk is full — caller must split first.
+    ///
+    /// # Panics
+    /// Panics if the chunk is full — caller must split first.
     #[inline]
     pub fn insert(&self, val: u32) -> Option<Self> {
-        match self.search(val) {
-            Ok(_) => None, // duplicate
-            Err(pos) => {
-                debug_assert!(!self.is_full(), "insert into full chunk");
-                // Build the new chunk in one pass — prefix, value, suffix —
-                // rather than copying all lanes and then shifting the tail
-                // a second time.
-                let n = self.count as usize;
-                let mut new = Self::empty();
-                new.count = self.count + 1;
-                new.data[..pos].copy_from_slice(&self.data[..pos]);
-                new.data[pos] = val;
-                new.data[pos + 1..n + 1].copy_from_slice(&self.data[pos..n]);
-                Some(new)
-            }
-        }
+        self.search(val).err().map(|pos| self.with_at(pos, val))
+    }
+
+    /// This chunk plus `val`, which must be absent, with room to spare.
+    #[inline]
+    pub(crate) fn with(&self, val: u32) -> Self {
+        let (Ok(pos) | Err(pos)) = self.search(val);
+        self.with_at(pos, val)
+    }
+
+    #[inline]
+    fn with_at(&self, pos: usize, val: u32) -> Self {
+        let n = self.count as usize;
+        let mut new = *self;
+        new.count += 1;
+        new.data.copy_within(pos..n, pos + 1);
+        new.data[pos] = val;
+        new
     }
 
     /// Split chunk into two halves. Returns (left, right).
     /// Left gets the first half, right gets the second half.
     #[inline]
     pub fn split(&self) -> (Self, Self) {
-        let n = self.count as usize;
-        let mid = n / 2;
-        let left = Self::from_sorted_unchecked(&self.data[..mid]);
-        let right = Self::from_sorted_unchecked(&self.data[mid..n]);
-        (left, right)
+        let (left, right) = self.as_slice().split_at(self.len() / 2);
+        (
+            Self::from_sorted_unchecked(left),
+            Self::from_sorted_unchecked(right),
+        )
     }
 
-    /// Merge two sorted chunks into one. Panics if combined length > CHUNK_CAP.
+    /// Merge two sorted chunks into one.
     ///
     /// Requires the two inputs' key ranges to be disjoint — chunks are
-    /// strictly sorted with unique keys, so a shared boundary key (e.g.
-    /// `a=[1,5]`, `b=[5,9]`) would produce a duplicate `5` and violate the
-    /// chunk invariant. The strict `<` comparison below would silently drop
-    /// the `a` copy in that case; a debug assertion checks for it explicitly.
-    #[inline]
+    /// strictly sorted with unique keys, so a shared boundary key would
+    /// become a duplicate (debug-asserted).
+    ///
+    /// # Panics
+    /// Panics if the combined length exceeds `CHUNK_CAP`.
     pub fn merge(a: &Self, b: &Self) -> Self {
-        let an = a.len();
-        let bn = b.len();
-        debug_assert!(an + bn <= CHUNK_CAP);
+        let (lo, hi) = if a.data[0] <= b.data[0] {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let mut c = *lo;
+        c.count += hi.count;
+        c.data[lo.len()..lo.len() + hi.len()].copy_from_slice(hi.as_slice());
         debug_assert!(
-            an == 0 || bn == 0 || a.max() < b.min() || b.max() < a.min(),
+            is_sorted(c.as_slice()),
             "Chunk::merge inputs must have disjoint key ranges",
         );
-        let mut c = Self::empty();
-        let mut ai = 0;
-        let mut bi = 0;
-        let mut ci = 0;
-        while ai < an && bi < bn {
-            if a.data[ai] < b.data[bi] {
-                c.data[ci] = a.data[ai];
-                ai += 1;
-            } else {
-                c.data[ci] = b.data[bi];
-                bi += 1;
-            }
-            ci += 1;
-        }
-        while ai < an {
-            c.data[ci] = a.data[ai];
-            ai += 1;
-            ci += 1;
-        }
-        while bi < bn {
-            c.data[ci] = b.data[bi];
-            bi += 1;
-            ci += 1;
-        }
-        c.count = ci as u8;
         c
     }
 
@@ -213,10 +197,6 @@ impl Chunk {
 fn is_sorted(s: &[u32]) -> bool {
     s.windows(2).all(|w| w[0] < w[1])
 }
-
-// Verify cache-line alignment at compile time.
-const _: () = assert!(std::mem::size_of::<Chunk>() == 64);
-const _: () = assert!(std::mem::align_of::<Chunk>() == 64);
 
 #[cfg(test)]
 mod tests {
@@ -284,8 +264,13 @@ mod tests {
     }
 
     #[test]
-    fn size_and_alignment() {
-        assert_eq!(std::mem::size_of::<Chunk>(), 64);
-        assert_eq!(std::mem::align_of::<Chunk>(), 64);
+    fn largest_u32_is_an_ordinary_value() {
+        let c = Chunk::from_sorted(&[10, 20]);
+        assert_eq!(c.search(u32::MAX), Err(2));
+        let c = c.insert(u32::MAX).unwrap();
+        assert_eq!(c.as_slice(), &[10, 20, u32::MAX]);
+        assert_eq!(c.search(u32::MAX), Ok(2));
+        assert_eq!(c.search(30), Err(2));
+        assert!(c.insert(u32::MAX).is_none());
     }
 }

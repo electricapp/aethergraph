@@ -6,38 +6,96 @@
 //! stored direction, with the expanded node as destination, so messages
 //! passed along `edge_index` flow toward the seeds.
 //!
-//! Internal scratch (frontiers, dedup maps, sample buffers) is pre-allocated at
-//! sampler construction and reset across calls via `clear()`. The per-type node
-//! and edge buffers handed back in each `HeteroSampledSubgraph` are freshly
-//! allocated per call (swapped out of the sampler).
-//!
-//! Local node indices are assigned during sampling — no post-sort, no
-//! binary search. Edges are stored with local indices directly.
+//! Scratch is reused across calls; the per-type output buffers are handed
+//! out and replaced, sized from what the call produced.
 
 use crate::graph::NodeId;
 use crate::graph::hetero::{EdgeTypeId, HeteroGraph, InAdjacency, NodeTypeId};
-use crate::internal::genstamp::{FRONTIER_PREFETCH_DIST, FloydStamps, GenDedup, GenSlots, WyRand};
+use crate::internal::genstamp::{FRONTIER_PREFETCH_DIST, NodeSet, Picker};
+use crate::internal::prefetch::prefetch_read;
 use crate::loader::planned_capacity;
-use crate::loader::sampler::{SampleError, Seeds};
-use rustc_hash::{FxHashMap, FxHashSet};
+use crate::loader::sampler::{SampleError, SamplerConfigError};
+use crate::loader::seeds::Seeds;
+use std::ops::Deref;
 
-/// Node types with at most this many nodes get the dense dedup table
-/// (8 bytes per node, so at most 8 MB per type) — one random array load per
-/// probe, where the hash map pays hash + bucket walk (~3-5x slower and the
-/// dominant per-edge cost of the sampler).
+/// Node types with at most this many nodes get the dense dedup table, at
+/// eight bytes per node; larger ones get a hash map. At typical batch sizes
+/// the two probe equally fast around this bound, so memory decides.
 const DENSE_DEDUP_MAX_NODES: usize = 1 << 20;
 
+/// Picks gathered before they are resolved, so their cache misses overlap.
+const PICK_BLOCK: usize = 256;
+
+/// Draws per expanded destination node, for every edge type and hop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeteroFanout {
+    /// `[edge type][hop]`, row-major.
+    draws: Box<[usize]>,
+    hops: usize,
+}
+
+/// The rows given to [`HeteroFanout::new`] differ in length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RaggedFanout {
+    pub edge_type: usize,
+    pub hops: usize,
+    pub expected: usize,
+}
+
+impl std::fmt::Display for RaggedFanout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "edge type {} has a fanout for {} hops, expected {}",
+            self.edge_type, self.hops, self.expected
+        )
+    }
+}
+
+impl std::error::Error for RaggedFanout {}
+
+impl HeteroFanout {
+    /// `rows[edge_type][hop]`: sources to draw per expanded node, where
+    /// [`ALL_NEIGHBORS`](super::ALL_NEIGHBORS) takes every source once.
+    ///
+    /// # Errors
+    /// [`RaggedFanout`] unless every edge type covers the same hops.
+    pub fn new(rows: &[Vec<usize>]) -> Result<Self, RaggedFanout> {
+        let hops = rows.first().map_or(0, Vec::len);
+        if let Some(edge_type) = rows.iter().position(|r| r.len() != hops) {
+            return Err(RaggedFanout {
+                edge_type,
+                hops: rows[edge_type].len(),
+                expected: hops,
+            });
+        }
+        Ok(Self {
+            draws: rows.concat().into_boxed_slice(),
+            hops,
+        })
+    }
+
+    pub fn num_hops(&self) -> usize {
+        self.hops
+    }
+
+    pub fn num_edge_types(&self) -> usize {
+        self.draws.len().checked_div(self.hops).unwrap_or(0)
+    }
+
+    #[inline(always)]
+    fn at(&self, edge_type: EdgeTypeId, hop: usize) -> usize {
+        self.draws[edge_type as usize * self.hops + hop]
+    }
+}
+
+/// Configuration for heterogeneous sampling. Every draw is uniform and
+/// O(fanout) at any degree.
 #[derive(Debug, Clone)]
 pub struct HeteroSamplingConfig {
-    /// `fanout[edge_type][hop]`: sources drawn per expanded destination node.
-    pub fanout: Vec<Vec<usize>>,
+    pub fanout: HeteroFanout,
     pub replace: bool,
     pub seed: Option<u64>,
-    /// Accepted for parity with [`crate::loader::SamplingConfig`]. Every
-    /// heterogeneous draw is uniform and O(fanout) at any degree, so no cap
-    /// applies.
-    pub max_degree: Option<usize>,
-    pub num_hops: usize,
 }
 
 /// Result of heterogeneous neighborhood sampling.
@@ -55,119 +113,122 @@ pub struct HeteroSampledSubgraph {
     pub edge_src_local: Vec<Vec<u32>>,
     /// Per-edge-type destination local indices (index into `nodes[dst_type]`).
     pub edge_dst_local: Vec<Vec<u32>>,
+    /// Per-edge-type positions in the edge type's [`InAdjacency`].
+    pub edge_ids: Vec<Vec<u64>>,
     pub seed_type: NodeTypeId,
-    pub seeds: Vec<NodeId>,
     /// Local index of each seed into `nodes[seed_type]`, one entry per
-    /// input seed (duplicates preserved). Matches homogeneous
-    /// [`crate::loader::SampledSubgraph::seed_indices_local`].
+    /// input seed (duplicates preserved).
     pub seed_indices: Vec<u32>,
+    /// Per node type, `[seeds, hop 1, ..., hop k]` new nodes.
+    pub num_sampled_nodes: Vec<Vec<usize>>,
+    /// Per edge type, `[hop 1, ..., hop k]` edges.
+    pub num_sampled_edges: Vec<Vec<usize>>,
+}
+
+impl HeteroSampledSubgraph {
+    /// Global IDs of the input seeds.
+    pub fn seeds(&self) -> impl ExactSizeIterator<Item = NodeId> + '_ {
+        let nodes = &self.nodes[self.seed_type as usize];
+        self.seed_indices.iter().map(|&i| nodes[i as usize])
+    }
+}
+
+/// Edges sampled along one edge type.
+#[derive(Default)]
+struct TypedEdges {
+    src: Vec<u32>,
+    dst: Vec<u32>,
+    ids: Vec<u64>,
+}
+
+/// One drawn edge: its type, its expanded node, and its entry and position
+/// in the edge type's incoming adjacency.
+struct TypedPick<'g> {
+    edge_type: EdgeTypeId,
+    dst: u32,
+    source: &'g NodeId,
+    position: u64,
 }
 
 /// Heterogeneous neighborhood sampler.
 ///
-/// Internal scratch buffers are pre-allocated at construction and reset across
-/// calls; the per-call output buffers are freshly allocated and swapped out
-/// into the returned `HeteroSampledSubgraph`.
-pub struct HeteroNeighborSampler<'a> {
-    graph: &'a HeteroGraph,
-    /// Incoming adjacency per edge type, cached on the graph.
-    in_adj: &'a [InAdjacency],
+/// Generic over how it holds the graph: borrow it (`&HeteroGraph`) for
+/// scoped use, or own a handle (`Arc<HeteroGraph>`) to store the sampler
+/// anywhere.
+pub struct HeteroNeighborSampler<G> {
+    graph: G,
     config: HeteroSamplingConfig,
-    rng: WyRand,
-    /// Per-type dedup: dense generation-stamped table for small types,
-    /// hash map for large ones.
-    dedup: Vec<GenDedup>,
-    /// Per-type: nodes in discovery order (parallel to the dedup state).
-    node_vecs: Vec<Vec<NodeId>>,
-    /// Per-edge-type edge buffers (local indices).
-    edge_src_buf: Vec<Vec<u32>>,
-    edge_dst_buf: Vec<Vec<u32>>,
-    /// Double-buffered frontiers carrying (type, global id, local index) —
-    /// the local index was assigned at discovery, so re-deriving it per
-    /// hop with a dedup probe would be pure waste.
-    frontier: Vec<(NodeTypeId, NodeId, u32)>,
-    next_frontier: Vec<(NodeTypeId, NodeId, u32)>,
-    /// Precomputed: edge types into each node type (stack-copied in hot loop).
-    in_edge_types: Vec<Vec<EdgeTypeId>>,
-    /// Precomputed: source type per edge type.
-    src_types: Vec<NodeTypeId>,
-    /// Reusable Floyd scratch (small degree ≤256): generation stamps, so
-    /// per-node reuse is a counter bump instead of an O(n) clear.
-    floyd: FloydStamps,
-    /// Reusable Floyd set (large degree).
-    floyd_set: FxHashSet<usize>,
-    /// Local indices of the seeds, captured at registration.
-    seed_indices_buf: Vec<u32>,
+    state: State,
 }
 
-impl<'a> HeteroNeighborSampler<'a> {
+/// Everything a sampling call mutates, plus the schema lookups it reads.
+struct State {
+    picker: Picker,
+    /// Per node type.
+    nodes: Vec<NodeSet>,
+    /// Per edge type.
+    edges: Vec<TypedEdges>,
+    /// `(type, global id, local index)`.
+    frontier: Vec<(NodeTypeId, NodeId, u32)>,
+    next_frontier: Vec<(NodeTypeId, NodeId, u32)>,
+    /// Edge types into each node type.
+    in_edge_types: Vec<Vec<EdgeTypeId>>,
+    /// Source type per edge type.
+    src_types: Vec<NodeTypeId>,
+}
+
+impl<G: Deref<Target = HeteroGraph>> HeteroNeighborSampler<G> {
     /// Build a sampler. The first sampler on a graph builds the graph's
     /// incoming adjacency (see [`HeteroGraph::in_adjacency`]); later ones
     /// share it.
-    pub fn new(graph: &'a HeteroGraph, config: HeteroSamplingConfig) -> Self {
-        let seed = config.seed.unwrap_or_else(rand::random::<u64>);
-        let num_nt = graph.node_type_count();
-        let num_et = graph.edge_type_count();
-
-        let max_fanout = config
-            .fanout
-            .iter()
-            .flat_map(|f| f.iter())
-            .max()
-            .copied()
-            .unwrap_or(25);
-
-        let dedup: Vec<GenDedup> = (0..num_nt)
-            .map(|nt| {
-                let n = graph.num_nodes(nt as NodeTypeId);
-                if n <= DENSE_DEDUP_MAX_NODES {
-                    GenDedup::Dense(GenSlots::new(n))
-                } else {
-                    GenDedup::Map(FxHashMap::with_capacity_and_hasher(256, Default::default()))
-                }
-            })
-            .collect();
-        let node_vecs: Vec<Vec<NodeId>> = (0..num_nt).map(|_| Vec::with_capacity(256)).collect();
-        let edge_src_buf: Vec<Vec<u32>> = (0..num_et).map(|_| Vec::with_capacity(1024)).collect();
-        let edge_dst_buf: Vec<Vec<u32>> = (0..num_et).map(|_| Vec::with_capacity(1024)).collect();
-
-        let in_edge_types = (0..num_nt)
-            .map(|nt| graph.edge_types_for_dst(nt as NodeTypeId))
-            .collect();
-        let src_types = (0..num_et)
-            .map(|et| graph.edge_type_meta(et as EdgeTypeId).src_type)
-            .collect();
-
-        Self {
+    ///
+    /// # Errors
+    /// [`SamplerConfigError::EdgeTypeCount`] unless the fanout covers exactly
+    /// the graph's edge types.
+    pub fn new(graph: G, config: HeteroSamplingConfig) -> Result<Self, SamplerConfigError> {
+        check_config(&graph, &config)?;
+        let node_types = 0..graph.node_type_count() as NodeTypeId;
+        let edge_types = 0..graph.edge_type_count() as EdgeTypeId;
+        graph.in_adjacency();
+        let state = State {
+            picker: Picker::new(config.seed.unwrap_or_else(rand::random)),
+            nodes: node_types
+                .clone()
+                .map(|nt| NodeSet::new(graph.num_nodes(nt), DENSE_DEDUP_MAX_NODES))
+                .collect(),
+            edges: edge_types.clone().map(|_| TypedEdges::default()).collect(),
+            frontier: Vec::new(),
+            next_frontier: Vec::new(),
+            in_edge_types: node_types.map(|nt| graph.edge_types_for_dst(nt)).collect(),
+            src_types: edge_types
+                .map(|et| graph.edge_type_meta(et).src_type)
+                .collect(),
+        };
+        Ok(Self {
             graph,
-            in_adj: graph.in_adjacency(),
             config,
-            rng: WyRand::new(seed),
-            dedup,
-            node_vecs,
-            edge_src_buf,
-            edge_dst_buf,
-            frontier: Vec::with_capacity(512),
-            next_frontier: Vec::with_capacity(4096),
-            in_edge_types,
-            src_types,
-            floyd: FloydStamps::new(),
-            floyd_set: FxHashSet::with_capacity_and_hasher(max_fanout * 2, Default::default()),
-            seed_indices_buf: Vec::with_capacity(512),
-        }
+            state,
+        })
     }
 
-    /// Reset the RNG without rebuilding scratch (see [`super::batch_seed`]).
+    /// The graph being sampled.
+    pub fn graph(&self) -> &HeteroGraph {
+        &self.graph
+    }
+
+    /// Restart the RNG without rebuilding scratch (see [`super::batch_seed`]).
     #[inline]
     pub fn reseed(&mut self, seed: u64) {
-        self.rng = WyRand::new(seed);
+        self.state.picker.reseed(seed);
     }
 
-    /// Sample from checked seeds of `seed_type`.
+    /// Sample from checked seeds of `seed_type`. A seed listed twice shares
+    /// one node and is expanded once.
     ///
     /// # Errors
     /// [`SampleError::SeedsExceedGraph`] when `seeds` were checked against
-    /// more nodes than `seed_type` has.
+    /// more nodes than `seed_type` has, and
+    /// [`SampleError::TimesWithoutTemporalDraw`] when they carry times.
     ///
     /// # Panics
     /// When `seed_type` is not a node type of the graph.
@@ -176,249 +237,164 @@ impl<'a> HeteroNeighborSampler<'a> {
         seed_type: NodeTypeId,
         seeds: &Seeds,
     ) -> Result<HeteroSampledSubgraph, SampleError> {
-        let num_nodes = self.graph.num_nodes(seed_type);
-        if seeds.num_nodes() > num_nodes {
-            return Err(SampleError::SeedsExceedGraph {
-                checked_against: seeds.num_nodes(),
-                num_nodes,
-            });
-        }
-        Ok(self.sample_neighbors(seed_type, seeds.ids()))
+        seeds.fit(self.graph.num_nodes(seed_type), false)?;
+        Ok(self
+            .state
+            .sample(self.graph.in_adjacency(), &self.config, seed_type, seeds))
     }
+}
 
-    /// Sample from seeds of `seed_type`. Every seed must be below
-    /// `graph.num_nodes(seed_type)`; an out-of-range seed panics.
-    /// [`Self::sample`] takes range-checked [`Seeds`].
-    pub fn sample_neighbors(
+/// Check that `config` covers `graph`'s schema.
+pub(super) fn check_config(
+    graph: &HeteroGraph,
+    config: &HeteroSamplingConfig,
+) -> Result<(), SamplerConfigError> {
+    let (fanout, types) = (config.fanout.num_edge_types(), graph.edge_type_count());
+    if fanout != types && config.fanout.num_hops() > 0 {
+        return Err(SamplerConfigError::EdgeTypeCount {
+            fanout,
+            graph: types,
+        });
+    }
+    Ok(())
+}
+
+impl State {
+    fn sample(
         &mut self,
+        in_adj: &[InAdjacency],
+        config: &HeteroSamplingConfig,
         seed_type: NodeTypeId,
-        seeds: &[NodeId],
+        seeds: &Seeds,
     ) -> HeteroSampledSubgraph {
-        // Reset reusable state. Dense dedup tables reset with a generation
-        // bump (a fill only on the u32 wrap); maps clear normally.
-        for d in &mut self.dedup {
-            d.begin();
-        }
-        for v in &mut self.node_vecs {
-            v.clear();
-        }
-        for v in &mut self.edge_src_buf {
-            v.clear();
-        }
-        for v in &mut self.edge_dst_buf {
-            v.clear();
-        }
+        let hops = config.fanout.num_hops();
+        self.nodes.iter_mut().for_each(NodeSet::clear);
         self.frontier.clear();
-        self.seed_indices_buf.clear();
 
-        // Register seeds with local indices. A duplicate seed keeps its own
-        // seed_indices entry, pointing at the same local slot, and is
-        // expanded once.
-        for &seed in seeds {
-            let (idx, is_new) = self.insert_node(seed, seed_type);
-            self.seed_indices_buf.push(idx);
+        let mut seed_indices = Vec::with_capacity(seeds.len());
+        for &seed in seeds.ids() {
+            let (local, is_new) = self.nodes[seed_type as usize].register(seed);
+            seed_indices.push(local);
             if is_new {
-                self.frontier.push((seed_type, seed, idx));
+                self.frontier.push((seed_type, seed, local));
             }
         }
+        // Running totals per stage, turned into per-stage counts at the end.
+        let mut node_totals: Vec<Vec<usize>> = self
+            .nodes
+            .iter()
+            .map(|n| {
+                let mut totals = Vec::with_capacity(hops + 1);
+                totals.push(n.len());
+                totals
+            })
+            .collect();
+        let mut edge_totals = vec![Vec::with_capacity(hops); self.edges.len()];
+        let mut picks: Vec<TypedPick<'_>> = Vec::with_capacity(2 * PICK_BLOCK);
 
-        let in_adj = self.in_adj;
-
-        // Hop-by-hop sampling
-        for hop in 0..self.config.num_hops {
+        for hop in 0..hops {
             self.next_frontier.clear();
-            let frontier_len = self.frontier.len();
-
-            for fi in 0..frontier_len {
-                // Prefetch the first incoming edge type's offset word for an
-                // upcoming frontier entry — the probes are random-access and
-                // serially dependent without the hint.
-                if fi + FRONTIER_PREFETCH_DIST < frontier_len {
-                    let (nt_ahead, id_ahead, _) = self.frontier[fi + FRONTIER_PREFETCH_DIST];
-                    if let Some(&et0) = self.in_edge_types[nt_ahead as usize].first() {
-                        let offsets = in_adj[et0 as usize].offsets();
-                        if (id_ahead as usize) < offsets.len() {
-                            crate::internal::prefetch::prefetch_read(&offsets[id_ahead as usize]);
+            for fi in 0..self.frontier.len() {
+                if let Some(&(nt, id, _)) = self.frontier.get(fi + FRONTIER_PREFETCH_DIST) {
+                    for &et in &self.in_edge_types[nt as usize] {
+                        if let Some(offset) = in_adj[et as usize].offsets().get(id as usize) {
+                            prefetch_read(offset);
                         }
                     }
                 }
-
-                let (node_type, node_id, dst_local) = self.frontier[fi];
-
-                // Copy the node type's incoming edge-type IDs out so the inner
-                // loop can call &mut self sampling methods without holding a
-                // borrow of self.in_edge_types. Common case (<= 32 types) uses
-                // a stack buffer; a node type with more types falls back to a
-                // heap Vec rather than overflowing the fixed array.
-                let in_ets = &self.in_edge_types[node_type as usize];
-                let et_count = in_ets.len();
-                let mut et_stack = [0u8; 32];
-                let mut et_heap: Vec<EdgeTypeId> = Vec::new();
-                let et_slice: &[EdgeTypeId] = if et_count <= et_stack.len() {
-                    et_stack[..et_count].copy_from_slice(in_ets);
-                    &et_stack[..et_count]
-                } else {
-                    et_heap.extend_from_slice(in_ets);
-                    &et_heap[..]
-                };
-
-                for &et_id in et_slice {
-                    let et = et_id as usize;
-                    let fanout = self.config.fanout[et][hop];
-                    if fanout == 0 {
+                let (nt, id, dst) = self.frontier[fi];
+                for &edge_type in &self.in_edge_types[nt as usize] {
+                    let k = config.fanout.at(edge_type, hop);
+                    if k == 0 {
                         continue;
                     }
-
-                    let sources = in_adj[et].sources(node_id);
+                    let adjacency = &in_adj[edge_type as usize];
+                    let sources = adjacency.sources(id);
                     if sources.is_empty() {
                         continue;
                     }
-
-                    let src_type = self.src_types[et];
-                    if self.config.replace {
-                        self.sample_replace(sources, fanout, dst_local, et, src_type);
-                    } else if sources.len() <= fanout {
-                        self.take_all(sources, dst_local, et, src_type);
-                    } else {
-                        self.sample_floyd(sources, fanout, dst_local, et, src_type);
-                    }
+                    let start = adjacency.offsets()[id as usize];
+                    self.picker.draw(sources.len(), k, config.replace, |i| {
+                        prefetch_read(&sources[i]);
+                        picks.push(TypedPick {
+                            edge_type,
+                            dst,
+                            source: &sources[i],
+                            position: start + i as u64,
+                        });
+                    });
+                }
+                if picks.len() >= PICK_BLOCK {
+                    self.emit(&mut picks);
                 }
             }
-
+            self.emit(&mut picks);
+            for (totals, nodes) in node_totals.iter_mut().zip(&self.nodes) {
+                totals.push(nodes.len());
+            }
+            for (totals, edges) in edge_totals.iter_mut().zip(&self.edges) {
+                totals.push(edges.src.len());
+            }
             std::mem::swap(&mut self.frontier, &mut self.next_frontier);
         }
+        node_totals.iter_mut().for_each(|t| to_increments(t));
+        edge_totals.iter_mut().for_each(|t| to_increments(t));
 
-        // Build output: hand the filled per-type buffers to the caller and
-        // swap fresh ones back in, each sized at the length its buffer just
-        // reached. A steady stream of same-shaped batches therefore allocates
-        // each per-type array once instead of growing into it every call, and
-        // a type left untouched asks for capacity 0 — which `Vec` serves
-        // without allocating, so wide schemas still pay nothing for the types
-        // a batch never visits.
-        let num_nt = self.node_vecs.len();
-        let num_et = self.edge_src_buf.len();
-
-        let mut nodes = Vec::with_capacity(num_nt);
-        for i in 0..num_nt {
-            let mut swap = Vec::with_capacity(planned_capacity(self.node_vecs[i].len(), 0));
-            std::mem::swap(&mut self.node_vecs[i], &mut swap);
-            nodes.push(swap);
-        }
-
-        let mut edge_src = Vec::with_capacity(num_et);
-        let mut edge_dst = Vec::with_capacity(num_et);
-        for i in 0..num_et {
-            let planned = planned_capacity(self.edge_src_buf[i].len(), 0);
-            let (mut s, mut d) = (Vec::with_capacity(planned), Vec::with_capacity(planned));
-            std::mem::swap(&mut self.edge_src_buf[i], &mut s);
-            std::mem::swap(&mut self.edge_dst_buf[i], &mut d);
-            edge_src.push(s);
-            edge_dst.push(d);
-        }
-
-        let mut seed_indices = Vec::with_capacity(seeds.len());
-        std::mem::swap(&mut self.seed_indices_buf, &mut seed_indices);
-
-        HeteroSampledSubgraph {
-            nodes,
-            edge_src_local: edge_src,
-            edge_dst_local: edge_dst,
+        // A type the batch never visits asks for no capacity, so wide
+        // schemas pay nothing for it.
+        let mut subgraph = HeteroSampledSubgraph {
+            nodes: self.nodes.iter_mut().map(|n| n.take(0)).collect(),
+            edge_src_local: Vec::with_capacity(self.edges.len()),
+            edge_dst_local: Vec::with_capacity(self.edges.len()),
+            edge_ids: Vec::with_capacity(self.edges.len()),
             seed_type,
-            seeds: seeds.to_vec(),
             seed_indices,
+            num_sampled_nodes: node_totals,
+            num_sampled_edges: edge_totals,
+        };
+        for edges in &mut self.edges {
+            let capacity = planned_capacity(edges.src.len(), 0);
+            let next = TypedEdges {
+                src: Vec::with_capacity(capacity),
+                dst: Vec::with_capacity(capacity),
+                ids: Vec::with_capacity(capacity),
+            };
+            let TypedEdges { src, dst, ids } = std::mem::replace(edges, next);
+            subgraph.edge_src_local.push(src);
+            subgraph.edge_dst_local.push(dst);
+            subgraph.edge_ids.push(ids);
         }
+        subgraph
     }
 
-    /// Insert a node of `node_type`, assigning a local index if new.
-    /// Returns `(local index, is_new)`.
-    #[inline(always)]
-    fn insert_node(&mut self, id: NodeId, node_type: NodeTypeId) -> (u32, bool) {
-        let nt = node_type as usize;
-        let (idx, is_new) = self.dedup[nt].probe_or_insert(id, self.node_vecs[nt].len() as u32);
-        if is_new {
-            self.node_vecs[nt].push(id);
-        }
-        (idx, is_new)
-    }
-
-    /// Register a sampled source node and push its edge into `dst_local`.
-    /// Sources come from the graph's incoming adjacency, which holds only
-    /// in-range IDs.
-    #[inline(always)]
-    fn emit(&mut self, src_id: NodeId, src_type: NodeTypeId, dst_local: u32, et: usize) {
-        let (src_local, is_new) = self.insert_node(src_id, src_type);
-        if is_new {
-            self.next_frontier.push((src_type, src_id, src_local));
-        }
-        self.edge_src_buf[et].push(src_local);
-        self.edge_dst_buf[et].push(dst_local);
-    }
-
-    /// Uniform integer in `[0, s)` for `s <= 2^32` (multiply-shift).
-    #[inline(always)]
-    fn rand_below(&mut self, s: usize) -> usize {
-        (u64::from(self.rng.next_u32()).wrapping_mul(s as u64) >> 32) as usize
-    }
-
-    #[inline]
-    fn take_all(&mut self, sources: &[NodeId], dst_local: u32, et: usize, src_type: NodeTypeId) {
-        for &src_id in sources {
-            self.emit(src_id, src_type, dst_local, et);
-        }
-    }
-
-    #[inline]
-    fn sample_replace(
-        &mut self,
-        sources: &[NodeId],
-        k: usize,
-        dst_local: u32,
-        et: usize,
-        src_type: NodeTypeId,
-    ) {
-        for _ in 0..k {
-            let idx = self.rand_below(sources.len());
-            self.emit(sources[idx], src_type, dst_local, et);
-        }
-    }
-
-    #[inline]
-    fn sample_floyd(
-        &mut self,
-        sources: &[NodeId],
-        k: usize,
-        dst_local: u32,
-        et: usize,
-        src_type: NodeTypeId,
-    ) {
-        let n = sources.len();
-
-        if n <= 256 {
-            // Stamp reuse is a counter bump, not an O(n) clear per node.
-            self.floyd.begin();
-            for i in (n - k)..n {
-                let j = self.rand_below(i + 1);
-                let pick = if self.floyd.test_and_set(j) {
-                    j
-                } else {
-                    self.floyd.test_and_set(i);
-                    i
-                };
-                self.emit(sources[pick], src_type, dst_local, et);
+    /// Register the picked sources and emit their edges in draw order.
+    fn emit(&mut self, picks: &mut Vec<TypedPick<'_>>) {
+        for block in picks.chunks(PICK_BLOCK) {
+            for pick in block {
+                let src_type = self.src_types[pick.edge_type as usize];
+                self.nodes[src_type as usize].prefetch(*pick.source);
             }
-        } else {
-            self.floyd_set.clear();
-            for i in (n - k)..n {
-                let j = self.rand_below(i + 1);
-                let pick = if self.floyd_set.insert(j) {
-                    j
-                } else {
-                    self.floyd_set.insert(i);
-                    i
-                };
-                self.emit(sources[pick], src_type, dst_local, et);
+            for pick in block {
+                let et = pick.edge_type as usize;
+                let src_type = self.src_types[et];
+                let (src, is_new) = self.nodes[src_type as usize].register(*pick.source);
+                if is_new {
+                    self.next_frontier.push((src_type, *pick.source, src));
+                }
+                let edges = &mut self.edges[et];
+                edges.src.push(src);
+                edges.dst.push(pick.dst);
+                edges.ids.push(pick.position);
             }
         }
+        picks.clear();
+    }
+}
+
+/// Turn running totals into the step between each pair.
+fn to_increments(totals: &mut [usize]) {
+    for i in (1..totals.len()).rev() {
+        totals[i] -= totals[i - 1];
     }
 }
 
@@ -426,7 +402,18 @@ impl<'a> HeteroNeighborSampler<'a> {
 mod tests {
     use super::*;
     use crate::graph::Graph;
-    use crate::graph::hetero::HeteroGraph;
+    use rustc_hash::FxHashSet;
+    use std::sync::Arc;
+
+    fn sample(
+        sampler: &mut HeteroNeighborSampler<&HeteroGraph>,
+        seed_type: NodeTypeId,
+        ids: &[NodeId],
+    ) -> HeteroSampledSubgraph {
+        let num_nodes = sampler.graph().num_nodes(seed_type);
+        let seeds = Seeds::new(ids.to_vec(), num_nodes).unwrap();
+        sampler.sample(seed_type, &seeds).unwrap()
+    }
 
     /// Reddit-shaped graph whose relations point into users, so user seeds
     /// have neighbors to draw.
@@ -489,25 +476,24 @@ mod tests {
         )
     }
 
-    fn config(fanout: Vec<Vec<usize>>, replace: bool, num_hops: usize) -> HeteroSamplingConfig {
+    fn config(fanout: Vec<Vec<usize>>, replace: bool) -> HeteroSamplingConfig {
         HeteroSamplingConfig {
-            fanout,
+            fanout: HeteroFanout::new(&fanout).unwrap(),
             replace,
             seed: Some(42),
-            max_degree: None,
-            num_hops,
         }
     }
 
     #[test]
     fn basic_2hop_sampling() {
         let graph = build_reddit_graph();
-        let mut sampler = HeteroNeighborSampler::new(&graph, config(vec![vec![5, 3]; 3], false, 2));
+        let mut sampler =
+            HeteroNeighborSampler::new(&graph, config(vec![vec![5, 3]; 3], false)).unwrap();
         let user_type = graph.node_type_id("user").unwrap();
         let post_type = graph.node_type_id("post").unwrap();
         let subreddit_type = graph.node_type_id("subreddit").unwrap();
 
-        let sub = sampler.sample_neighbors(user_type, &[0, 1, 2]);
+        let sub = sample(&mut sampler, user_type, &[0, 1, 2]);
         assert!(sub.nodes[user_type as usize].len() >= 3);
         assert!(!sub.nodes[post_type as usize].is_empty());
         // Hop 2 expands posts along (subreddit, contains, post).
@@ -519,12 +505,13 @@ mod tests {
     #[test]
     fn edges_point_at_the_expanded_node() {
         let graph = build_reddit_graph();
-        let mut sampler = HeteroNeighborSampler::new(&graph, config(vec![vec![5]; 3], false, 1));
+        let mut sampler =
+            HeteroNeighborSampler::new(&graph, config(vec![vec![5]; 3], false)).unwrap();
         let user_type = graph.node_type_id("user").unwrap();
         let post_type = graph.node_type_id("post").unwrap();
         let voted_by = graph.edge_type_id("post", "voted_by", "user").unwrap();
 
-        let sub = sampler.sample_neighbors(user_type, &[0, 1, 2]);
+        let sub = sample(&mut sampler, user_type, &[0, 1, 2]);
         let users = &sub.nodes[user_type as usize];
         let posts = &sub.nodes[post_type as usize];
         let src = &sub.edge_src_local[voted_by as usize];
@@ -547,10 +534,11 @@ mod tests {
     #[test]
     fn edges_use_local_indices() {
         let graph = build_reddit_graph();
-        let mut sampler = HeteroNeighborSampler::new(&graph, config(vec![vec![5, 5]; 3], false, 2));
+        let mut sampler =
+            HeteroNeighborSampler::new(&graph, config(vec![vec![5, 5]; 3], false)).unwrap();
         let user_type = graph.node_type_id("user").unwrap();
 
-        let sub = sampler.sample_neighbors(user_type, &[0, 1, 2]);
+        let sub = sample(&mut sampler, user_type, &[0, 1, 2]);
         for et in 0..graph.edge_type_count() {
             let meta = graph.edge_type_meta(et as EdgeTypeId);
             let num_src = sub.nodes[meta.src_type as usize].len();
@@ -567,34 +555,37 @@ mod tests {
     #[test]
     fn reuse_across_calls() {
         let graph = build_reddit_graph();
-        let mut sampler = HeteroNeighborSampler::new(&graph, config(vec![vec![5, 3]; 3], false, 2));
+        let mut sampler =
+            HeteroNeighborSampler::new(&graph, config(vec![vec![5, 3]; 3], false)).unwrap();
         let user_type = graph.node_type_id("user").unwrap();
 
-        let sub1 = sampler.sample_neighbors(user_type, &[0, 1, 2]);
-        let sub2 = sampler.sample_neighbors(user_type, &[3, 4, 5]);
+        let sub1 = sample(&mut sampler, user_type, &[0, 1, 2]);
+        let sub2 = sample(&mut sampler, user_type, &[3, 4, 5]);
 
         assert!(sub1.nodes[user_type as usize].len() >= 3);
         assert!(sub2.nodes[user_type as usize].len() >= 3);
-        assert_ne!(sub1.seeds, sub2.seeds);
+        assert!(sub1.seeds().ne(sub2.seeds()));
     }
 
     #[test]
     fn empty_seeds() {
         let graph = build_reddit_graph();
-        let mut sampler = HeteroNeighborSampler::new(&graph, config(vec![vec![5]; 3], false, 1));
+        let mut sampler =
+            HeteroNeighborSampler::new(&graph, config(vec![vec![5]; 3], false)).unwrap();
         let user_type = graph.node_type_id("user").unwrap();
-        let sub = sampler.sample_neighbors(user_type, &[]);
-        assert!(sub.seeds.is_empty());
+        let sub = sample(&mut sampler, user_type, &[]);
+        assert_eq!(sub.seeds().len(), 0);
     }
 
     #[test]
     fn with_replacement() {
         let graph = build_reddit_graph();
-        let mut sampler = HeteroNeighborSampler::new(&graph, config(vec![vec![20]; 3], true, 1));
+        let mut sampler =
+            HeteroNeighborSampler::new(&graph, config(vec![vec![20]; 3], true)).unwrap();
         let user_type = graph.node_type_id("user").unwrap();
         let voted_by = graph.edge_type_id("post", "voted_by", "user").unwrap();
 
-        let sub = sampler.sample_neighbors(user_type, &[0]);
+        let sub = sample(&mut sampler, user_type, &[0]);
         // With replacement, fanout=20, 4 voted posts → 20 edges
         assert_eq!(sub.edge_src_local[voted_by as usize].len(), 20);
         let unique: FxHashSet<u32> = sub.edge_src_local[voted_by as usize]
@@ -607,14 +598,14 @@ mod tests {
     #[test]
     fn deterministic_with_seed() {
         let graph = build_reddit_graph();
-        let cfg = config(vec![vec![5, 3]; 3], false, 2);
+        let cfg = config(vec![vec![5, 3]; 3], false);
         let user_type = graph.node_type_id("user").unwrap();
 
-        let mut s1 = HeteroNeighborSampler::new(&graph, cfg.clone());
-        let sub1 = s1.sample_neighbors(user_type, &[0, 1, 2]);
+        let mut s1 = HeteroNeighborSampler::new(&graph, cfg.clone()).unwrap();
+        let sub1 = sample(&mut s1, user_type, &[0, 1, 2]);
 
-        let mut s2 = HeteroNeighborSampler::new(&graph, cfg);
-        let sub2 = s2.sample_neighbors(user_type, &[0, 1, 2]);
+        let mut s2 = HeteroNeighborSampler::new(&graph, cfg).unwrap();
+        let sub2 = sample(&mut s2, user_type, &[0, 1, 2]);
 
         for i in 0..graph.node_type_count() {
             assert_eq!(sub1.nodes[i], sub2.nodes[i]);
@@ -699,8 +690,9 @@ mod tests {
 
         // 2-hop: author seeds <- (written_by, reviewed_by) <- paper
         //        <- (cites, publishes) <- paper/venue
-        let mut sampler = HeteroNeighborSampler::new(&graph, config(vec![vec![3, 2]; 4], false, 2));
-        let sub = sampler.sample_neighbors(author_type, &[0, 1, 2]);
+        let mut sampler =
+            HeteroNeighborSampler::new(&graph, config(vec![vec![3, 2]; 4], false)).unwrap();
+        let sub = sample(&mut sampler, author_type, &[0, 1, 2]);
 
         assert!(sub.nodes[author_type as usize].len() >= 3);
         assert!(
@@ -722,18 +714,18 @@ mod tests {
         let graph = build_reddit_graph();
         let user_type = graph.node_type_id("user").unwrap();
         let post_type = graph.node_type_id("post").unwrap();
-        let cfg = config(vec![vec![3]; 3], false, 1);
+        let cfg = config(vec![vec![3]; 3], false);
 
-        let mut sampler = HeteroNeighborSampler::new(&graph, cfg.clone());
-        let sub_user = sampler.sample_neighbors(user_type, &[0, 1, 2]);
+        let mut sampler = HeteroNeighborSampler::new(&graph, cfg.clone()).unwrap();
+        let sub_user = sample(&mut sampler, user_type, &[0, 1, 2]);
         assert_eq!(sub_user.seed_type, user_type);
-        assert_eq!(sub_user.seeds, vec![0, 1, 2]);
+        assert!(sub_user.seeds().eq([0, 1, 2]));
         assert_eq!(&sub_user.nodes[user_type as usize][..3], &[0, 1, 2]);
 
-        let mut sampler2 = HeteroNeighborSampler::new(&graph, cfg);
-        let sub_post = sampler2.sample_neighbors(post_type, &[10, 20]);
+        let mut sampler2 = HeteroNeighborSampler::new(&graph, cfg).unwrap();
+        let sub_post = sample(&mut sampler2, post_type, &[10, 20]);
         assert_eq!(sub_post.seed_type, post_type);
-        assert_eq!(sub_post.seeds, vec![10, 20]);
+        assert!(sub_post.seeds().eq([10, 20]));
         assert_eq!(&sub_post.nodes[post_type as usize][..2], &[10, 20]);
     }
 
@@ -748,10 +740,10 @@ mod tests {
         let mut fanout = vec![vec![0]; 3];
         fanout[voted_by as usize] = vec![2];
         fanout[written_by as usize] = vec![1];
-        let mut sampler = HeteroNeighborSampler::new(&graph, config(fanout, false, 1));
+        let mut sampler = HeteroNeighborSampler::new(&graph, config(fanout, false)).unwrap();
 
         // User 0 voted on 4 posts and wrote 3 comments.
-        let sub = sampler.sample_neighbors(user_type, &[0]);
+        let sub = sample(&mut sampler, user_type, &[0]);
         assert_eq!(sub.edge_src_local[voted_by as usize].len(), 2);
         assert_eq!(sub.edge_src_local[written_by as usize].len(), 1);
         assert!(sub.edge_src_local[contains as usize].is_empty());
@@ -765,8 +757,9 @@ mod tests {
         let written_by = graph.edge_type_id("comment", "written_by", "user").unwrap();
 
         let mut sampler =
-            HeteroNeighborSampler::new(&graph, config(vec![vec![50], vec![50], vec![0]], true, 1));
-        let sub = sampler.sample_neighbors(user_type, &[0]);
+            HeteroNeighborSampler::new(&graph, config(vec![vec![50], vec![50], vec![0]], true))
+                .unwrap();
+        let sub = sample(&mut sampler, user_type, &[0]);
 
         assert_eq!(sub.edge_src_local[voted_by as usize].len(), 50);
         assert_eq!(sub.edge_src_local[written_by as usize].len(), 50);
@@ -777,7 +770,7 @@ mod tests {
         assert!(src_locals.len() > unique.len());
     }
 
-    /// A hub's whole in-neighborhood stays eligible, whatever `max_degree`.
+    /// A hub's whole in-neighborhood stays eligible, at any degree.
     #[test]
     fn test_hetero_high_degree_node() {
         // B-node 0 has 1500 in-neighbors of type A.
@@ -791,21 +784,16 @@ mod tests {
         let b_type = graph.node_type_id("B").unwrap();
         let connects = graph.edge_type_id("A", "connects", "B").unwrap();
 
-        let mut cfg = config(vec![vec![5]], false, 1);
-        cfg.max_degree = Some(100);
-        let mut sampler = HeteroNeighborSampler::new(&graph, cfg);
+        let mut sampler = HeteroNeighborSampler::new(&graph, config(vec![vec![5]], false)).unwrap();
         let mut max_src = 0;
         for _ in 0..50 {
-            let sub = sampler.sample_neighbors(b_type, &[0]);
+            let sub = sample(&mut sampler, b_type, &[0]);
             assert_eq!(sub.edge_src_local[connects as usize].len(), 5);
             for &s in &sub.edge_src_local[connects as usize] {
                 max_src = max_src.max(sub.nodes[a_type as usize][s as usize]);
             }
         }
-        assert!(
-            max_src >= 100,
-            "draws confined to the first max_degree in-neighbors"
-        );
+        assert!(max_src >= 100, "draws confined to the first in-neighbors");
     }
 
     #[test]
@@ -832,8 +820,9 @@ mod tests {
         let tags = graph.edge_type_id("tag", "tags", "user").unwrap();
         let written_by = graph.edge_type_id("post", "written_by", "user").unwrap();
 
-        let mut sampler = HeteroNeighborSampler::new(&graph, config(vec![vec![5]; 2], false, 1));
-        let sub = sampler.sample_neighbors(user_type, &[0, 1, 2]);
+        let mut sampler =
+            HeteroNeighborSampler::new(&graph, config(vec![vec![5]; 2], false)).unwrap();
+        let sub = sample(&mut sampler, user_type, &[0, 1, 2]);
 
         assert!(sub.edge_src_local[tags as usize].is_empty());
         assert!(sub.edge_dst_local[tags as usize].is_empty());
@@ -857,8 +846,9 @@ mod tests {
         let node_type = graph.node_type_id("node").unwrap();
         let link = graph.edge_type_id("node", "link", "node").unwrap();
 
-        let mut sampler = HeteroNeighborSampler::new(&graph, config(vec![vec![2, 2]], false, 2));
-        let sub = sampler.sample_neighbors(node_type, &[3, 5, 10]);
+        let mut sampler =
+            HeteroNeighborSampler::new(&graph, config(vec![vec![2, 2]], false)).unwrap();
+        let sub = sample(&mut sampler, node_type, &[3, 5, 10]);
 
         assert_eq!(&sub.nodes[node_type as usize][..3], &[3, 5, 10]);
         assert!(!sub.edge_src_local[link as usize].is_empty());
@@ -886,10 +876,11 @@ mod tests {
         let voted_by = graph.edge_type_id("post", "voted_by", "user").unwrap();
 
         let seeds: Vec<u32> = (0u32..100).collect();
-        let mut sampler = HeteroNeighborSampler::new(&graph, config(vec![vec![5, 3]; 3], false, 2));
-        let sub = sampler.sample_neighbors(user_type, &seeds);
+        let mut sampler =
+            HeteroNeighborSampler::new(&graph, config(vec![vec![5, 3]; 3], false)).unwrap();
+        let sub = sample(&mut sampler, user_type, &seeds);
 
-        assert_eq!(sub.seeds.len(), 100);
+        assert_eq!(sub.seeds().len(), 100);
         assert_eq!(&sub.nodes[user_type as usize][..100], &seeds[..]);
         assert!(!sub.nodes[post_type as usize].is_empty());
         assert!(!sub.edge_src_local[voted_by as usize].is_empty());
@@ -901,8 +892,9 @@ mod tests {
         let graph = build_reddit_graph();
         let user_type = graph.node_type_id("user").unwrap();
         let voted_by = graph.edge_type_id("post", "voted_by", "user").unwrap();
-        let mut sampler = HeteroNeighborSampler::new(&graph, config(vec![vec![10]; 3], false, 1));
-        let sub = sampler.sample_neighbors(user_type, &[0, 0]);
+        let mut sampler =
+            HeteroNeighborSampler::new(&graph, config(vec![vec![10]; 3], false)).unwrap();
+        let sub = sample(&mut sampler, user_type, &[0, 0]);
         assert_eq!(sub.seed_indices, vec![0, 0]);
         // User 0 voted on 4 posts; expanding it twice would emit 8 edges.
         assert_eq!(sub.edge_src_local[voted_by as usize].len(), 4);
@@ -913,7 +905,8 @@ mod tests {
         let graph = build_reddit_graph();
         let user_type = graph.node_type_id("user").unwrap();
         let subreddit_type = graph.node_type_id("subreddit").unwrap();
-        let mut sampler = HeteroNeighborSampler::new(&graph, config(vec![vec![2]; 3], false, 1));
+        let mut sampler =
+            HeteroNeighborSampler::new(&graph, config(vec![vec![2]; 3], false)).unwrap();
 
         let users = Seeds::new(vec![0, 99], graph.num_nodes(user_type)).unwrap();
         assert!(sampler.sample(user_type, &users).is_ok());
@@ -923,6 +916,99 @@ mod tests {
                 checked_against: 100,
                 num_nodes: 20
             }
+        );
+    }
+
+    /// Edge ids name the sampled edge in the edge type's incoming adjacency,
+    /// and the per-hop counts partition the nodes and edges.
+    #[test]
+    fn edge_ids_and_hop_counts_describe_the_batch() {
+        let graph = build_multi_edge_graph();
+        let author_type = graph.node_type_id("author").unwrap();
+        for replace in [false, true] {
+            let mut sampler =
+                HeteroNeighborSampler::new(&graph, config(vec![vec![3, 2]; 4], replace)).unwrap();
+            let sub = sample(&mut sampler, author_type, &[0, 1, 0, 2]);
+            assert_eq!(sub.num_sampled_nodes[author_type as usize][0], 3);
+            for (nt, nodes) in sub.nodes.iter().enumerate() {
+                let counts = &sub.num_sampled_nodes[nt];
+                assert_eq!(counts.len(), 3);
+                assert_eq!(counts.iter().sum::<usize>(), nodes.len());
+            }
+            let mut edges = 0;
+            for et in 0..graph.edge_type_count() {
+                let meta = graph.edge_type_meta(et as EdgeTypeId);
+                let (src, dst) = (&sub.edge_src_local[et], &sub.edge_dst_local[et]);
+                let counts = &sub.num_sampled_edges[et];
+                assert_eq!(counts.len(), 2);
+                assert_eq!(counts.iter().sum::<usize>(), src.len());
+                assert_eq!(sub.edge_ids[et].len(), src.len());
+                edges += src.len();
+                let adjacency = &graph.in_adjacency()[et];
+                for ((&s, &d), &e) in src.iter().zip(dst).zip(&sub.edge_ids[et]) {
+                    let source = sub.nodes[meta.src_type as usize][s as usize];
+                    let expanded = sub.nodes[meta.dst_type as usize][d as usize];
+                    let at = (e - adjacency.offsets()[expanded as usize]) as usize;
+                    assert_eq!(adjacency.sources(expanded)[at], source);
+                }
+            }
+            assert!(edges > 0);
+        }
+    }
+
+    /// A seed pins the exact subgraph; these change only when seeded output
+    /// does.
+    #[test]
+    fn seeded_output_is_pinned() {
+        let g = crate::loader::sampler::tests::skewed_graph();
+        let graph = Arc::new(HeteroGraph::from_parts(
+            vec![("a".into(), 5000), ("b".into(), 5000)],
+            vec![
+                ("a".into(), "x".into(), "b".into(), g.clone()),
+                ("b".into(), "y".into(), "a".into(), g.clone()),
+                ("a".into(), "z".into(), "a".into(), g),
+            ],
+        ));
+        let ids: Vec<NodeId> = (0..200).map(|i| (i * 37) % 5000).collect();
+        let seeds = Seeds::new(ids, 5000).unwrap();
+        for (replace, expected) in [
+            (false, 0xf62d_2dc8_092d_a89e_u64),
+            (true, 0x5653_12e3_dea4_6f23),
+        ] {
+            let config = config(vec![vec![15, 10]; 3], replace);
+            let mut sampler = HeteroNeighborSampler::new(Arc::clone(&graph), config).unwrap();
+            let mut hash = 0u64;
+            for _ in 0..3 {
+                let sub = sampler.sample(1, &seeds).unwrap();
+                let arrays = sub.nodes.iter();
+                let arrays = arrays.chain(&sub.edge_src_local).chain(&sub.edge_dst_local);
+                hash = arrays.flatten().fold(hash, |h, &x| {
+                    (h ^ u64::from(x))
+                        .wrapping_mul(0x100_0000_01b3)
+                        .rotate_left(17)
+                });
+            }
+            assert_eq!(hash, expected, "replace={replace}: got {hash:#018x}");
+        }
+    }
+
+    #[test]
+    fn fanout_must_cover_the_schema() {
+        assert_eq!(
+            HeteroFanout::new(&[vec![1, 2], vec![1]]),
+            Err(RaggedFanout {
+                edge_type: 1,
+                hops: 1,
+                expected: 2
+            })
+        );
+        let graph = build_reddit_graph();
+        assert_eq!(
+            HeteroNeighborSampler::new(&graph, config(vec![vec![1]; 2], false)).err(),
+            Some(SamplerConfigError::EdgeTypeCount {
+                fanout: 2,
+                graph: 3
+            })
         );
     }
 

@@ -21,10 +21,11 @@ use zstd::dict::DecoderDictionary;
 
 use super::header::{FeatureDtype, parse_feature_header};
 
-/// Rows per compression block. A block is the decompression unit: bigger
-/// blocks compress better but force more waste when a gather wants one
-/// row. 512 rows balances the two for typical feature dimensions.
-pub const ROWS_PER_BLOCK: usize = 512;
+/// Raw bytes per compression block, rounded down to whole rows. A block is
+/// the decompression unit, so one gathered row costs this much work whatever
+/// the feature dimension. The shared dictionary keeps small blocks within
+/// about 6% of the ratio 256 KiB blocks reach.
+const BLOCK_BYTES: usize = 32 << 10;
 
 /// Most bytes fed to dictionary training. zstd wants on the order of 100x
 /// the dictionary size in samples; past that, more only costs build time
@@ -36,19 +37,23 @@ const MAX_SAMPLES: usize = 1024;
 
 /// Decompressed blocks kept for reuse, so repeated single-row misses on a
 /// hot block decompress it once.
-const RECENT_BLOCKS: usize = 8;
+const RECENT_BYTES: usize = 2 << 20;
+
+/// Blocks that justify one more decompression thread.
+const BLOCKS_PER_THREAD: usize = 8;
 
 /// A built cold tier: dictionary, per-block compressed payloads, and the
 /// fixed geometry needed to locate any row.
 pub struct ColdTier {
     row_bytes: usize,
+    rows_per_block: usize,
     num_rows: usize,
     dictionary: Vec<u8>,
     /// The dictionary digested once for decoding; every gather borrows it
     /// instead of re-loading the raw bytes.
     prepared: Option<DecoderDictionary<'static>>,
     /// One compressed payload per block, block `b` covering rows
-    /// `b*ROWS_PER_BLOCK .. min(num_rows, (b+1)*ROWS_PER_BLOCK)`.
+    /// `b*rows_per_block .. min(num_rows, (b+1)*rows_per_block)`.
     blocks: Vec<Vec<u8>>,
     /// Most recently decompressed blocks, newest last.
     recent: Mutex<VecDeque<(usize, Arc<Vec<u8>>)>>,
@@ -69,6 +74,7 @@ impl Clone for ColdTier {
     fn clone(&self) -> Self {
         Self {
             row_bytes: self.row_bytes,
+            rows_per_block: self.rows_per_block,
             num_rows: self.num_rows,
             dictionary: self.dictionary.clone(),
             prepared: prepare(&self.dictionary),
@@ -76,6 +82,11 @@ impl Clone for ColdTier {
             recent: Mutex::new(VecDeque::new()),
         }
     }
+}
+
+/// Rows in one full block: at least one, however wide the row.
+fn rows_per_block(row_bytes: NonZeroUsize) -> usize {
+    (BLOCK_BYTES / row_bytes).max(1)
 }
 
 fn prepare(dictionary: &[u8]) -> Option<DecoderDictionary<'static>> {
@@ -98,7 +109,7 @@ impl ColdTier {
                 data.len()
             );
         }
-        let block_size = ROWS_PER_BLOCK * row_bytes;
+        let block_size = rows_per_block(row) * row_bytes;
         Self::build_from_blocks(data.len() / row_bytes, row, level, |b, buf| {
             let start = b * block_size;
             buf.clear();
@@ -117,14 +128,13 @@ impl ColdTier {
         level: i32,
         mut read_block: impl FnMut(usize, &mut Vec<u8>) -> Result<()>,
     ) -> Result<Self> {
+        let rows_per_block = rows_per_block(row_bytes);
         let row_bytes = row_bytes.get();
-        let block_size = ROWS_PER_BLOCK
-            .checked_mul(row_bytes)
-            .context("block size overflows usize")?;
+        let block_size = rows_per_block * row_bytes;
         let total_bytes = num_rows
             .checked_mul(row_bytes)
             .context("tier size overflows usize")?;
-        let num_blocks = num_rows.div_ceil(ROWS_PER_BLOCK);
+        let num_blocks = num_rows.div_ceil(rows_per_block);
         let mut buf = Vec::with_capacity(block_size);
 
         // Train a dictionary so every block decodes against shared
@@ -180,11 +190,12 @@ impl ColdTier {
 
         Ok(Self {
             row_bytes,
+            rows_per_block,
             num_rows,
             prepared: prepare(&dictionary),
             dictionary,
             blocks,
-            recent: Mutex::new(VecDeque::with_capacity(RECENT_BLOCKS)),
+            recent: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -209,60 +220,88 @@ impl ColdTier {
         raw / self.compressed_bytes().max(1) as f64
     }
 
+    /// Rows in every block but the last, which may be short.
+    pub fn rows_per_block(&self) -> usize {
+        self.rows_per_block
+    }
+
     /// Gather the given rows into one contiguous buffer in `rows` order.
     ///
-    /// Blocks are decompressed once each and reused across every requested
-    /// row that falls in them, so a gather touching a handful of blocks
-    /// pays for those blocks only — not the whole tier.
+    /// Each block touched is decompressed once, however many of the
+    /// requested rows fall in it.
     pub fn gather_rows(&self, rows: &[u32]) -> Result<Vec<u8>> {
         let mut out = vec![0u8; rows.len() * self.row_bytes];
-        if rows.is_empty() {
-            return Ok(out);
-        }
-        for &row in rows {
-            if row as usize >= self.num_rows {
-                bail!("row {row} out of range (num_rows={})", self.num_rows);
-            }
-        }
-
-        let mut needed: Vec<usize> = rows.iter().map(|&r| r as usize / ROWS_PER_BLOCK).collect();
-        needed.sort_unstable();
-        needed.dedup();
-
-        // The dictionary was digested once at build; binding it to a
-        // decoder is a pointer handoff, not a reload.
-        let mut decoder: Option<zstd::bulk::Decompressor<'_>> = None;
-        let mut cache: std::collections::HashMap<usize, Arc<Vec<u8>>> =
-            std::collections::HashMap::with_capacity(needed.len());
-        for &block in &needed {
-            let raw = match self.recent_block(block) {
-                Some(raw) => raw,
-                None => {
-                    if decoder.is_none() && self.prepared.is_some() {
-                        decoder = self
-                            .prepared
-                            .as_ref()
-                            .map(zstd::bulk::Decompressor::with_prepared_dictionary)
-                            .transpose()
-                            .context("zstd decompressor")?;
-                    }
-                    let raw = Arc::new(self.decompress_block(block, decoder.as_mut())?);
-                    self.remember_block(block, Arc::clone(&raw));
-                    raw
-                }
-            };
-            cache.insert(block, raw);
-        }
-
-        for (i, &row) in rows.iter().enumerate() {
-            let row = row as usize;
-            let block = row / ROWS_PER_BLOCK;
-            let within = row % ROWS_PER_BLOCK;
-            let decompressed = &cache[&block];
-            let src = &decompressed[within * self.row_bytes..(within + 1) * self.row_bytes];
-            out[i * self.row_bytes..(i + 1) * self.row_bytes].copy_from_slice(src);
-        }
+        self.gather_with(rows, &mut out, |raw, dst| dst.copy_from_slice(raw))?;
         Ok(out)
+    }
+
+    /// Pass each requested row's raw bytes to `emit` with that row's equal
+    /// share of `out`, which is laid out in `rows` order.
+    ///
+    /// A thread holds one decompressed block at a time, so memory does not
+    /// grow with the number of blocks the gather touches.
+    fn gather_with<T: Send>(
+        &self,
+        rows: &[u32],
+        out: &mut [T],
+        emit: impl Fn(&[u8], &mut [T]) + Sync,
+    ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        if let Some(row) = rows.iter().find(|&&r| r as usize >= self.num_rows) {
+            bail!("row {row} out of range (num_rows={})", self.num_rows);
+        }
+
+        let block_of = |row: u32| row as usize / self.rows_per_block;
+        let width = out.len() / rows.len();
+        let mut wanted: Vec<(u32, &mut [T])> = rows
+            .iter()
+            .copied()
+            .zip(out.chunks_exact_mut(width))
+            .collect();
+        wanted.sort_unstable_by_key(|(row, _)| *row);
+        let blocks = wanted
+            .chunk_by(|a, b| block_of(a.0) == block_of(b.0))
+            .count();
+
+        let threads = std::thread::available_parallelism()
+            .map_or(1, NonZeroUsize::get)
+            .min(blocks.div_ceil(BLOCKS_PER_THREAD));
+        let groups = wanted.chunk_by_mut(|a, b| block_of(a.0) == block_of(b.0));
+        super::split_work(groups, threads, |next| {
+            let mut decoder = None;
+            while let Some(group) = next() {
+                let block = block_of(group[0].0);
+                let raw = match self.recent_block(block) {
+                    Some(raw) => raw,
+                    None => {
+                        let decoder = match &mut decoder {
+                            Some(d) => d,
+                            slot => slot.insert(self.decoder()?),
+                        };
+                        let raw = Arc::new(self.decompress_block(block, decoder)?);
+                        self.remember_block(block, Arc::clone(&raw));
+                        raw
+                    }
+                };
+                for (row, dst) in group {
+                    let start = (*row as usize % self.rows_per_block) * self.row_bytes;
+                    emit(&raw[start..start + self.row_bytes], dst);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// A decompressor bound to the tier's dictionary, when it has one.
+    /// Binding is a pointer handoff: the dictionary was digested at build.
+    fn decoder(&self) -> Result<zstd::bulk::Decompressor<'_>> {
+        match &self.prepared {
+            Some(dict) => zstd::bulk::Decompressor::with_prepared_dictionary(dict),
+            None => zstd::bulk::Decompressor::new(),
+        }
+        .context("zstd decompressor")
     }
 
     /// A recently decompressed copy of `block`, refreshed as newest.
@@ -275,41 +314,36 @@ impl ColdTier {
         Some(raw)
     }
 
-    /// Keep `raw` as the newest recent block, dropping the oldest past
-    /// [`RECENT_BLOCKS`].
+    /// Keep `raw` as the newest recent block, dropping the oldest once the
+    /// window holds [`RECENT_BYTES`].
     fn remember_block(&self, block: usize, raw: Arc<Vec<u8>>) {
         let mut recent = self.recent.lock();
         if recent.iter().any(|(b, _)| *b == block) {
             return;
         }
-        if recent.len() == RECENT_BLOCKS {
+        if recent.len() >= self.recent_blocks() {
             recent.pop_front();
         }
         recent.push_back((block, raw));
     }
 
-    /// Decompress one block back to its raw rows. `decoder` carries the
-    /// dictionary-bound decompressor when the tier was built with one.
+    /// Blocks the reuse window holds.
+    fn recent_blocks(&self) -> usize {
+        (RECENT_BYTES / (self.rows_per_block * self.row_bytes)).max(1)
+    }
+
+    /// Decompress one block back to its raw rows.
     fn decompress_block(
         &self,
         block: usize,
-        decoder: Option<&mut zstd::bulk::Decompressor<'_>>,
+        decoder: &mut zstd::bulk::Decompressor<'_>,
     ) -> Result<Vec<u8>> {
-        let compressed = &self.blocks[block];
         // The final block may be short; every other block is full.
-        let rows_here = if block == self.blocks.len() - 1 {
-            self.num_rows - block * ROWS_PER_BLOCK
-        } else {
-            ROWS_PER_BLOCK
-        };
+        let rows_here = (self.num_rows - block * self.rows_per_block).min(self.rows_per_block);
         let capacity = rows_here * self.row_bytes;
-
-        let raw = match decoder {
-            Some(d) => d
-                .decompress(compressed, capacity)
-                .context("zstd decompress (dict)")?,
-            None => zstd::bulk::decompress(compressed, capacity).context("zstd decompress")?,
-        };
+        let raw = decoder
+            .decompress(&self.blocks[block], capacity)
+            .context("zstd decompress")?;
         if raw.len() != capacity {
             bail!(
                 "block {block} decompressed to {} bytes, expected {capacity}",
@@ -347,10 +381,8 @@ impl ColdStore {
         let file = std::fs::File::open(path)
             .with_context(|| format!("failed to open feature store {}", path.display()))?;
         let header = parse_feature_header(&file)?;
-        let Some(row_bytes) = NonZeroUsize::new(header.feature_size) else {
-            bail!("feature store {} has zero-width rows", path.display());
-        };
-        let block_size = ROWS_PER_BLOCK * row_bytes.get();
+        let row_bytes = header.row_bytes();
+        let block_size = rows_per_block(row_bytes) * row_bytes.get();
         let tier = ColdTier::build_from_blocks(header.num_nodes, row_bytes, level, |b, buf| {
             // In bounds: the header proved the payload fits the file.
             let start = b * block_size;
@@ -362,7 +394,7 @@ impl ColdStore {
         Ok(Self {
             tier,
             dtype: header.dtype,
-            feature_dim: header.feature_dim,
+            feature_dim: header.feature_dim.get(),
         })
     }
 
@@ -384,14 +416,10 @@ impl ColdStore {
     /// Gather `nodes` into one contiguous decoded `f32` buffer in input
     /// order — `nodes.len() * feature_dim` values.
     pub fn gather(&self, nodes: &[u32]) -> Result<Vec<f32>> {
-        let raw = self.tier.gather_rows(nodes)?;
+        let decoder = self.dtype.row_decoder();
         let mut out = vec![0f32; nodes.len() * self.feature_dim];
-        for (i, chunk) in raw.chunks_exact(self.tier.row_bytes()).enumerate() {
-            self.dtype.decode_row(
-                chunk,
-                &mut out[i * self.feature_dim..(i + 1) * self.feature_dim],
-            );
-        }
+        self.tier
+            .gather_with(nodes, &mut out, |raw, dst| decoder.decode_row(raw, dst))?;
         Ok(out)
     }
 }
@@ -500,10 +528,12 @@ mod tests {
     /// copy, and the reuse window stays bounded.
     #[test]
     fn single_row_gathers_reuse_recent_blocks() {
-        let (num_rows, row_bytes) = (ROWS_PER_BLOCK * 20, 32usize);
+        let row_bytes = 32usize;
+        let per_block = rows_per_block(NonZeroUsize::new(row_bytes).unwrap());
+        let num_rows = per_block * 80;
         let data = synthetic(num_rows, row_bytes);
         let tier = ColdTier::build(&data, row_bytes, 3).unwrap();
-        assert!(!tier.dictionary.is_empty(), "20 blocks train a dictionary");
+        assert!(!tier.dictionary.is_empty(), "80 blocks train a dictionary");
 
         for row in [5u32, 6, 7] {
             let got = tier.gather_rows(&[row]).unwrap();
@@ -518,15 +548,16 @@ mod tests {
             "three rows of block 0 decompress it once"
         );
 
-        for block in 0..RECENT_BLOCKS * 2 {
-            let row = (block * ROWS_PER_BLOCK) as u32;
+        assert_eq!(tier.recent_blocks(), 64);
+        for block in 0..80 {
+            let row = (block * per_block) as u32;
             let got = tier.gather_rows(&[row]).unwrap();
             assert_eq!(
                 got,
                 data[row as usize * row_bytes..(row as usize + 1) * row_bytes]
             );
         }
-        assert_eq!(tier.recent.lock().len(), RECENT_BLOCKS);
+        assert_eq!(tier.recent.lock().len(), 64);
         // A clone decodes identically with its own, empty reuse window.
         let copy = tier.clone();
         assert_eq!(
@@ -541,7 +572,9 @@ mod tests {
     fn streamed_store_build_matches_the_in_memory_build() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("feat.bin");
-        let (num_nodes, dim) = (ROWS_PER_BLOCK * 9 + 37, 16usize);
+        let dim = 16usize;
+        let per_block = rows_per_block(NonZeroUsize::new(dim * 4).unwrap());
+        let num_nodes = per_block * 9 + 37;
         let features: Vec<f32> = (0..num_nodes * dim).map(|i| (i % 97) as f32).collect();
         crate::features::save_features(&path, &features, num_nodes, dim).unwrap();
 
@@ -550,6 +583,37 @@ mod tests {
         assert_eq!(store.tier.blocks.len(), direct.blocks.len());
         let all: Vec<u32> = (0..num_nodes as u32).collect();
         assert_eq!(store.gather(&all).unwrap(), features);
+    }
+
+    /// A block holds about the same number of bytes at any row width, and
+    /// never less than one row.
+    #[test]
+    fn block_size_does_not_grow_with_the_row() {
+        for (row_bytes, want) in [(64usize, 512usize), (512, 64), (4096, 8), (400_000, 1)] {
+            let tier = ColdTier::build(&vec![1u8; row_bytes * 3], row_bytes, 1).unwrap();
+            assert_eq!(tier.rows_per_block(), want, "{row_bytes}-byte rows");
+            assert_eq!(tier.gather_rows(&[2, 0]).unwrap(), vec![1u8; row_bytes * 2]);
+        }
+    }
+
+    /// A gather wide enough to run on several threads still returns rows in
+    /// request order, repeats included, and still reports a bad row.
+    #[test]
+    fn many_block_gather_keeps_request_order() {
+        let (num_rows, row_bytes) = (40_000usize, 256usize);
+        let data = synthetic(num_rows, row_bytes);
+        let tier = ColdTier::build(&data, row_bytes, 1).unwrap();
+        let rows: Vec<u32> = (0..6000u32)
+            .map(|i| (i * 7919) % num_rows as u32)
+            .chain([5, 5, 39_999])
+            .collect();
+        let got = tier.gather_rows(&rows).unwrap();
+        for (&row, got) in rows.iter().zip(got.chunks_exact(row_bytes)) {
+            let start = row as usize * row_bytes;
+            assert_eq!(got, &data[start..start + row_bytes], "row {row}");
+        }
+        assert!(tier.gather_rows(&[0, num_rows as u32]).is_err());
+        assert!(tier.gather_rows(&[]).unwrap().is_empty());
     }
 
     #[test]

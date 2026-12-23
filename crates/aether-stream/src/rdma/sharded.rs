@@ -1,6 +1,6 @@
 //! Sharded multi-threaded RDMA gather pool.
 //!
-//! `RdmaQp::post_reads` + `RdmaFeatureClient::post_and_wait` are sequential.
+//! One `RdmaQp` and the thread draining it are sequential.
 //! At >1 GB/s sustained — or for clients that issue many independent gather
 //! batches concurrently — the single-thread post + CQ-poll loop is the
 //! bottleneck. This module provides a fixed pool of N (QP, CQ, worker thread)
@@ -12,10 +12,12 @@
 //!   poll loops live in their own L1.
 //!
 //! GPU integration lives in `gpu/buffer.rs` + `client.rs`; this module is the
-//! pure-RDMA half so it's testable on SoftRoCE without CUDA.
+//! pure-RDMA half so it's testable on SoftRoCE without CUDA. It moves bytes and
+//! judges nothing: a caller reading a live feature table must put each row
+//! through [`super::layout::SlotGeometry::classify`].
 //!
-//! A shard whose QP fails (an error completion, a post failure, or a stall
-//! past a ten-second deadline) is quiesced — every WR it was given has finished
+//! A shard whose QP fails (an error completion, a post failure, or a stall;
+//! see [`RdmaQp::read_all`]) is stopped — every WR it was given has finished
 //! or been flushed before its caller sees the error — and marked dead; the
 //! pool stops routing to it. An RC QP in the error state cannot rejoin
 //! without a fresh endpoint exchange with the peer.
@@ -31,24 +33,16 @@
 //! and `tests/mr_xthread_sharded_repro.rs` (16 caller threads × 4 shards ×
 //! 1k iters × 8 reads with MRs pre-registered on the main thread).
 
-use super::context::{RdmaContext, RegisteredCq};
+use super::context::RdmaContext;
 use super::event::CompletionChannel;
-use super::qp::{QpEndpoint, RdmaQp, RdmaRead, next_wr_generation, required_cq_depth};
-use crate::rdma::ffi::{IBV_WC_SUCCESS, IbvQpCap, IbvWc};
+use super::ffi::IbvQpCap;
+use super::qp::{QpEndpoint, RdmaQp, RdmaRead, UnconnectedQp, required_cq_depth};
 use crossbeam_channel::{Sender, bounded};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
-
-/// Wall-clock bound on one window's signaled completion. RC retries give up
-/// well inside it (timeout 14 × retry_cnt 7 ≈ 0.5 s) and flush the QP, so
-/// only a hung device reaches it.
-const POLL_DEADLINE: Duration = Duration::from_secs(10);
-
-/// Bound on draining a stopped QP; see [`RdmaQp::quiesce`].
-const QUIESCE_DEADLINE: Duration = Duration::from_secs(30);
+use std::time::Duration;
 
 /// Configuration for a `ShardedQpPool`.
 ///
@@ -60,7 +54,7 @@ pub struct ShardedConfig {
     pub num_shards: usize,
     /// QP capabilities. Use `super::qp::DEFAULT_QP_CAP` for the typical
     /// gather workload; for sustained pipelining bump `max_send_wr` higher.
-    /// A gather larger than `max_send_wr` streams through in windows.
+    /// A gather larger than `max_send_wr` streams through it.
     pub qp_cap: IbvQpCap,
     /// Optional core IDs to pin each worker to. Length must equal
     /// `num_shards`, or be empty (no pinning). Cross-NUMA pinning hurts.
@@ -112,77 +106,63 @@ struct ShardHandle {
     dead: Arc<AtomicBool>,
 }
 
-/// Pool of N (QP, CQ, worker thread) shards.
-///
-/// Use `endpoints()` to pull each QP's endpoint for the control-plane
-/// exchange, then `connect_all()` once you have the matching remote
-/// endpoints. From then on `gather(reads)` round-robins across live shards.
-///
-/// Every QP holds its CQ, channel, and device, so dropping the pool (or a
-/// failed `new`) tears them down only after the workers holding them exit.
-pub struct ShardedQpPool {
-    /// QPs are kept here so `endpoints()` and `connect_all()` can see them
-    /// without going through the worker. Each QP is owned by exactly one
-    /// worker for posting.
-    qps: Vec<Arc<RdmaQp>>,
-    /// Worker handles. `Option` join handles so `Drop` can take and join.
-    handles: Vec<ShardHandle>,
-    /// Round-robin selector for `gather()`.
-    next_shard: AtomicUsize,
+/// N QPs with no peers yet. [`Self::endpoints`] goes to the peer through the
+/// control plane; [`Self::connect_all`] takes the matching remote endpoints
+/// and starts the workers.
+#[must_use]
+pub struct UnconnectedPool {
+    shards: Vec<(UnconnectedQp, CompletionChannel)>,
+    worker_cores: Vec<usize>,
+    spin_before_block: Option<Duration>,
+    nic_node: Option<u32>,
 }
 
-impl ShardedQpPool {
-    /// Build the pool: N CQs + N QPs + N worker threads, each pinned if
-    /// `worker_cores` is provided.
-    pub fn new(ctx: &RdmaContext, cfg: ShardedConfig) -> io::Result<Self> {
-        if cfg.num_shards == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "num_shards must be > 0",
-            ));
-        }
-        if !cfg.worker_cores.is_empty() && cfg.worker_cores.len() != cfg.num_shards {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "worker_cores must be empty or have length == num_shards",
-            ));
-        }
-        let cq_depth = required_cq_depth(&cfg.qp_cap);
+impl UnconnectedPool {
+    /// Local endpoints for the control-plane exchange. Pass each one to the
+    /// peer; the peer creates its own QPs and sends back their endpoints.
+    pub fn endpoints(&self, ctx: &RdmaContext) -> Vec<QpEndpoint> {
+        self.shards.iter().map(|(qp, _)| qp.endpoint(ctx)).collect()
+    }
 
+    /// Connect each local QP to its corresponding remote endpoint by index and
+    /// start its worker, pinned if `worker_cores` was given.
+    /// Slice length must equal `num_shards`.
+    pub fn connect_all(
+        self,
+        ctx: &RdmaContext,
+        remote_endpoints: &[QpEndpoint],
+    ) -> io::Result<ShardedQpPool> {
+        if remote_endpoints.len() != self.shards.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "remote_endpoints len {} != num_shards {}",
+                    remote_endpoints.len(),
+                    self.shards.len()
+                ),
+            ));
+        }
         // Built in place so a failure part-way drops through `Drop`, which
         // shuts down and joins every worker already spawned.
-        let mut pool = Self {
-            qps: Vec::with_capacity(cfg.num_shards),
-            handles: Vec::with_capacity(cfg.num_shards),
+        let mut pool = ShardedQpPool {
+            handles: Vec::with_capacity(self.shards.len()),
             next_shard: AtomicUsize::new(0),
         };
-
-        // Workers prefer the NIC's NUMA node for their allocations so
-        // per-shard scratch lands where the device DMAs. Preference, not
-        // bind: an overfull node spills instead of failing.
-        let nic_node = ctx.device_numa_node().and_then(|n| u32::try_from(n).ok());
-
-        for shard_idx in 0..cfg.num_shards {
-            // Every shard gets its own completion channel, so a blocking
-            // wait wakes only the shard whose completion arrived.
-            let channel = CompletionChannel::create(ctx)?;
-            let cq = channel.create_cq(ctx, cq_depth)?;
-            let qp = Arc::new(RdmaQp::create_with_cqs(ctx, &cfg.qp_cap, &cq, &cq)?);
-
+        let nic_node = self.nic_node;
+        for (shard_idx, ((qp, channel), remote)) in
+            self.shards.into_iter().zip(remote_endpoints).enumerate()
+        {
             // Bounded channel keeps backpressure visible to the caller —
             // an overloaded shard slows submitters before queue grows.
             let (work_tx, work_rx) = bounded::<WorkerMsg>(64);
             let dead = Arc::new(AtomicBool::new(false));
-
             let shard = Shard {
-                qp: Arc::clone(&qp),
-                cq,
+                qp: qp.connect(ctx, remote)?,
                 channel,
-                spin_budget: cfg.spin_before_block,
+                spin_budget: self.spin_before_block,
                 dead: Arc::clone(&dead),
-                generation: 0,
             };
-            let core_id = cfg.worker_cores.get(shard_idx).copied();
+            let core_id = self.worker_cores.get(shard_idx).copied();
 
             let join = thread::Builder::new()
                 .name(format!("aether-shard-{shard_idx}"))
@@ -197,44 +177,63 @@ impl ShardedQpPool {
                 })
                 .map_err(|e| io::Error::other(format!("spawn shard: {e}")))?;
 
-            pool.qps.push(qp);
             pool.handles.push(ShardHandle {
                 work_tx,
                 join: Some(join),
                 dead,
             });
         }
-
         Ok(pool)
     }
+}
 
-    /// Local endpoints for the control-plane exchange. Pass each one to the
-    /// peer; the peer creates its own pool and sends back its endpoints.
-    pub fn endpoints(&self, ctx: &RdmaContext) -> Vec<QpEndpoint> {
-        self.qps.iter().map(|qp| qp.endpoint(ctx)).collect()
-    }
+/// Pool of N connected (QP, CQ, worker thread) shards; `gather(reads)`
+/// round-robins across the live ones.
+///
+/// Each worker owns its QP, which holds its CQ, channel, and device, so they
+/// are torn down as the worker exits.
+pub struct ShardedQpPool {
+    /// Worker handles. `Option` join handles so `Drop` can take and join.
+    handles: Vec<ShardHandle>,
+    /// Round-robin selector for `gather()`.
+    next_shard: AtomicUsize,
+}
 
-    /// Connect each local QP to its corresponding remote endpoint by index.
-    /// Slice length must equal `num_shards`.
-    pub fn connect_all(
-        &self,
-        ctx: &RdmaContext,
-        remote_endpoints: &[QpEndpoint],
-    ) -> io::Result<()> {
-        if remote_endpoints.len() != self.qps.len() {
+impl ShardedQpPool {
+    /// Create N QPs, each on its own CQ and completion channel.
+    pub fn create(ctx: &RdmaContext, cfg: ShardedConfig) -> io::Result<UnconnectedPool> {
+        if cfg.num_shards == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!(
-                    "remote_endpoints len {} != num_shards {}",
-                    remote_endpoints.len(),
-                    self.qps.len()
-                ),
+                "num_shards must be > 0",
             ));
         }
-        for (qp, remote) in self.qps.iter().zip(remote_endpoints) {
-            qp.connect(ctx, remote)?;
+        if !cfg.worker_cores.is_empty() && cfg.worker_cores.len() != cfg.num_shards {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "worker_cores must be empty or have length == num_shards",
+            ));
         }
-        Ok(())
+        let cq_depth = required_cq_depth(&cfg.qp_cap);
+        let shards = (0..cfg.num_shards)
+            .map(|_| {
+                // Every shard gets its own completion channel, so a blocking
+                // wait wakes only the shard whose completion arrived.
+                let channel = CompletionChannel::create(ctx)?;
+                let cq = channel.create_cq(ctx, cq_depth)?;
+                let qp = RdmaQp::create_with_cqs(ctx, &cfg.qp_cap, &cq, &cq)?;
+                Ok((qp, channel))
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(UnconnectedPool {
+            shards,
+            worker_cores: cfg.worker_cores,
+            spin_before_block: cfg.spin_before_block,
+            // Workers prefer the NIC's NUMA node for their allocations so
+            // per-shard scratch lands where the device DMAs. Preference, not
+            // bind: an overfull node spills instead of failing.
+            nic_node: ctx.device_numa_node().and_then(|n| u32::try_from(n).ok()),
+        })
     }
 
     /// Submit a gather batch to the next live shard, round-robin, and block
@@ -285,8 +284,8 @@ impl ShardedQpPool {
 
 impl Drop for ShardedQpPool {
     fn drop(&mut self) {
-        // Tell every worker to exit its loop, then join, so no poll is in
-        // flight when the QPs, CQs, and channels release.
+        // Tell every worker to exit its loop, then join: each releases its QP,
+        // CQ, and channel on the way out.
         for handle in &self.handles {
             let _ = handle.work_tx.send(WorkerMsg::Shutdown);
         }
@@ -298,16 +297,12 @@ impl Drop for ShardedQpPool {
     }
 }
 
-/// One shard's worker state. The QP and CQ are exclusive to it.
+/// One shard's worker state.
 struct Shard {
-    qp: Arc<RdmaQp>,
-    cq: RegisteredCq,
+    qp: RdmaQp,
     channel: CompletionChannel,
     spin_budget: Option<Duration>,
     dead: Arc<AtomicBool>,
-    /// Tags each window's `wr_id`s so a completion is matched to the window
-    /// that posted it.
-    generation: u32,
 }
 
 impl Shard {
@@ -317,101 +312,50 @@ impl Shard {
                 WorkerMsg::Shutdown => return,
                 WorkerMsg::Job(j) => j,
             };
-            let result = if self.dead.load(Ordering::Acquire) {
-                Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "shard QP has failed",
-                ))
-            } else {
-                self.gather(&job.reads)
-            };
+            let result = self.gather(&job.reads);
+            // Before the reply, so a caller that sees the error routes its
+            // next gather elsewhere.
+            if self.qp.is_stopped() {
+                self.dead.store(true, Ordering::Release);
+            }
             let _ = job.reply.send(result);
         }
     }
 
-    /// Stream `reads` through the QP in send-queue-sized windows. On any
-    /// failure the QP is quiesced before the error returns, so the caller's
-    /// buffers are no longer targeted, and the shard is retired.
+    /// Carry out `reads`, spinning between completions until `spin_budget` is
+    /// spent and then blocking on the completion channel, so an idle shard
+    /// stops consuming its core. `spin_budget: None` keeps a pure busy-poll.
+    /// On an error the QP has been stopped: the caller's buffers are no longer
+    /// targeted.
     fn gather(&mut self, reads: &[RdmaRead]) -> io::Result<()> {
-        let window = self.qp.max_send_wr() as usize;
-        for chunk in reads.chunks(window) {
-            if let Err(e) = self.post_and_drain(chunk) {
-                self.qp.quiesce(&self.cq, QUIESCE_DEADLINE);
-                self.dead.store(true, Ordering::Release);
-                return Err(e);
-            }
-        }
-        Ok(())
-    }
-
-    /// Post one window (chained WRs, only the last signaled) and wait for
-    /// its signaled completion.
-    ///
-    /// The wait spins first, then — once `spin_budget` is spent — arms the
-    /// CQ and blocks on the completion channel, so an idle shard stops
-    /// consuming its core. `spin_budget: None` keeps a pure busy-poll.
-    fn post_and_drain(&mut self, reads: &[RdmaRead]) -> io::Result<()> {
-        if reads.is_empty() {
-            return Ok(());
-        }
-        self.generation = next_wr_generation(self.generation);
-        let base = u64::from(self.generation) << 32;
-        self.qp.post_reads_tagged(reads, reads.len(), base)?;
-        let signaled_wr_id = base + (reads.len() - 1) as u64;
-
-        let mut wcs = [IbvWc::default(); 32];
-        let started = Instant::now();
-        let deadline = started + POLL_DEADLINE;
+        let Self {
+            qp,
+            channel,
+            spin_budget,
+            ..
+        } = self;
+        let cq = qp.send_cq().clone();
         let mut armed = false;
-
-        loop {
-            let n = self.cq.poll(&mut wcs)?;
-            for wc in &wcs[..n] {
-                if wc.status != IBV_WC_SUCCESS {
-                    // The QP is in the error state now; the caller
-                    // quiesces it, which reaps the flushed remainder.
-                    return Err(io::Error::other(format!(
-                        "RDMA READ failed: status={}, vendor_err={}, wr_id={:#x}",
-                        wc.status, wc.vendor_err, wc.wr_id
-                    )));
-                }
-                if wc.wr_id == signaled_wr_id {
-                    return Ok(());
-                }
-            }
-            if n > 0 {
-                continue;
-            }
-            if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("RDMA READ completion timed out after {POLL_DEADLINE:?}"),
-                ));
-            }
-
-            match self.spin_budget {
+        qp.read_all(reads, |quiet| {
+            match spin_budget {
                 None => std::hint::spin_loop(),
-                Some(budget) if started.elapsed() < budget && !armed => std::hint::spin_loop(),
+                Some(budget) if quiet < *budget && !armed => std::hint::spin_loop(),
+                Some(_) if !armed => {
+                    // Arming covers only completions that arrive from here on;
+                    // the poll between this and the wait finds any that landed
+                    // before it.
+                    channel.arm(&cq, false)?;
+                    armed = true;
+                }
                 Some(_) => {
-                    if !armed {
-                        // Arm before the next poll, never after: arming only
-                        // covers completions that arrive from here on, so a
-                        // completion landing between the last poll and the arm
-                        // would otherwise be missed and the wait would hang.
-                        self.channel.arm(&self.cq, false)?;
-                        armed = true;
-                        // Re-poll immediately — the arm closes the race by
-                        // making this poll authoritative for everything before
-                        // it, and the block below only for what comes after.
-                        continue;
-                    }
-                    // A timeout is not an error: loop back and re-poll. The
-                    // NIC may have raced the block, and a spurious wakeup or a
-                    // quiet period both just mean "look again".
-                    self.channel.wait(Some(Duration::from_millis(100)))?;
+                    // A timeout is not an error: poll again either way. The NIC
+                    // may have raced the block, and a spurious wakeup or a quiet
+                    // period both just mean "look again".
+                    channel.wait(Some(Duration::from_millis(100)))?;
                     armed = false;
                 }
             }
-        }
+            Ok(())
+        })
     }
 }

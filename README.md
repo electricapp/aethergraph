@@ -31,9 +31,10 @@ from aethergraph.pytorch import NeighborLoader
 
 # Static graph (CSR, mmap'd from NVMe)
 graph = Graph.load("graph.bin")
-graph.load_features("features.bin")
 
-loader = NeighborLoader(graph, num_neighbors=[15, 10], batch_size=128)
+loader = NeighborLoader(
+    graph, num_neighbors=[15, 10], batch_size=128, feature_path="features.bin"
+)
 for batch in loader:
     out = model(batch.x, batch.edge_index)
 ```
@@ -54,17 +55,19 @@ from aethergraph.pytorch import HeteroNeighborLoader
 # Heterogeneous graph (Reddit: users, posts, comments, subreddits)
 loader = HeteroNeighborLoader(
     hetero_graph,
+    # Nodes expand along the relations pointing into their type, so user
+    # seeds need reverse edges.
     num_neighbors={
-        ("user", "votes", "post"): [15, 10],
-        ("user", "writes", "comment"): [10, 5],
-        ("post", "belongs_to", "subreddit"): [3, 2],
+        ("post", "rev_votes", "user"): [15, 10],
+        ("comment", "rev_writes", "user"): [10, 5],
+        ("user", "votes", "post"): [10, 5],
     },
     input_nodes=("user", train_user_ids),
     batch_size=128,
 )
 for batch in loader:  # yields PyG HeteroData
     user_x = batch["user"].x
-    edge_index = batch["user", "votes", "post"].edge_index
+    edge_index = batch["post", "rev_votes", "user"].edge_index
 ```
 
 ## Why AetherGraph?
@@ -95,12 +98,12 @@ commodity hardware.
   graphs
 - **io_uring (Linux)**: Batched async NVMe reads, ~10us per random access. Each
   ring is owned by one thread and set up with `DEFER_TASKRUN`, registered files
-  and registered buffers, so a read is submitted and reaped without a syscall
+  and registered buffers, so one syscall submits and reaps up to 1024 reads
 - **NVMe passthrough**: `IORING_OP_URING_CMD` against `/dev/ng*` maps feature
-  rows to LBAs and skips the block layer, falling back to the O_DIRECT gather
-  when a row is not stably mapped
-- **Compressed at rest**: Elias-Fano offsets plus StreamVByte edges typically
-  cut a graph file 2-4x, and it loads through the same `Graph.load`
+  rows to LBAs and skips the block layer on ext4 and XFS, falling back to the
+  O_DIRECT gather when a row is not stably mapped
+- **Compressed at rest**: Elias-Fano offsets plus StreamVByte edges shrink a
+  graph on disk, and it loads through the same `Graph.load`
 - **Half-precision features**: f16 and bf16 payloads halve the feature file and
   upcast on the way out through AVX-512 / F16C / NEON / AVX2 kernels
 - **Out-of-core and shared features**: a userfaultfd pager bounds resident pages
@@ -161,7 +164,7 @@ NeighborLoader.
 ```python
 loader = HeteroNeighborLoader(
     hetero_graph,
-    num_neighbors={("user", "votes", "post"): [15, 10], ...},
+    num_neighbors={("post", "rev_votes", "user"): [15, 10], ...},
     input_nodes=("user", train_ids),
     batch_size=128,
 )
@@ -202,6 +205,7 @@ FeatureTable                      │
 loader = NeighborLoader(
     graph, num_neighbors=[15, 10], batch_size=128,
     feature_source="rdma://10.0.0.1:9999",
+    gid_index=3,  # the NIC's routable RoCE v2 GID, from `show_gids`
 )
 for batch in loader:
     batch.x  # CUDA tensor, arrived via GPUDirect RDMA in <5us
@@ -245,9 +249,11 @@ Four independent levers for fitting a graph and its features on the hardware you
 have. They compose: a compressed graph with bf16 features served out of a shared
 region is the usual multi-worker setup.
 
-**Compressed graph files.** Elias-Fano offsets and StreamVByte edges, typically
-2-4x smaller at rest. `load` detects the format, so nothing at the call site
-changes.
+**Compressed graph files.** Elias-Fano offsets and StreamVByte edges. Edges are
+stored as differences, so one costs by its distance from the one before it. On
+random and community graphs of up to 500K nodes that is 1.4 to 2.9 bytes when
+neighbor lists are ascending and 2.3 to 3.1 when they are not, against 4
+uncompressed. `load` detects the format, so nothing at the call site changes.
 
 ```python
 graph.save("graph.bin", compressed=True)
@@ -314,7 +320,7 @@ kernel or hardware does not.
 
 | Feature         | Crate            | Effect                                          |
 | --------------- | ---------------- | ----------------------------------------------- |
-| `io-uring`      | aethergraph-core | Async NVMe reads (Linux)                        |
+| `io-uring`      | aethergraph-core | No effect: io_uring reads always build on Linux |
 | `nvme-passthru` | aethergraph-core | Block-layer-bypassing gather over `/dev/ng*`    |
 | `zstd-tier`     | aethergraph-core | Compressed resident cold feature tier           |
 | `uffd`          | aethergraph-core | userfaultfd out-of-core pager                   |
@@ -322,7 +328,7 @@ kernel or hardware does not.
 | `perf`          | aethergraph-core | `perf_event_open` self-profiling counters       |
 | `numa`          | aethergraph-core | Graph interleaving and sampler-pool pinning     |
 | `gds`           | aethergraph-core | GPUDirect Storage (cuFile) feature reads        |
-| `parquet`       | aethergraph-core | Parquet edge/feature import                     |
+| `parquet`       | aethergraph-core | Parquet edge import (Rust API)                  |
 | `rdma`          | aether-stream    | RDMA feature transport (InfiniBand or RoCE)     |
 | `gpudirect`     | aether-stream    | NIC-to-VRAM delivery, DLPack handoff to PyTorch |
 | `xdp_bpf`       | aether-stream    | AF_XDP kernel-bypass ingestion                  |
@@ -353,7 +359,7 @@ from aethergraph.ray import create_sampling_dataset, collate_to_pyg
 
 ray.init()
 dataset = create_sampling_dataset(graph_path="graph.bin", num_neighbors=[25, 10], batch_size=1024)
-for batch in dataset.iter_batches(batch_format="pyarrow"):
+for batch in dataset.iter_batches(batch_size=1):  # one row is one PyG batch
     data = collate_to_pyg(batch)
     out = model(data.x, data.edge_index)
 ```
@@ -367,8 +373,8 @@ from aethergraph import Graph
 
 graph = Graph.load("graph.bin")            # mmap, instant startup
 graph = Graph.from_edges(num_nodes, src, dst)
+graph = Graph.from_edges(num_nodes, src, dst, weights, timestamps=times)  # in input order
 graph.save("graph.bin")                    # add compressed=True for the succinct format
-graph.load_features("features.bin")
 graph.num_nodes  # int
 graph.num_edges  # int
 graph.degrees()                            # every node's degree
@@ -392,6 +398,8 @@ graph.insert_edges(src_array, dst_array)   # batch insert from numpy
 graph.neighbors(node)                      # sorted numpy array
 graph.degree(node)                         # O(1)
 graph.has_edge(src, dst)                   # O(log degree)
+
+graph.compact(arena_mb=16384)              # repack, or grow a full arena
 
 snap = graph.acquire()                     # pin the latest committed snapshot
 snap.neighbors(node)                       # immutable while inserts continue
@@ -418,9 +426,13 @@ for batch in loader:
     batch.batch_size         # number of seed nodes
     batch.input_id           # each seed's position in input_nodes (PyG)
     batch.seed_index         # each seed's local index into n_id
-    batch.num_sampled_nodes  # nodes per hop [num_hops]
+    batch.num_sampled_nodes  # seeds, then nodes per hop [num_hops + 1]
     batch.num_sampled_edges  # edges per hop [num_hops]
 ```
+
+Pass `temporal_strategy="last"` or `"uniform"` to draw only edges older than a
+seed, with one bound per input node in `input_time`; `batch.seed_time` holds
+them.
 
 ### HeteroNeighborLoader (Heterogeneous)
 
@@ -430,8 +442,8 @@ from aethergraph.pytorch import HeteroNeighborLoader
 loader = HeteroNeighborLoader(
     hetero_graph,
     num_neighbors={
-        ("user", "votes", "post"): [15, 10],
-        ("user", "writes", "comment"): [10, 5],
+        ("post", "rev_votes", "user"): [15, 10],
+        ("user", "votes", "post"): [10, 5],
     },
     input_nodes=("user", train_user_ids),
     batch_size=128,
@@ -439,7 +451,8 @@ loader = HeteroNeighborLoader(
 
 for batch in loader:  # yields PyG HeteroData
     batch["user"].x
-    batch["user", "votes", "post"].edge_index
+    batch["post", "rev_votes", "user"].edge_index
+    batch["post", "rev_votes", "user"].e_id
 ```
 
 ### Features
@@ -470,7 +483,7 @@ than raising, and `active` reports what was granted.
 ```python
 from aethergraph import PerfCounters
 
-with PerfCounters(["cycles", "LLC-misses", "dTLB-misses"]) as pc:
+with PerfCounters(["cycles", "llc_misses", "dtlb_misses"]) as pc:
     for batch in loader:
         train_step(batch)
 print(pc.readings())
@@ -488,10 +501,33 @@ pipeline.
 - `batch_size`, `shuffle`, `replace`, `transform`
 - `pin_memory`, `prefetch_factor`
 - Weighted sampling (`weighted=True`, uses edge weights)
-- Temporal sampling (`input_time`, `temporal_strategy="uniform"|"last"`)
+- Temporal sampling (`input_time`, `temporal_strategy="uniform"|"last"`),
+  homogeneous only
 - Disjoint subgraphs (`disjoint=True`, per-seed isolation with `batch` vector)
 - Custom samplers (`neighbor_sampler=callable` to bypass Rust backend)
 - Yields standard PyG `Data` / `HeteroData` objects
+
+**Different from PyG:**
+
+- `Graph.from_edges(n, src, dst)` lists what each `src` aggregates from: seed
+  `u` expands to the `dst` of its edges. PyG expands `dst` to `src`, and so does
+  `HeteroGraph`. For a directed PyG `edge_index`, pass
+  `(edge_index[1], edge_index[0])`; for an undirected graph the two agree.
+- `e_id` is an edge's position in the graph, which regroups edges by source, not
+  its index in the arrays you passed. `Graph.from_edges_with_order` also returns
+  the mapping:
+
+  ```python
+  graph, order = Graph.from_edges_with_order(n, src, dst)
+  batch_attr = edge_attr[order[batch.e_id]]
+  ```
+
+  Weights and timestamps passed to `from_edges` move with their edges. In a
+  hetero batch, `order` is `np.argsort(dst, kind="stable")` of the edge type.
+
+- A time bound is exclusive, and each hop is bounded by the time of the edge
+  that reached it. PyG includes edges at the seed's time and applies that one
+  bound to every hop.
 
 **Unique to AetherGraph:**
 

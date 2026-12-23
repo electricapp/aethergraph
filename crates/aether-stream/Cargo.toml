@@ -21,9 +21,7 @@ gpudirect = ["rdma", "cuda", "dep:cudarc"]
 # GDRCopy BAR1 small-write path. Links NVIDIA's libgdrapi (needs the
 # gdrdrv kernel module at runtime); build with `gpudirect gdrcopy`.
 gdrcopy = ["gpudirect"]
-# EFA SRD path — skeleton only; see crates/aether-stream/src/rdma/srd.rs for
-# the work needed before this is functional. Building with this feature today
-# only exposes the type stubs; no link to libefa yet.
+# SRD transport for AWS EFA (`rdma::srd`). Links libefa.
 efa = ["rdma"]
 # Load + attach an XDP redirect program so AF_XDP `bind` works on veth.
 # Needed for the T1.8 end-to-end UDP → FeatureTable test. The BPF program
@@ -65,4 +63,4 @@ crossbeam-channel = "0.5"
 serde             = { version = "1", features = ["derive"] }
 serde_json        = "1"
 cudarc            = { version = "0.19", features = ["cuda-12050"], optional = true }
-aya               = { version = "0.14", optional = true }
+aya               = { version = "0.16", optional = true }

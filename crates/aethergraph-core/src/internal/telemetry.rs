@@ -5,7 +5,7 @@
 
 use crate::features::PaddedAtomicU64;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Telemetry collector for graph sampling operations.
 ///
@@ -16,7 +16,7 @@ pub struct SamplingTelemetry {
     /// Total sampling operations
     pub total_samples: AtomicU64,
 
-    /// Number of hub nodes encountered (degree > max_degree).
+    /// Rows longer than `max_degree` that a draw capped.
     ///
     /// Bumped from every sampling thread via `record_hub_node`, so it gets
     /// its own cache line to avoid false sharing with the counters around it.
@@ -116,29 +116,6 @@ impl std::fmt::Display for TelemetrySummary {
             self.total_nodes_sampled,
             self.total_edges_sampled,
         )
-    }
-}
-
-/// RAII guard for measuring operation latency
-pub struct SamplingTimer {
-    start: Instant,
-}
-
-impl SamplingTimer {
-    pub fn new() -> Self {
-        Self {
-            start: Instant::now(),
-        }
-    }
-
-    pub fn elapsed(&self) -> Duration {
-        self.start.elapsed()
-    }
-}
-
-impl Default for SamplingTimer {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

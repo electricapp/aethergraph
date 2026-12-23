@@ -46,9 +46,14 @@ skip-tree = []
 version = 2
 yanked = "deny"
 # Track open advisories here with a reason + revisit date. Every entry MUST
-# have a comment explaining why the advisory is accepted. Empty by default so
-# any new RUSTSEC advisory becomes a hard fail in CI.
-ignore = []
+# have a comment explaining why the advisory is accepted, so any new RUSTSEC
+# advisory is a hard fail in CI. Mirror entries in ci.yml and supply-chain.yml.
+ignore = [
+    # Unmaintained, no known defect. Comes from arrow-array, which only the
+    # optional `parquet` feature uses; cargo-audit reads the whole lockfile.
+    # Revisit 2027-03: drop once arrow-array replaces chrono.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is a mandatory arrow-array dependency" },
+]
 
 [sources]
 unknown-registry = "deny"

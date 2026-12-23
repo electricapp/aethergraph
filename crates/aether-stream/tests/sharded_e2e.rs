@@ -6,6 +6,7 @@
 use aether_stream::feature_table::FeatureTable;
 use aether_stream::rdma::context::RdmaContext;
 use aether_stream::rdma::ffi::*;
+use aether_stream::rdma::layout::{RowState, SlotGeometry};
 use aether_stream::rdma::qp::{DEFAULT_QP_CAP, RdmaQp, RdmaRead};
 use aether_stream::rdma::sharded::{ShardedConfig, ShardedQpPool};
 use std::sync::Arc;
@@ -67,33 +68,35 @@ fn sharded_concurrent_gather_correctness() {
     let server_rkey = server_mr.rkey();
 
     // Server: NUM_SHARDS standalone QPs (one per client shard).
-    let server_qps: Vec<RdmaQp> = (0..NUM_SHARDS)
+    let server_qps: Vec<_> = (0..NUM_SHARDS)
         .map(|_| RdmaQp::create(&server_ctx, &DEFAULT_QP_CAP).expect("server qp"))
         .collect();
 
     // ---- Client side ----------------------------------------------------
     let client_ctx = Arc::new(RdmaContext::open(1024, ROCE_V2_GID_INDEX).expect("client open"));
-    let pool = Arc::new(
-        ShardedQpPool::new(
-            &client_ctx,
-            ShardedConfig {
-                num_shards: NUM_SHARDS,
-                qp_cap: DEFAULT_QP_CAP,
-                worker_cores: vec![],
-                ..Default::default()
-            },
-        )
-        .expect("pool"),
-    );
+    let pool = ShardedQpPool::create(
+        &client_ctx,
+        ShardedConfig {
+            num_shards: NUM_SHARDS,
+            qp_cap: DEFAULT_QP_CAP,
+            worker_cores: vec![],
+            ..Default::default()
+        },
+    )
+    .expect("pool");
 
     // Endpoint exchange: pair client shard i with server QP i.
     let client_eps = pool.endpoints(&client_ctx);
     let server_eps: Vec<_> = server_qps.iter().map(|q| q.endpoint(&server_ctx)).collect();
-    for (sqp, cep) in server_qps.iter().zip(&client_eps) {
-        sqp.connect(&server_ctx, cep).expect("server connect");
-    }
-    pool.connect_all(&client_ctx, &server_eps)
-        .expect("client connect_all");
+    let _server_qps: Vec<RdmaQp> = server_qps
+        .into_iter()
+        .zip(&client_eps)
+        .map(|(qp, peer)| qp.connect(&server_ctx, peer).expect("server connect"))
+        .collect();
+    let pool = Arc::new(
+        pool.connect_all(&client_ctx, &server_eps)
+            .expect("client connect_all"),
+    );
 
     struct ThreadState {
         buf: Vec<u8>,
@@ -119,12 +122,15 @@ fn sharded_concurrent_gather_correctness() {
             let buf_len = buf.len();
             // SAFETY: `buf` moves into `ThreadState` alongside `mr` below, so
             // the registered range outlives the MR; gathers drain before drop.
-            let mr = unsafe {
-                client_ctx_for_thread.reg_mr(buf_ptr, buf_len, IBV_ACCESS_LOCAL_WRITE)
-            }
-            .expect("client mr");
+            let mr =
+                unsafe { client_ctx_for_thread.reg_mr(buf_ptr, buf_len, IBV_ACCESS_LOCAL_WRITE) }
+                    .expect("client mr");
             let mr_lkey = mr.lkey();
-            let mut state = ThreadState { buf, mr_lkey, _mr: mr };
+            let mut state = ThreadState {
+                buf,
+                mr_lkey,
+                _mr: mr,
+            };
             let mut rng: u64 = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul((tidx as u64) + 1);
             let mut errors = Vec::new();
             for iter in 0..ITERS_PER_THREAD {
@@ -157,22 +163,20 @@ fn sharded_concurrent_gather_correctness() {
                 for (i, &node) in nodes.iter().enumerate() {
                     let slot = &state.buf[i * schema.slot_size..(i + 1) * schema.slot_size];
                     let head = u64::from_le_bytes(slot[0..8].try_into().unwrap());
-                    let tail = u64::from_le_bytes(
-                        slot[schema.tail_offset_in_slot..schema.tail_offset_in_slot + 8]
-                            .try_into()
-                            .unwrap(),
-                    );
-                    if head != tail || head == 0 {
+                    let state = SlotGeometry::from_schema(&schema).unwrap().classify(slot);
+                    if state != RowState::Stable {
                         errors.push(format!(
-                            "thread {tidx} iter {iter} slot {i} node {node}: torn (h={head} t={tail})"
+                            "thread {tidx} iter {iter} slot {i} node {node}: {state:?} (h={head})"
                         ));
                         continue;
                     }
                     let feat_bytes = &slot[schema.feature_offset_in_slot
                         ..schema.feature_offset_in_slot + FEATURE_DIM * 4];
                     let got: Vec<f32> = feat_bytes
-                        .chunks_exact(4)
-                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c))
                         .collect();
                     if got != expected[node] {
                         errors.push(format!(
@@ -230,12 +234,12 @@ fn sharded_4shard_sequential_gather() {
     .unwrap();
     let server_rkey = server_mr.rkey();
 
-    let server_qps: Vec<RdmaQp> = (0..NUM_SHARDS)
+    let server_qps: Vec<_> = (0..NUM_SHARDS)
         .map(|_| RdmaQp::create(&server_ctx, &DEFAULT_QP_CAP).unwrap())
         .collect();
 
     let client_ctx = RdmaContext::open(64, ROCE_V2_GID_INDEX).unwrap();
-    let pool = ShardedQpPool::new(
+    let pool = ShardedQpPool::create(
         &client_ctx,
         ShardedConfig {
             num_shards: NUM_SHARDS,
@@ -247,11 +251,15 @@ fn sharded_4shard_sequential_gather() {
     .unwrap();
 
     let client_eps = pool.endpoints(&client_ctx);
-    for (sqp, cep) in server_qps.iter().zip(&client_eps) {
-        sqp.connect(&server_ctx, cep).unwrap();
-    }
     let server_eps: Vec<_> = server_qps.iter().map(|q| q.endpoint(&server_ctx)).collect();
-    pool.connect_all(&client_ctx, &server_eps).unwrap();
+    let _server_qps: Vec<RdmaQp> = server_qps
+        .into_iter()
+        .zip(&client_eps)
+        .map(|(qp, peer)| qp.connect(&server_ctx, peer).expect("server connect"))
+        .collect();
+    let pool = pool
+        .connect_all(&client_ctx, &server_eps)
+        .expect("client connect_all");
 
     let mut buf = vec![0u8; schema.slot_size];
     let buf_ptr = buf.as_mut_ptr();
@@ -273,12 +281,8 @@ fn sharded_4shard_sequential_gather() {
         pool.gather(vec![read])
             .unwrap_or_else(|e| panic!("round {round}: {e}"));
         let head = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-        let tail = u64::from_le_bytes(
-            buf[schema.tail_offset_in_slot..schema.tail_offset_in_slot + 8]
-                .try_into()
-                .unwrap(),
-        );
-        assert_eq!(head, tail, "round {round}: torn (h={head} t={tail})");
+        let state = SlotGeometry::from_schema(&schema).unwrap().classify(&buf);
+        assert_eq!(state, RowState::Stable, "round {round}");
         assert_eq!(head, 2, "round {round}: head should be 2");
     }
 }
@@ -308,7 +312,7 @@ fn sharded_single_shard_single_gather() {
     let server_qp = RdmaQp::create(&server_ctx, &DEFAULT_QP_CAP).unwrap();
 
     let client_ctx = RdmaContext::open(64, ROCE_V2_GID_INDEX).unwrap();
-    let pool = ShardedQpPool::new(
+    let pool = ShardedQpPool::create(
         &client_ctx,
         ShardedConfig {
             num_shards: 1,
@@ -320,8 +324,9 @@ fn sharded_single_shard_single_gather() {
     .unwrap();
 
     let client_eps = pool.endpoints(&client_ctx);
-    server_qp.connect(&server_ctx, &client_eps[0]).unwrap();
-    pool.connect_all(&client_ctx, &[server_qp.endpoint(&server_ctx)])
+    let server_qp = server_qp.connect(&server_ctx, &client_eps[0]).unwrap();
+    let pool = pool
+        .connect_all(&client_ctx, &[server_qp.endpoint(&server_ctx)])
         .unwrap();
 
     let mut buf = vec![0u8; schema.slot_size];
@@ -342,16 +347,14 @@ fn sharded_single_shard_single_gather() {
     pool.gather(vec![read]).expect("gather");
 
     let head = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-    let tail = u64::from_le_bytes(
-        buf[schema.tail_offset_in_slot..schema.tail_offset_in_slot + 8]
-            .try_into()
-            .unwrap(),
-    );
-    assert_eq!(head, tail, "torn (h={head} t={tail})");
+    let state = SlotGeometry::from_schema(&schema).unwrap().classify(&buf);
+    assert_eq!(state, RowState::Stable);
     assert_eq!(head, 2);
     let got: Vec<f32> = buf[schema.feature_offset_in_slot..schema.feature_offset_in_slot + 8 * 4]
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect();
     assert_eq!(got, feats);
 }
@@ -380,22 +383,22 @@ fn sharded_two_threads_minimal() {
     let server_qp = RdmaQp::create(&server_ctx, &DEFAULT_QP_CAP).unwrap();
 
     let client_ctx = Arc::new(RdmaContext::open(64, ROCE_V2_GID_INDEX).unwrap());
-    let pool = Arc::new(
-        ShardedQpPool::new(
-            &client_ctx,
-            ShardedConfig {
-                num_shards: 1,
-                qp_cap: DEFAULT_QP_CAP,
-                worker_cores: vec![],
-                ..Default::default()
-            },
-        )
-        .unwrap(),
-    );
+    let pool = ShardedQpPool::create(
+        &client_ctx,
+        ShardedConfig {
+            num_shards: 1,
+            qp_cap: DEFAULT_QP_CAP,
+            worker_cores: vec![],
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let cep = pool.endpoints(&client_ctx).remove(0);
-    server_qp.connect(&server_ctx, &cep).unwrap();
-    pool.connect_all(&client_ctx, &[server_qp.endpoint(&server_ctx)])
-        .unwrap();
+    let server_qp = server_qp.connect(&server_ctx, &cep).unwrap();
+    let pool = Arc::new(
+        pool.connect_all(&client_ctx, &[server_qp.endpoint(&server_ctx)])
+            .unwrap(),
+    );
 
     let server_base = table.base_addr();
     let mut handles = Vec::new();
@@ -435,21 +438,27 @@ fn sharded_two_threads_minimal() {
 #[test]
 fn sharded_pool_drops_cleanly() {
     skip_if_no_rdma!();
-    // Just create + drop. Verifies workers exit on Shutdown without leaking
-    // file descriptors or panicking on context teardown.
+    // Just create + drop, before and after the workers start. Verifies they
+    // exit on Shutdown without leaking file descriptors or panicking on
+    // context teardown.
     let ctx = RdmaContext::open(64, ROCE_V2_GID_INDEX).expect("open");
-    let pool = ShardedQpPool::new(
-        &ctx,
-        ShardedConfig {
+    let create = || {
+        let cfg = ShardedConfig {
             num_shards: 2,
-            qp_cap: DEFAULT_QP_CAP,
-            worker_cores: vec![],
             ..Default::default()
-        },
-    )
-    .expect("pool");
+        };
+        ShardedQpPool::create(&ctx, cfg).expect("pool")
+    };
+    drop(create());
+
+    let (pool, peers) = (create(), create());
+    let (pool_eps, peer_eps) = (pool.endpoints(&ctx), peers.endpoints(&ctx));
+    let pool = pool.connect_all(&ctx, &peer_eps).expect("connect");
+    let peers = peers.connect_all(&ctx, &pool_eps).expect("connect peers");
     assert_eq!(pool.num_shards(), 2);
+    assert_eq!(pool.live_shards(), 2);
     drop(pool);
+    drop(peers);
     drop(ctx);
 }
 
@@ -489,12 +498,12 @@ fn sharded_gather_blocks_on_completion_channel() {
     .expect("server reg_mr");
     let server_rkey = server_mr.rkey();
 
-    let server_qps: Vec<RdmaQp> = (0..NUM_SHARDS)
+    let server_qps: Vec<_> = (0..NUM_SHARDS)
         .map(|_| RdmaQp::create(&server_ctx, &DEFAULT_QP_CAP).expect("server qp"))
         .collect();
 
     let client_ctx = RdmaContext::open(256, ROCE_V2_GID_INDEX).expect("client open");
-    let pool = ShardedQpPool::new(
+    let pool = ShardedQpPool::create(
         &client_ctx,
         ShardedConfig {
             num_shards: NUM_SHARDS,
@@ -507,11 +516,15 @@ fn sharded_gather_blocks_on_completion_channel() {
 
     let client_eps = pool.endpoints(&client_ctx);
     let server_eps: Vec<_> = server_qps.iter().map(|q| q.endpoint(&server_ctx)).collect();
-    for (sqp, cep) in server_qps.iter().zip(&client_eps) {
-        sqp.connect(&server_ctx, cep).expect("server connect");
-    }
-    pool.connect_all(&client_ctx, &server_eps)
-        .expect("client connect_all");
+    let _server_qps: Vec<RdmaQp> = server_qps
+        .into_iter()
+        .zip(&client_eps)
+        .map(|(qp, peer)| qp.connect(&server_ctx, peer).expect("server connect"))
+        .collect();
+    let pool = Arc::new(
+        pool.connect_all(&client_ctx, &server_eps)
+            .expect("client connect_all"),
+    );
 
     let slot_size = schema.slot_size;
     let mut buf = vec![0u8; slot_size];
@@ -532,8 +545,10 @@ fn sharded_gather_blocks_on_completion_channel() {
         let feat_bytes =
             &buf[schema.feature_offset_in_slot..schema.feature_offset_in_slot + FEATURE_DIM * 4];
         let got: Vec<f32> = feat_bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         assert_eq!(got, expected[node], "node {node} through the blocking path");
     }

@@ -18,6 +18,8 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaStream, sys};
 
+use super::driver::{bind, check};
+
 /// Unit prefetch spans round out to: the GPU's big-page size, the smallest
 /// unit the UVM driver migrates as one piece on the device side.
 const PREFETCH_GRANULE: usize = 64 * 1024;
@@ -33,12 +35,6 @@ pub struct ManagedFeatures {
     row_bytes: usize,
     device: sys::CUdevice,
 }
-
-// SAFETY: the managed allocation is owned for the struct's lifetime and
-// the CUDA context is thread-safe after creation.
-unsafe impl Send for ManagedFeatures {}
-// SAFETY: see the Send impl above.
-unsafe impl Sync for ManagedFeatures {}
 
 impl ManagedFeatures {
     /// Allocate a managed matrix of `num_rows * row_bytes` bytes and advise
@@ -64,7 +60,7 @@ impl ManagedFeatures {
         // stream on any device.
         // SAFETY: `ptr` is a valid out-pointer; `len` is non-zero.
         let res = unsafe { sys::cuMemAllocManaged(&mut ptr, len, 1) };
-        cuda_ok(res, "cuMemAllocManaged")?;
+        check(res, "cuMemAllocManaged")?;
 
         let this = Self {
             ctx: ctx.clone(),
@@ -99,6 +95,11 @@ impl ManagedFeatures {
     /// Bytes per row.
     pub fn row_bytes(&self) -> usize {
         self.row_bytes
+    }
+
+    /// Rows in the matrix.
+    pub fn num_rows(&self) -> usize {
+        self.len / self.row_bytes
     }
 
     /// Prefetch the pages backing `rows` onto the device on `stream`, so
@@ -150,7 +151,7 @@ impl ManagedFeatures {
         let res = unsafe {
             sys::cuMemPrefetchAsync(self.ptr + start as u64, len, self.device, cu_stream)
         };
-        cuda_ok(res, "cuMemPrefetchAsync")
+        check(res, "cuMemPrefetchAsync")
     }
 
     fn advise(&self, advice: sys::CUmem_advise, device: sys::CUdevice) -> io::Result<()> {
@@ -158,7 +159,7 @@ impl ManagedFeatures {
         // SAFETY: the range is the full managed allocation; `advice` and
         // `device` are valid enum / device values.
         let res = unsafe { sys::cuMemAdvise(self.ptr, self.len, advice, device) };
-        cuda_ok(res, "cuMemAdvise")
+        check(res, "cuMemAdvise")
     }
 }
 
@@ -173,20 +174,5 @@ impl Drop for ManagedFeatures {
         if res != sys::CUresult::CUDA_SUCCESS {
             tracing::warn!(?res, "cuMemFree on managed features failed");
         }
-    }
-}
-
-/// Make `ctx` current on the calling thread. Raw driver calls act on the
-/// current context, and a call from Python can arrive on any thread.
-fn bind(ctx: &CudaContext) -> io::Result<()> {
-    ctx.bind_to_thread()
-        .map_err(|e| io::Error::other(format!("cuCtxSetCurrent failed: {e:?}")))
-}
-
-fn cuda_ok(res: sys::CUresult, what: &str) -> io::Result<()> {
-    if res == sys::CUresult::CUDA_SUCCESS {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!("{what} failed: {res:?}")))
     }
 }

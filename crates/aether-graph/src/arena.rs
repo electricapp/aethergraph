@@ -8,46 +8,47 @@
 //! addresses far more than 2^31 bytes: capacity is bounded by the
 //! interior-slot index range at 32 GiB.
 //!
-//! Retired slots are recycled: each staged batch is stamped with the
-//! reader-gate phase it must outwait and its guard's commit epoch, and is
-//! freed once the gate reaches that phase and no pinned
-//! [`Snapshot`](crate::Snapshot) older than it remains. Free lists are
-//! intrusive (link in the freed slot) and allocation pops them before
-//! bumping, so steady-state ingest reuses garbage instead of growing until
-//! [`compact`](crate::DynamicGraph::compact).
+//! [`Arena`] is the shared half: readers dereference slots through it.
+//! [`Recycler`] is the writer's half, reachable only through the graph's
+//! writer lock, so holding `&mut Recycler` is the proof of being the one
+//! writer. It works in three steps:
 //!
-//! Mutation goes through [`ArenaWriter`], obtained once from
-//! [`Arena::writer`] — the one `unsafe` point proving the single-writer
-//! invariant. Concurrent reads are sound while holding a [`ReadGuard`] or
-//! reading via a pinned [`Snapshot`](crate::Snapshot).
+//! 1. [`reserve`](Recycler::reserve) sets aside every slot an update needs,
+//!    or refuses and takes none. Building from a [`Reservation`] cannot fail.
+//! 2. The update notes the slots it replaces in the reservation, and
+//!    [`publish`](Reservation::publish) stores the new root. Until then the
+//!    reservation borrows the recycler, so a slot that is still published
+//!    cannot be retired; dropping the reservation forgets the notes.
+//! 3. Retired slots return to the free lists once no gated reader and no
+//!    held [`Snapshot`](crate::Snapshot) can reach them. Free lists are
+//!    intrusive (link in the freed slot) and are used before bumping, so
+//!    steady-state ingest reuses garbage instead of growing.
 
 use crate::chunk::Chunk;
-use crate::ctree::Interior;
+use crate::ctree::{Mode, Plan};
+use crate::gate::{Phase, ReadGate, ReadGuard};
+use crate::latest::Held;
+use crate::node::{
+    CHUNK_SLOT, ChunkIdx, INTERIOR_SLOT, Interior, InteriorIdx, Root, RootSlot, Slots,
+};
 use crate::pad::CachePadded;
+use crate::snapshot::Commit;
+use aether_epoch::Epoch;
 use std::alloc::Layout;
-use std::cell::{Cell, UnsafeCell};
 use std::collections::VecDeque;
-use std::marker::PhantomData;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Bytes per chunk slot (low region). Matches `Chunk`'s size/alignment.
-pub const CHUNK_SLOT: usize = 64;
-/// Bytes per interior-node slot (high region). Matches `Interior`'s size.
-pub const INTERIOR_SLOT: usize = 16;
-
-/// Free-list terminator / "no slot" sentinel inside the recycler.
-const NO_SLOT: u32 = u32::MAX;
-
-/// Reader-gate stripes. Sixteen padded stripes keep concurrent readers
-/// from serializing on one cache line while staying cheap to scan.
+/// Reader-gate stripes.
 const GATE_STRIPES: usize = 16;
 
-/// Retire-log capacity per class before the writer should flush. Also the
-/// pooled batches' capacity, so a watermark flush in the unpinned steady
-/// state never grows a vector.
-pub(crate) const RETIRE_LOG_CAP: usize = 4096;
+/// Retired slots per class before the log is flushed. Also the pooled
+/// batches' capacity, so a watermark flush in the unpinned steady state
+/// never grows a vector.
+const RETIRE_LOG_CAP: usize = 4096;
+
+/// Room kept free below the watermark, so small updates never grow the log.
+const RETIRE_LOG_HEADROOM: usize = 128;
 
 /// Cleared batches pooled for reuse — keeps unpinned-steady-state
 /// retirement allocation-free.
@@ -60,353 +61,230 @@ const SPARE_BATCHES: usize = 4;
 /// it, the batch count stays near `2 * pending / COALESCE_SLOTS`.
 const COALESCE_SLOTS: usize = 4096;
 
-/// One stripe of the reader gate: live-reader counts for the two phase
-/// buckets. Counts are exact — entry increments and exit decrements the
-/// same bucket — so any number of threads, and nested guards, may share a
-/// stripe.
-struct GateStripe {
-    active: [AtomicU64; 2],
+/// Fixed-capacity two-region slab. The buffer is a raw pointer paired with
+/// its `Layout`: a `Vec<u8>` would deallocate with the wrong alignment.
+pub(crate) struct Arena {
+    /// 64-byte aligned backing storage. Set once in `new` and never
+    /// reassigned — a plain field so the compiler may hoist the
+    /// base-pointer load out of node-walk loops.
+    ptr: NonNull<u8>,
+    layout: Layout,
+    /// Holds off recycling for traversals of live roots.
+    gate: ReadGate<GATE_STRIPES>,
+    /// Bump cursors, stored only by the writer. `low` is the next free byte
+    /// of the chunk region (grows up); `high` is one past the last free byte
+    /// of the interior region (grows down). On their own cache line so
+    /// bumps don't evict the read-mostly fields above from reader caches.
+    cursors: CachePadded<(AtomicUsize, AtomicUsize)>,
 }
 
-/// Two-phase striped reader gate.
-///
-/// A reader enters the bucket named by the phase's low bit (SeqCst RMW)
-/// and leaves the same bucket (Release). The writer advances the phase
-/// only after proving the bucket the next phase reuses is empty, so a
-/// slot unpublished while the phase was `p` is unobservable once the
-/// phase reaches `p + 2`: those two advances drained both buckets after
-/// the unpublishing store.
-///
-/// Each emptiness proof follows a SeqCst fence, and readers load roots
-/// with SeqCst after their SeqCst entry RMW. A reader whose entry the
-/// proof missed is therefore ordered after the fence and loads the new
-/// root; a reader it counted holds the bucket non-empty until it leaves,
-/// and its Release exit synchronizes with the proof's Acquire load.
-struct ReadGate {
-    /// Low bit picks the bucket new readers enter. Written only by the
-    /// writer; readers use it only to steer, never for correctness.
-    phase: CachePadded<AtomicU64>,
-    stripes: [CachePadded<GateStripe>; GATE_STRIPES],
-}
+// SAFETY: slots are written only through `Reservation` / `RegionWriter`,
+// both of which stem from the single writer. Concurrent readers access
+// published nodes, which are immutable until retired; retired slots are
+// rewritten only after the reader gate and the held commits prove no reader
+// can still observe them.
+unsafe impl Send for Arena {}
+// SAFETY: see Send impl above.
+unsafe impl Sync for Arena {}
 
-impl ReadGate {
-    fn new() -> Self {
+impl Arena {
+    /// Largest legal arena capacity: 32 GiB.
+    ///
+    /// Slot indices are u32 with bit 31 taken as the leaf/interior tag, so
+    /// each region holds at most 2^31 slots; the 16-byte interior region is
+    /// the tighter bound. An interior node needs children, so at least one
+    /// chunk slot is always taken before it: the all-ones index, which
+    /// means "empty root", is never reached.
+    pub(crate) const MAX_CAPACITY: usize = (1 << 31) * INTERIOR_SLOT;
+
+    /// Create an arena of `capacity` bytes rounded down to a whole
+    /// interior slot. Interior slots count down from the top, so the
+    /// rounding is what keeps them aligned. Memory is committed by the OS
+    /// as slots are first written, not here.
+    ///
+    /// # Panics
+    /// Panics if the rounded capacity is 0 or `capacity > Self::MAX_CAPACITY`.
+    pub(crate) fn new(capacity: usize) -> Self {
+        assert!(
+            capacity <= Self::MAX_CAPACITY,
+            "Arena capacity {capacity} exceeds MAX_CAPACITY {} (slot indices are u32 with a tag bit)",
+            Self::MAX_CAPACITY
+        );
+        let capacity = capacity - capacity % INTERIOR_SLOT;
+        assert!(capacity > 0, "Arena capacity must be > 0");
+        let layout = Layout::from_size_align(capacity, CHUNK_SLOT)
+            .expect("Layout: capacity > 0, alignment is power of two");
+        // SAFETY: layout has non-zero size (capacity > 0). The bytes stay
+        // uninitialized: every slot is written before its index is
+        // published or put on a free list.
+        let raw = unsafe { std::alloc::alloc(layout) };
+        let Some(ptr) = NonNull::new(raw) else {
+            std::alloc::handle_alloc_error(layout);
+        };
         Self {
-            phase: CachePadded(AtomicU64::new(0)),
-            stripes: std::array::from_fn(|_| {
-                CachePadded(GateStripe {
-                    active: [AtomicU64::new(0), AtomicU64::new(0)],
-                })
-            }),
+            ptr,
+            layout,
+            gate: ReadGate::new(),
+            cursors: CachePadded((AtomicUsize::new(0), AtomicUsize::new(capacity))),
         }
     }
 
+    /// Enter the reader gate for one traversal of a live root. Load the
+    /// root with [`RootSlot::load_gated`] after entering, and keep the
+    /// guard until the last node has been read.
     #[inline]
-    fn enter(&self) -> &AtomicU64 {
-        let bucket = (self.phase.0.load(Ordering::Relaxed) & 1) as usize;
-        let slot = &self.stripes[gate_stripe()].0.active[bucket];
-        slot.fetch_add(1, Ordering::SeqCst);
-        slot
+    pub(crate) fn read_guard(&self) -> ReadGuard<'_> {
+        self.gate.enter()
     }
 
-    /// The writer's current phase. Only the writer stores it, and writer
-    /// handoff synchronizes through the graph's writer lock.
-    #[inline]
-    fn phase(&self) -> u64 {
-        self.phase.0.load(Ordering::Relaxed)
+    // -- Access -------------------------------------------------------------
+    //
+    // Indices only ever come from this module's allocations, and reach a
+    // reader through a root it holds a guard or a snapshot for.
+
+    /// Address of a chunk slot. In bounds: every index was allocated here.
+    #[inline(always)]
+    pub(crate) fn chunk_ptr(&self, i: ChunkIdx) -> *mut Chunk {
+        debug_assert!((i.0 as usize + 1) * CHUNK_SLOT <= self.capacity());
+        // SAFETY: an allocated index lies inside the buffer.
+        unsafe { self.ptr.as_ptr().add(i.0 as usize * CHUNK_SLOT) }.cast()
     }
 
-    fn bucket_empty(&self, bucket: usize) -> bool {
-        self.stripes
-            .iter()
-            .all(|s| s.0.active[bucket].load(Ordering::Acquire) == 0)
+    /// Address of an interior slot (slots count down from the top).
+    #[inline(always)]
+    pub(crate) fn interior_ptr(&self, i: InteriorIdx) -> *mut Interior {
+        debug_assert!((i.0 as usize + 1) * INTERIOR_SLOT <= self.capacity());
+        let byte = self.capacity() - (i.0 as usize + 1) * INTERIOR_SLOT;
+        // SAFETY: an allocated index lies inside the buffer.
+        unsafe { self.ptr.as_ptr().add(byte) }.cast()
     }
 
-    /// Advance the phase as far as drained buckets allow and return it.
-    /// Writer-only. Two steps is the most any pending batch needs.
-    fn advance(&self) -> u64 {
-        let mut phase = self.phase();
-        fence(Ordering::SeqCst);
-        for _ in 0..2 {
-            if !self.bucket_empty(((phase + 1) & 1) as usize) {
-                break;
-            }
-            phase += 1;
-            self.phase.0.store(phase, Ordering::Relaxed);
+    #[inline(always)]
+    pub(crate) fn chunk(&self, i: ChunkIdx) -> &Chunk {
+        // SAFETY: the slot was written before its index was handed out, and
+        // the caller's guard, snapshot or writer lock keeps it unrecycled.
+        unsafe { &*self.chunk_ptr(i) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn interior(&self, i: InteriorIdx) -> &Interior {
+        // SAFETY: as `chunk`.
+        unsafe { &*self.interior_ptr(i) }
+    }
+
+    // -- Stats --------------------------------------------------------------
+
+    /// Gross bytes consumed by the two bump regions (recycled slots still
+    /// count — they sit inside the regions).
+    pub(crate) fn used(&self) -> usize {
+        let (low, high) = self.cursors();
+        low + (self.capacity() - high)
+    }
+
+    #[inline(always)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.layout.size()
+    }
+
+    #[inline(always)]
+    fn cursors(&self) -> (usize, usize) {
+        let (low, high) = &self.cursors.0;
+        (low.load(Ordering::Relaxed), high.load(Ordering::Relaxed))
+    }
+
+    // -- Parallel compaction support ----------------------------------------
+
+    /// Carve a private slot region of `slots` slots, starting at `at`, for
+    /// one compaction thread.
+    ///
+    /// # Safety
+    /// The arena must be fresh and unshared, the regions handed out must be
+    /// disjoint and fit its capacity, and
+    /// [`commit_regions`](Self::commit_regions) must cover them all before
+    /// anything else allocates.
+    pub(crate) unsafe fn region(&self, at: Slots, slots: Slots) -> RegionWriter<'_> {
+        RegionWriter {
+            arena: self,
+            next: at,
+            end: at + slots,
         }
-        phase
+    }
+
+    /// Mark the first `slots` slots of each region allocated, after a
+    /// parallel region build.
+    ///
+    /// # Safety
+    /// All region writers must be finished and must have filled exactly
+    /// those slots.
+    pub(crate) unsafe fn commit_regions(&self, slots: Slots) {
+        let (low, high) = &self.cursors.0;
+        low.store(slots.chunks * CHUNK_SLOT, Ordering::Relaxed);
+        high.store(
+            self.capacity() - slots.interiors * INTERIOR_SLOT,
+            Ordering::Relaxed,
+        );
     }
 }
 
-/// Per-thread stripe assignment: round-robin at first use, cached in a
-/// thread-local so gate entry is one cached load plus one striped RMW.
-fn gate_stripe() -> usize {
-    thread_local! {
-        static STRIPE: Cell<usize> = const { Cell::new(usize::MAX) };
-    }
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    STRIPE.with(|s| {
-        let mut v = s.get();
-        if v == usize::MAX {
-            v = NEXT.fetch_add(1, Ordering::Relaxed) % GATE_STRIPES;
-            s.set(v);
-        }
-        v
-    })
-}
-
-/// RAII gate entry for one traversal. Hold it across every dereference of
-/// arena nodes; drop it as soon as the data has been copied out. Guards
-/// nest freely: each one leaves exactly the bucket it entered.
-pub struct ReadGuard<'a> {
-    bucket: &'a AtomicU64,
-}
-
-impl Drop for ReadGuard<'_> {
-    #[inline]
+impl Drop for Arena {
     fn drop(&mut self) {
-        self.bucket.fetch_sub(1, Ordering::Release);
+        // SAFETY: `self.ptr` was returned by `alloc(self.layout)` in `new`,
+        // and we own it exclusively here.
+        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) }
     }
 }
 
-/// A batch of retired slots awaiting reader grace and pin release.
-struct PendingBatch {
-    /// Epoch the retiring guard commits. A batch is held while any pinned
-    /// snapshot's epoch is below it.
-    stamp_epoch: u64,
-    /// Gate phase at which no gated reader can still observe the slots.
-    grace_phase: u64,
-    chunks: Vec<u32>,
-    interiors: Vec<u32>,
+/// Where a tree build places its nodes. Both sinks have their slots set
+/// aside in advance, so placing one cannot fail.
+pub(crate) trait SlotSink {
+    fn put_chunk(&mut self, c: Chunk) -> ChunkIdx;
+    fn put_interior(&mut self, i: Interior) -> InteriorIdx;
 }
 
-impl PendingBatch {
-    /// A pooled batch, pre-sized so the steady state never grows it.
-    fn pooled() -> Self {
-        Self {
-            stamp_epoch: 0,
-            grace_phase: 0,
-            chunks: Vec::with_capacity(RETIRE_LOG_CAP),
-            interiors: Vec::with_capacity(RETIRE_LOG_CAP),
-        }
-    }
+/// A list of slots no new root reaches.
+#[derive(Default)]
+struct Superseded {
+    chunks: Vec<ChunkIdx>,
+    interiors: Vec<InteriorIdx>,
+}
 
-    /// An overflow batch past the pool, sized by what it receives.
-    fn unpooled() -> Self {
+impl Superseded {
+    fn with_capacity(n: usize) -> Self {
         Self {
-            stamp_epoch: 0,
-            grace_phase: 0,
-            chunks: Vec::new(),
-            interiors: Vec::new(),
+            chunks: Vec::with_capacity(n),
+            interiors: Vec::with_capacity(n),
         }
     }
 
     fn len(&self) -> usize {
         self.chunks.len() + self.interiors.len()
     }
-}
 
-/// Epochs pinned by live [`Snapshot`](crate::Snapshot)s. Registrations
-/// only ever happen at the latest committed epoch (which is itself always
-/// pinned by the graph), so the cached minimum is monotone nondecreasing
-/// and a stale read in the reclaimer is conservative.
-pub(crate) struct PinRegistry {
-    /// (epoch, refcount), ascending. One entry per distinct pinned epoch.
-    pins: Mutex<Vec<(u64, u32)>>,
-    /// Cached minimum pinned epoch; `u64::MAX` when nothing is pinned.
-    min: AtomicU64,
-}
-
-impl PinRegistry {
-    fn new() -> Self {
-        Self {
-            pins: Mutex::new(Vec::new()),
-            min: AtomicU64::new(u64::MAX),
+    fn lens(&self) -> Slots {
+        Slots {
+            chunks: self.chunks.len(),
+            interiors: self.interiors.len(),
         }
     }
 
-    fn register(&self, epoch: u64) {
-        let mut pins = self.pins.lock().unwrap();
-        match pins.binary_search_by_key(&epoch, |&(e, _)| e) {
-            Ok(i) => pins[i].1 += 1,
-            Err(i) => pins.insert(i, (epoch, 1)),
-        }
-        // Release pairs with the reclaimer's Acquire: a pin's reads
-        // happen-before any slot rewrite the new minimum permits.
-        self.min.store(
-            pins.first().map_or(u64::MAX, |&(e, _)| e),
-            Ordering::Release,
-        );
+    fn truncate(&mut self, to: Slots) {
+        self.chunks.truncate(to.chunks);
+        self.interiors.truncate(to.interiors);
     }
 
-    fn release(&self, epoch: u64) {
-        let mut pins = self.pins.lock().unwrap();
-        let i = pins
-            .binary_search_by_key(&epoch, |&(e, _)| e)
-            .expect("released epoch not pinned");
-        pins[i].1 -= 1;
-        if pins[i].1 == 0 {
-            pins.remove(i);
-        }
-        self.min.store(
-            pins.first().map_or(u64::MAX, |&(e, _)| e),
-            Ordering::Release,
-        );
-    }
-
-    pub(crate) fn min_pinned(&self) -> u64 {
-        self.min.load(Ordering::Acquire)
-    }
-
-    /// Total live pins (sum of refcounts).
-    pub(crate) fn pin_count(&self) -> u64 {
-        self.pins
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|&(_, c)| u64::from(c))
-            .sum()
+    fn append(&mut self, other: &mut Self) {
+        self.chunks.append(&mut other.chunks);
+        self.interiors.append(&mut other.interiors);
     }
 }
 
-/// RAII pin of one epoch in a [`PinRegistry`]. Clone re-registers.
-pub(crate) struct PinTicket {
-    reg: Arc<PinRegistry>,
-    epoch: u64,
-}
-
-impl PinTicket {
-    pub(crate) fn new(reg: Arc<PinRegistry>, epoch: u64) -> Self {
-        reg.register(epoch);
-        Self { reg, epoch }
-    }
-
-    pub(crate) fn registry(&self) -> &Arc<PinRegistry> {
-        &self.reg
-    }
-}
-
-impl Clone for PinTicket {
-    fn clone(&self) -> Self {
-        Self::new(Arc::clone(&self.reg), self.epoch)
-    }
-}
-
-impl Drop for PinTicket {
-    fn drop(&mut self) {
-        self.reg.release(self.epoch);
-    }
-}
-
-/// Recycling state, reached only through an [`ArenaWriter`] (whose
-/// construction contract makes access exclusive).
-struct Recycler {
-    /// Young batches: slots allocated and retired by the same guard, so
-    /// unreachable from every committed snapshot — gate grace suffices.
-    pending_young: VecDeque<PendingBatch>,
-    /// Old batches: reachable from pre-guard snapshots; wait for gate
-    /// grace AND all pins below the stamp. Stamps are nondecreasing, so
-    /// both queues reclaim from the front (conditions are prefix-closed).
-    pending_old: VecDeque<PendingBatch>,
-    /// Cleared batches pooled for reuse.
-    spare: Vec<PendingBatch>,
-    /// Intrusive free-list heads; the link lives in the freed slot.
-    free_chunk_head: u32,
-    free_interior_head: u32,
-    free_chunks: usize,
-    free_interiors: usize,
-}
-
-impl Recycler {
-    fn new() -> Self {
-        Self {
-            // Sized for the unpinned steady state (a couple in flight);
-            // growth under a long pin allocates on the retire path.
-            pending_young: VecDeque::with_capacity(SPARE_BATCHES),
-            pending_old: VecDeque::with_capacity(SPARE_BATCHES),
-            spare: (0..SPARE_BATCHES).map(|_| PendingBatch::pooled()).collect(),
-            free_chunk_head: NO_SLOT,
-            free_interior_head: NO_SLOT,
-            free_chunks: 0,
-            free_interiors: 0,
-        }
-    }
-
-    fn take_spare(&mut self) -> PendingBatch {
-        self.spare.pop().unwrap_or_else(PendingBatch::unpooled)
-    }
-}
-
-/// Return a drained batch to the pool, or drop it once the pool is full.
-fn return_spare(spare: &mut Vec<PendingBatch>, mut batch: PendingBatch) {
-    if spare.len() < SPARE_BATCHES {
-        batch.chunks.clear();
-        batch.interiors.clear();
-        spare.push(batch);
-    }
-}
-
-/// Queue `batch` stamped with `stamp_epoch` / `grace_phase`, folding it
-/// into the queue's newest batch while the merge stays within
-/// [`COALESCE_SLOTS`]. Stamps and phases are nondecreasing across calls,
-/// so the merged batch's requirement is the incoming one.
-fn enqueue(
-    queue: &mut VecDeque<PendingBatch>,
-    spare: &mut Vec<PendingBatch>,
-    mut batch: PendingBatch,
-    stamp_epoch: u64,
-    grace_phase: u64,
-) {
-    if batch.len() == 0 {
-        return_spare(spare, batch);
-        return;
-    }
-    if let Some(back) = queue.back_mut()
-        && back.len() + batch.len() <= COALESCE_SLOTS
-    {
-        back.chunks.append(&mut batch.chunks);
-        back.interiors.append(&mut batch.interiors);
-        back.stamp_epoch = back.stamp_epoch.max(stamp_epoch);
-        back.grace_phase = back.grace_phase.max(grace_phase);
-        return_spare(spare, batch);
-        return;
-    }
-    batch.stamp_epoch = stamp_epoch;
-    batch.grace_phase = grace_phase;
-    queue.push_back(batch);
-}
-
-/// Superseded slots reported by tree operations, owned by the writer.
-///
-/// Tree operations only *record* what they superseded; nothing here is
-/// reusable until the writer has published the root stores that made the
-/// slots unreachable and then handed the log to
-/// [`ArenaWriter::retire`], which stamps it with the reader-gate phase.
-/// Separating "record" from "stamp" is what keeps the grace reasoning
-/// sound: a stamp taken before the unpublishing store could clear a
-/// reader that goes on to walk the still-published old tree.
-#[derive(Default)]
-pub(crate) struct RetireLog {
-    pub(crate) chunks: Vec<u32>,
-    pub(crate) interiors: Vec<u32>,
-}
-
-impl RetireLog {
-    pub(crate) fn new() -> Self {
-        Self {
-            chunks: Vec::with_capacity(RETIRE_LOG_CAP),
-            interiors: Vec::with_capacity(RETIRE_LOG_CAP),
-        }
-    }
-
-    /// Should the writer flush after the current operation? Leaves slack
-    /// below the buffers' capacity so small inserts never trigger growth.
-    #[inline]
-    pub(crate) fn wants_flush(&self) -> bool {
-        const HEADROOM: usize = 128;
-        self.chunks.len() >= RETIRE_LOG_CAP - HEADROOM
-            || self.interiors.len() >= RETIRE_LOG_CAP - HEADROOM
-    }
+/// A batch of retired slots awaiting reader grace and snapshot release.
+struct PendingBatch {
+    /// Held while a snapshot older than this epoch lives.
+    stamp: Epoch,
+    /// Gate phase at which no gated reader can still observe the slots.
+    grace: Phase,
+    slots: Superseded,
 }
 
 /// Recycling counters for observability and tests.
@@ -416,992 +294,665 @@ pub struct RecycleStats {
     pub free_chunks: usize,
     /// Slots currently on the interior free list.
     pub free_interiors: usize,
-    /// Retired slots staged or awaiting grace (not yet reusable).
+    /// Retired slots not yet reusable.
     pub pending: usize,
 }
 
-/// Fixed-capacity two-region slab arena. Pre-allocates all memory upfront.
-///
-/// The backing buffer is a raw `NonNull<u8>` paired with the `Layout` it was
-/// allocated with. `Vec<u8>` is not used because `Vec` would deallocate with
-/// `align_of::<u8>() = 1`, mismatching the 64-byte alignment we need for
-/// cache-line chunks and producing UB at drop.
-pub struct Arena {
-    /// 64-byte aligned backing storage. Set once in `new` and never
-    /// reassigned — a plain field (not `UnsafeCell`) so the compiler may
-    /// hoist the base-pointer load out of node-walk loops.
-    ptr: NonNull<u8>,
-    /// Layout the buffer was allocated with — needed for matched dealloc.
-    layout: Layout,
-    /// Total capacity in bytes.
-    capacity: usize,
-    /// Reader gate for grace-period recycling. Striped; read-mostly from
-    /// the writer's perspective.
-    gate: ReadGate,
-    /// Epochs pinned by live snapshots; shared with their tickets.
-    pins: Arc<PinRegistry>,
-    /// Bump cursors, advanced only through an [`ArenaWriter`]. `low` is
-    /// the next free byte in the chunk region (grows up); `high` is one
-    /// past the last free byte of the interior region (grows down).
-    /// Isolated on their own cache line so writer bumps don't evict the
-    /// read-mostly fields above from reader caches.
-    cursors: CachePadded<(AtomicUsize, AtomicUsize)>,
-    /// Recycling state, reached only through an [`ArenaWriter`].
-    recycler: UnsafeCell<Recycler>,
+/// The writer's half of one [`Arena`].
+pub(crate) struct Recycler {
+    /// Superseded commits readers still hold.
+    pub(crate) held: Held<Commit>,
+    /// Epoch of the newest commit, which the graph itself always holds.
+    latest: Epoch,
+    /// Stamp for this guard's retirements: above every commit made before
+    /// the guard, at most the epoch the guard will commit as (other
+    /// subsystems sharing the clock only move it forward).
+    stamp: Epoch,
+    /// Bump cursors at guard start: a slot at or past them was allocated by
+    /// this guard ("young"), so no commit ever reached it. Recycled slots
+    /// sit below and conservatively count as old.
+    young: Slots,
+    /// Slots unpublished since the last flush, then those an open
+    /// [`Reservation`] has noted.
+    log: Superseded,
+    /// Young batches wait for gate grace only; old ones also for every
+    /// commit older than their stamp. Both conditions are nondecreasing
+    /// along a queue, so each drains from the front.
+    pending_young: VecDeque<PendingBatch>,
+    pending_old: VecDeque<PendingBatch>,
+    /// Cleared batch buffers pooled for reuse.
+    spare: Vec<Superseded>,
+    /// Intrusive free-list heads; the link lives in the freed slot.
+    free_chunk: ChunkLink,
+    free_interior: InteriorLink,
+    free: Slots,
 }
 
-// SAFETY: Mutation (cursors, recycler, slot writes) flows exclusively
-// through `ArenaWriter` / `RegionWriter`, whose construction contracts
-// guarantee a single mutator. Concurrent readers access
-// previously-allocated nodes, which are immutable until retired; retired
-// slots are rewritten only after the reader gate proves no reader can
-// still observe them.
-unsafe impl Send for Arena {}
-// SAFETY: see Send impl above.
-unsafe impl Sync for Arena {}
-
-impl Arena {
-    /// Largest legal arena capacity: 32 GiB.
-    ///
-    /// Offsets are u32 *slot indices* with bit 31 stolen by the C-tree as
-    /// a leaf/interior tag, so each region holds at most 2^31 slots. The
-    /// tighter bound is the 16-byte interior region: 2^31 slots x 16 B.
-    pub const MAX_CAPACITY: usize = (1 << 31) * INTERIOR_SLOT;
-
-    /// Create an arena of `capacity` bytes rounded down to a whole
-    /// interior slot, 64-byte aligned.
-    ///
-    /// Interior slots count down from the top, so the rounding is what
-    /// keeps every interior slot 16-byte aligned.
-    ///
-    /// # Panics
-    /// Panics if the rounded capacity is 0 or `capacity > Self::MAX_CAPACITY`.
-    pub fn new(capacity: usize) -> Self {
-        assert!(
-            capacity <= Self::MAX_CAPACITY,
-            "Arena capacity {capacity} exceeds MAX_CAPACITY {} (slot indices are u32 with a tag bit)",
-            Self::MAX_CAPACITY
-        );
-        let capacity = capacity - capacity % INTERIOR_SLOT;
-        assert!(capacity > 0, "Arena capacity must be > 0");
-        let layout = Layout::from_size_align(capacity, 64)
-            .expect("Layout: capacity > 0, alignment is power of two");
-        // SAFETY: layout has non-zero size (capacity > 0); alloc_zeroed
-        // initializes the buffer so reads of un-allocated bytes are
-        // well-defined zero.
-        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
-        let Some(ptr) = NonNull::new(raw) else {
-            std::alloc::handle_alloc_error(layout);
-        };
+impl Recycler {
+    /// The writer's half of a fresh arena whose newest commit is `latest`.
+    pub(crate) fn new(latest: Epoch) -> Self {
         Self {
-            ptr,
-            layout,
-            capacity,
-            gate: ReadGate::new(),
-            pins: Arc::new(PinRegistry::new()),
-            cursors: CachePadded((AtomicUsize::new(0), AtomicUsize::new(capacity))),
-            recycler: UnsafeCell::new(Recycler::new()),
+            held: Held::new(),
+            latest,
+            stamp: latest,
+            young: Slots::default(),
+            log: Superseded::with_capacity(RETIRE_LOG_CAP),
+            pending_young: VecDeque::with_capacity(SPARE_BATCHES),
+            pending_old: VecDeque::with_capacity(SPARE_BATCHES),
+            spare: (0..SPARE_BATCHES)
+                .map(|_| Superseded::with_capacity(RETIRE_LOG_CAP))
+                .collect(),
+            free_chunk: None,
+            free_interior: None,
+            free: Slots::default(),
         }
     }
 
-    /// The pin registry snapshots register their epochs in.
-    pub(crate) fn pins(&self) -> &Arc<PinRegistry> {
-        &self.pins
+    /// Start a writer guard. `now` is the shared clock's current epoch.
+    pub(crate) fn begin(&mut self, arena: &Arena, now: Epoch) {
+        let (low, high) = arena.cursors();
+        self.stamp = now.next();
+        self.young = Slots {
+            chunks: low / CHUNK_SLOT,
+            interiors: (arena.capacity() - high) / INTERIOR_SLOT,
+        };
     }
 
-    /// Enter the reader gate for one traversal. Every dereference of arena
-    /// nodes by a non-writer thread must happen while a guard is live —
-    /// the grace period that makes slot recycling sound is defined by it.
-    /// Load the root to traverse with `SeqCst` after entering: the gate's
-    /// store-buffer argument pairs that load with the writer's fence.
-    #[inline]
-    pub fn read_guard(&self) -> ReadGuard<'_> {
-        ReadGuard {
-            bucket: self.gate.enter(),
+    /// The graph's newest commit is now `epoch`.
+    pub(crate) fn committed(&mut self, epoch: Epoch) {
+        self.latest = epoch;
+    }
+
+    /// Set aside the slots `plan` needs. Garbage is reclaimed before
+    /// settling for an unbalanced update. `None` takes nothing.
+    pub(crate) fn reserve<'r>(
+        &'r mut self,
+        arena: &'r Arena,
+        plan: Plan,
+    ) -> Option<(Mode, Reservation<'r>)> {
+        let mut choice = (Mode::Balanced, plan.balanced);
+        if !self.fits(arena, choice.1) {
+            self.flush(arena);
+            if !self.fits(arena, choice.1) {
+                choice = (Mode::Unbalanced, plan.unbalanced?);
+                if !self.fits(arena, choice.1) {
+                    return None;
+                }
+            }
         }
+        let (mode, left) = choice;
+        Some((
+            mode,
+            Reservation {
+                arena,
+                left,
+                published: self.log.lens(),
+                rec: self,
+            },
+        ))
     }
 
-    /// Obtain the arena's write handle. All allocation, retirement, and
-    /// reclamation go through the returned [`ArenaWriter`]; this is the
-    /// single point where the exclusivity proof is made, so the handle's
-    /// methods are safe.
-    ///
-    /// # Safety
-    /// At most one `ArenaWriter` may be live per arena at any time, and no
-    /// `RegionWriter` (from [`region`](Self::region)) or
-    /// [`commit_regions`](Self::commit_regions) call may overlap its
-    /// lifetime. In `aether-graph` the proof is `DynamicGraph::writer()`'s
-    /// CAS guard: one `Writer` exists at a time and owns the handle.
+    /// Do the free lists plus the gap between the cursors hold `want`?
     #[inline]
-    pub unsafe fn writer(&self) -> ArenaWriter<'_> {
-        // Bump cursors at guard start: a slot index at-or-past them was
-        // allocated by this guard ("young"), so it was never reachable
-        // from any committed snapshot. Recycled indices sit below them
-        // and conservatively classify as old.
-        let low = self.cursors.0.0.load(Ordering::Relaxed);
-        let high = self.cursors.0.1.load(Ordering::Relaxed);
-        ArenaWriter {
-            arena: self,
-            young_chunk_start: (low / CHUNK_SLOT) as u32,
-            young_interior_start: ((self.capacity - high) / INTERIOR_SLOT) as u32,
-            _not_sync: PhantomData,
+    fn fits(&self, arena: &Arena, want: Slots) -> bool {
+        let bump = Slots {
+            chunks: want.chunks.saturating_sub(self.free.chunks),
+            interiors: want.interiors.saturating_sub(self.free.interiors),
+        };
+        let (low, high) = arena.cursors();
+        bump.bytes() <= high - low
+    }
+
+    /// Queue the log, then free every batch whose readers are gone — this
+    /// one included, when nobody is in the gate. Pooled buffers keep the
+    /// steady state allocation-free; under a long-held snapshot small
+    /// retirements coalesce, so the queues grow by slots, not by batches.
+    pub(crate) fn flush(&mut self, arena: &Arena) {
+        if self.log.len() > 0 {
+            // Read before any gate check that follows the unpublishing root
+            // stores: two advances from here drain every reader that could
+            // still hold these slots.
+            let grace = arena.gate.phase().grace();
+            let mut young = self.spare.pop().unwrap_or_default();
+            let mut old = self.spare.pop().unwrap_or_default();
+            for i in self.log.chunks.drain(..) {
+                let is_young = i.0 as usize >= self.young.chunks;
+                if is_young { &mut young } else { &mut old }.chunks.push(i);
+            }
+            for i in self.log.interiors.drain(..) {
+                let is_young = i.0 as usize >= self.young.interiors;
+                if is_young { &mut young } else { &mut old }
+                    .interiors
+                    .push(i);
+            }
+            for (queue, slots) in [
+                (&mut self.pending_young, young),
+                (&mut self.pending_old, old),
+            ] {
+                let batch = PendingBatch {
+                    stamp: self.stamp,
+                    grace,
+                    slots,
+                };
+                enqueue(queue, &mut self.spare, batch);
+            }
         }
+        self.reclaim(arena);
     }
 
-    // -- Access -------------------------------------------------------------
-
-    /// Pointer to chunk slot `idx` (for prefetch hints).
-    ///
-    /// # Safety
-    /// `idx` must be an allocated chunk slot.
-    #[inline(always)]
-    pub unsafe fn chunk_ptr(&self, idx: u32) -> *const u8 {
-        // SAFETY: caller asserts idx is in bounds.
-        unsafe { self.ptr.as_ptr().add(idx as usize * CHUNK_SLOT) as *const u8 }
-    }
-
-    /// Pointer to interior slot `idx` (for prefetch hints).
-    ///
-    /// # Safety
-    /// `idx` must be an allocated interior slot.
-    #[inline(always)]
-    pub unsafe fn interior_ptr(&self, idx: u32) -> *const u8 {
-        // SAFETY: caller asserts idx is in bounds.
-        unsafe { self.ptr.as_ptr().add(self.interior_byte(idx)) as *const u8 }
-    }
-
-    /// Reference to the chunk at slot `idx`.
-    ///
-    /// # Safety
-    /// `idx` must be an allocated, initialized chunk slot, and the caller
-    /// must hold either the write handle or a [`ReadGuard`] entered before
-    /// the slot could have been retired.
-    #[inline(always)]
-    pub unsafe fn chunk(&self, idx: u32) -> &Chunk {
-        // SAFETY: `idx` is an allocated slot, so the offset is in bounds.
-        let p = unsafe { self.ptr.as_ptr().add(idx as usize * CHUNK_SLOT) } as *const Chunk;
-        // SAFETY: the slot is initialized and, per the caller's guard
-        // contract, cannot be rewritten while this reference lives.
-        unsafe { &*p }
-    }
-
-    /// Reference to the interior node at slot `idx`.
-    ///
-    /// # Safety
-    /// As [`chunk`](Self::chunk), for the interior region.
-    #[inline(always)]
-    pub unsafe fn interior(&self, idx: u32) -> &Interior {
-        // SAFETY: `idx` is an allocated slot, so the offset is in bounds.
-        let p = unsafe { self.ptr.as_ptr().add(self.interior_byte(idx)) } as *const Interior;
-        // SAFETY: the slot is initialized and, per the caller's guard
-        // contract, cannot be rewritten while this reference lives.
-        unsafe { &*p }
-    }
-
-    /// Byte offset of interior slot `idx` (slots count down from the top).
-    #[inline(always)]
-    fn interior_byte(&self, idx: u32) -> usize {
-        self.capacity - (idx as usize + 1) * INTERIOR_SLOT
-    }
-
-    /// Read an intrusive free-list link stored at `byte`.
-    ///
-    /// # Safety
-    /// `byte` must be the in-bounds start of a slot on a free list.
-    #[inline]
-    unsafe fn read_link(&self, byte: usize) -> u32 {
-        // SAFETY: `byte` is in bounds per the caller contract.
-        let p = unsafe { self.ptr.as_ptr().add(byte) } as *const u32;
-        // SAFETY: the location holds a link written by `write_link`.
-        unsafe { std::ptr::read(p) }
-    }
-
-    /// Write an intrusive free-list link at `byte`.
-    ///
-    /// # Safety
-    /// `byte` must be in-bounds and the slot unobservable by readers.
-    #[inline]
-    unsafe fn write_link(&self, byte: usize, next: u32) {
-        // SAFETY: `byte` is in bounds per the caller contract.
-        let p = unsafe { self.ptr.as_ptr().add(byte) }.cast::<u32>();
-        // SAFETY: the slot is unobservable by readers per the caller
-        // contract, so the write cannot race a reference.
-        unsafe { std::ptr::write(p, next) };
-    }
-
-    /// Free every ready pending batch: young ones once the gate reaches
-    /// their grace phase, old ones additionally once no pin below their
-    /// stamp remains. Both requirements are nondecreasing along each
-    /// queue, so each drains from the front to its first blocked batch.
-    ///
-    /// Writer-only: `rec` is the exclusive recycler borrow.
-    fn reclaim_ready(&self, rec: &mut Recycler) {
-        let min_pinned = self.pins.min_pinned();
+    /// Free every pending batch no reader can reach.
+    fn reclaim(&mut self, arena: &Arena) {
+        if self.pending_young.is_empty() && self.pending_old.is_empty() {
+            return;
+        }
+        let oldest = self.held.oldest().map_or(self.latest, Commit::epoch);
         // Advance the gate only for a front batch nothing else holds.
-        let young_need = rec.pending_young.front().map(|b| b.grace_phase);
-        let old_need = rec
-            .pending_old
-            .front()
-            .filter(|b| b.stamp_epoch <= min_pinned)
-            .map(|b| b.grace_phase);
-        let Some(needed) = young_need.max(old_need) else {
+        let young = self.pending_young.front().map(|b| b.grace);
+        let old = self.pending_old.front();
+        let old = old.filter(|b| b.stamp <= oldest).map(|b| b.grace);
+        let Some(needed) = young.max(old) else {
             return;
         };
-        let mut phase = self.gate.phase();
+        let mut phase = arena.gate.phase();
         if phase < needed {
-            phase = self.gate.advance();
+            phase = arena.gate.advance();
         }
-        while rec
-            .pending_young
-            .front()
-            .is_some_and(|b| b.grace_phase <= phase)
-        {
-            let batch = rec.pending_young.pop_front().expect("front checked");
-            self.free_batch(rec, batch);
+        while let Some(b) = self.pending_young.pop_front_if(|b| b.grace <= phase) {
+            self.free_batch(arena, b.slots);
         }
-        while rec
+        while let Some(b) = self
             .pending_old
-            .front()
-            .is_some_and(|b| b.grace_phase <= phase && b.stamp_epoch <= min_pinned)
+            .pop_front_if(|b| b.grace <= phase && b.stamp <= oldest)
         {
-            let batch = rec.pending_old.pop_front().expect("front checked");
-            self.free_batch(rec, batch);
+            self.free_batch(arena, b.slots);
         }
     }
 
-    /// Thread a cleared batch's slots onto the free lists.
-    fn free_batch(&self, rec: &mut Recycler, mut batch: PendingBatch) {
-        for idx in batch.chunks.drain(..) {
-            // SAFETY: the batch's conditions passed — the slot is
-            // unobservable; `rec` is exclusive via `ArenaWriter`.
-            unsafe { self.write_link(idx as usize * CHUNK_SLOT, rec.free_chunk_head) };
-            rec.free_chunk_head = idx;
-            rec.free_chunks += 1;
+    /// Thread a batch's slots onto the free lists.
+    fn free_batch(&mut self, arena: &Arena, mut slots: Superseded) {
+        for i in slots.chunks.drain(..) {
+            // SAFETY: the batch cleared its grace, so no reader can observe
+            // the slot; it is aligned and large enough for the link.
+            unsafe {
+                arena
+                    .chunk_ptr(i)
+                    .cast::<ChunkLink>()
+                    .write(self.free_chunk)
+            };
+            self.free_chunk = Some(i);
+            self.free.chunks += 1;
         }
-        for idx in batch.interiors.drain(..) {
+        for i in slots.interiors.drain(..) {
             // SAFETY: as above, for the interior region.
-            unsafe { self.write_link(self.interior_byte(idx), rec.free_interior_head) };
-            rec.free_interior_head = idx;
-            rec.free_interiors += 1;
+            unsafe {
+                arena
+                    .interior_ptr(i)
+                    .cast::<InteriorLink>()
+                    .write(self.free_interior)
+            };
+            self.free_interior = Some(i);
+            self.free.interiors += 1;
         }
-        return_spare(&mut rec.spare, batch);
+        return_spare(&mut self.spare, slots);
     }
 
-    #[inline]
-    fn pop_free_chunk(&self, rec: &mut Recycler) -> Option<u32> {
-        if rec.free_chunk_head == NO_SLOT {
-            return None;
-        }
-        let idx = rec.free_chunk_head;
-        // SAFETY: a free chunk slot stores the next free index in its
-        // first 4 bytes; the slot is in bounds by construction.
-        rec.free_chunk_head = unsafe { self.read_link(idx as usize * CHUNK_SLOT) };
-        rec.free_chunks -= 1;
-        Some(idx)
-    }
-
-    #[inline]
-    fn pop_free_interior(&self, rec: &mut Recycler) -> Option<u32> {
-        if rec.free_interior_head == NO_SLOT {
-            return None;
-        }
-        let idx = rec.free_interior_head;
-        // SAFETY: a free interior slot stores the next free index in its
-        // first 4 bytes; the slot is in bounds by construction.
-        rec.free_interior_head = unsafe { self.read_link(self.interior_byte(idx)) };
-        rec.free_interiors -= 1;
-        Some(idx)
-    }
-
-    /// Writer-only: bump the chunk cursor.
-    #[inline]
-    fn bump_chunk(&self) -> Option<u32> {
-        let low = self.cursors.0.0.load(Ordering::Relaxed);
-        let high = self.cursors.0.1.load(Ordering::Relaxed);
-        let new_low = low + CHUNK_SLOT;
-        if new_low > high {
-            return None;
-        }
-        self.cursors.0.0.store(new_low, Ordering::Relaxed);
-        Some((low / CHUNK_SLOT) as u32)
-    }
-
-    /// Writer-only: bump the interior cursor.
-    #[inline]
-    fn bump_interior(&self) -> Option<u32> {
-        let low = self.cursors.0.0.load(Ordering::Relaxed);
-        let high = self.cursors.0.1.load(Ordering::Relaxed);
-        if high < low + INTERIOR_SLOT {
-            return None;
-        }
-        let new_high = high - INTERIOR_SLOT;
-        let idx = ((self.capacity - new_high) / INTERIOR_SLOT - 1) as u32;
-        // Reserve index 0x7FFF_FFFF: tagged it would collide with the
-        // NULL sentinel (u32::MAX).
-        if idx >= (1 << 31) - 1 {
-            return None;
-        }
-        self.cursors.0.1.store(new_high, Ordering::Relaxed);
-        Some(idx)
-    }
-
-    // -- Stats --------------------------------------------------------------
-
-    /// Gross bytes consumed by the two bump regions (recycled slots still
-    /// count — they sit inside the regions).
-    pub fn used(&self) -> usize {
-        let low = self.cursors.0.0.load(Ordering::Relaxed);
-        let high = self.cursors.0.1.load(Ordering::Relaxed);
-        low + (self.capacity - high)
-    }
-
-    /// Total capacity.
-    pub fn capacity(&self) -> usize {
-        self.capacity
-    }
-
-    // -- Parallel compaction support ----------------------------------------
-
-    /// Carve a private, disjoint slot region for one compaction thread.
-    ///
-    /// # Safety
-    /// The caller must guarantee (a) exclusive access to the arena's
-    /// regions being written (fresh arena, cursors untouched, no live
-    /// [`ArenaWriter`]), (b) that the handed-out
-    /// `[chunk_start, chunk_start + chunk_count)` and
-    /// `[interior_start, interior_start + interior_count)` ranges are
-    /// disjoint across threads and within the eventual cursor commit from
-    /// [`commit_regions`](Self::commit_regions).
-    pub unsafe fn region(
-        &self,
-        chunk_start: u32,
-        chunk_count: u32,
-        interior_start: u32,
-        interior_count: u32,
-    ) -> RegionWriter<'_> {
-        RegionWriter {
-            arena: self,
-            next_chunk: chunk_start,
-            chunk_end: chunk_start + chunk_count,
-            next_interior: interior_start,
-            interior_end: interior_start + interior_count,
-        }
-    }
-
-    /// Publish the cursor positions after a parallel region build:
-    /// `chunk_slots` low-region slots and `interior_slots` high-region
-    /// slots are now allocated.
-    ///
-    /// # Safety
-    /// All region writers must be finished, their ranges must exactly
-    /// tile `[0, chunk_slots)` and `[0, interior_slots)`, and no reader
-    /// may observe the arena until the caller publishes roots.
-    pub unsafe fn commit_regions(&self, chunk_slots: usize, interior_slots: usize) {
-        self.cursors
-            .0
-            .0
-            .store(chunk_slots * CHUNK_SLOT, Ordering::Relaxed);
-        self.cursors.0.1.store(
-            self.capacity - interior_slots * INTERIOR_SLOT,
-            Ordering::Relaxed,
-        );
-    }
-}
-
-impl Drop for Arena {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` was returned by `alloc_zeroed(self.layout)` in
-        // `new`, we own it exclusively here, and the layout matches.
-        unsafe {
-            std::alloc::dealloc(self.ptr.as_ptr(), self.layout);
-        }
-    }
-}
-
-/// The arena's write handle: allocation, retirement, and reclamation.
-///
-/// Constructed by the one `unsafe` call [`Arena::writer`], whose contract
-/// (at most one live handle, no overlapping region builds) is what makes
-/// every method here safe — the type carries the single-writer proof so
-/// call sites don't re-assert it. Derefs to [`Arena`] for the read-side
-/// API.
-pub struct ArenaWriter<'a> {
-    arena: &'a Arena,
-    /// First bump slot index of each class allocated by this guard.
-    young_chunk_start: u32,
-    young_interior_start: u32,
-    /// `!Sync`: the handle hands out the recycler, so two threads sharing
-    /// `&ArenaWriter` would alias it.
-    _not_sync: PhantomData<Cell<()>>,
-}
-
-impl std::ops::Deref for ArenaWriter<'_> {
-    type Target = Arena;
-    #[inline(always)]
-    fn deref(&self) -> &Arena {
-        self.arena
-    }
-}
-
-impl<'a> ArenaWriter<'a> {
-    /// The underlying arena, at the handle's full lifetime — so node
-    /// references taken for reading coexist with `&mut self` allocation
-    /// calls (all arena mutation is interior; shared references to live
-    /// nodes are never invalidated by allocating elsewhere).
-    #[inline(always)]
-    pub fn arena(&self) -> &'a Arena {
-        self.arena
-    }
-}
-
-impl ArenaWriter<'_> {
-    /// The recycler, exclusive for as long as `self` is mutably borrowed:
-    /// `Arena::writer`'s contract makes this handle the only path to it,
-    /// and every mutable view is derived from `&mut self`.
-    #[inline(always)]
-    fn recycler_mut(&mut self) -> &mut Recycler {
-        // SAFETY: see above — no other reference to the recycler is live.
-        unsafe { &mut *self.arena.recycler.get() }
-    }
-
-    /// Allocate one 64-byte chunk slot. Returns the slot index, or `None`
-    /// when the arena is full (free list empty, cursors met, and no
-    /// pending batch has cleared its grace period).
-    #[inline]
-    pub fn alloc_chunk(&mut self) -> Option<u32> {
-        let arena = self.arena;
-        let rec = self.recycler_mut();
-        if let Some(idx) = arena.pop_free_chunk(rec) {
-            return Some(idx);
-        }
-        if let Some(idx) = arena.bump_chunk() {
-            return Some(idx);
-        }
-        // Cursors met: reclaim any grace-cleared pending batches and retry
-        // the free list before reporting full.
-        arena.reclaim_ready(rec);
-        arena.pop_free_chunk(rec)
-    }
-
-    /// Allocate one 16-byte interior slot. See [`alloc_chunk`](Self::alloc_chunk).
-    #[inline]
-    pub fn alloc_interior(&mut self) -> Option<u32> {
-        let arena = self.arena;
-        let rec = self.recycler_mut();
-        if let Some(idx) = arena.pop_free_interior(rec) {
-            return Some(idx);
-        }
-        if let Some(idx) = arena.bump_interior() {
-            return Some(idx);
-        }
-        arena.reclaim_ready(rec);
-        arena.pop_free_interior(rec)
-    }
-
-    /// Allocate a chunk slot and write `val` into it.
-    #[inline]
-    pub fn alloc_write_chunk(&mut self, val: Chunk) -> Option<u32> {
-        let idx = self.alloc_chunk()?;
-        // SAFETY: `idx` is a fresh slot, so the offset is in bounds.
-        let p = unsafe { self.arena.ptr.as_ptr().add(idx as usize * CHUNK_SLOT) }.cast::<Chunk>();
-        // SAFETY: the slot is fresh (unobservable), 64-byte aligned, and
-        // `Chunk` is exactly one slot (const-asserted in ctree.rs).
-        unsafe { std::ptr::write(p, val) };
-        Some(idx)
-    }
-
-    /// Allocate an interior slot and write `val` into it.
-    #[inline]
-    pub fn alloc_write_interior(&mut self, val: Interior) -> Option<u32> {
-        let idx = self.alloc_interior()?;
-        // SAFETY: `idx` is a fresh slot, so the offset is in bounds.
-        let p = unsafe { self.arena.ptr.as_ptr().add(self.arena.interior_byte(idx)) }
-            .cast::<Interior>();
-        // SAFETY: the slot is fresh (unobservable), 16-byte aligned, and
-        // `Interior` is exactly one slot (const-asserted in ctree.rs).
-        unsafe { std::ptr::write(p, val) };
-        Some(idx)
-    }
-
-    /// Stamp the retire log with the gate phase it must outwait and
-    /// `stamp_epoch` (the epoch the current guard commits), partition it
-    /// into young/old batches, queue them, and fold every ready batch —
-    /// this one included, when no reader is in the gate — onto the free
-    /// lists. Pooled buffers keep steady-state flushes allocation-free;
-    /// under a long pin, small retirements coalesce so the queues grow by
-    /// slots, not by batches.
-    ///
-    /// # Safety
-    /// Every logged slot must already be unreachable from every published
-    /// root, and no slot may be logged twice.
-    pub(crate) unsafe fn retire(&mut self, log: &mut RetireLog, stamp_epoch: u64) {
-        if log.chunks.is_empty() && log.interiors.is_empty() {
-            return;
-        }
-        let (young_chunk_start, young_interior_start) =
-            (self.young_chunk_start, self.young_interior_start);
-        let arena = self.arena;
-        let rec = self.recycler_mut();
-        // Read before any gate check that follows the unpublishing root
-        // stores: two advances from here drain every reader that could
-        // still hold these slots.
-        let grace_phase = arena.gate.phase() + 2;
-        // Split by guard-start cursor: young slots (allocated this guard)
-        // free on gate grace alone; old ones also wait out older pins.
-        let mut young = rec.take_spare();
-        let mut old = rec.take_spare();
-        for &idx in &log.chunks {
-            if idx >= young_chunk_start {
-                young.chunks.push(idx);
-            } else {
-                old.chunks.push(idx);
-            }
-        }
-        for &idx in &log.interiors {
-            if idx >= young_interior_start {
-                young.interiors.push(idx);
-            } else {
-                old.interiors.push(idx);
-            }
-        }
-        log.chunks.clear();
-        log.interiors.clear();
-        enqueue(
-            &mut rec.pending_young,
-            &mut rec.spare,
-            young,
-            stamp_epoch,
-            grace_phase,
-        );
-        enqueue(
-            &mut rec.pending_old,
-            &mut rec.spare,
-            old,
-            stamp_epoch,
-            grace_phase,
-        );
-        arena.reclaim_ready(rec);
-    }
-
-    /// Fold grace-cleared pending batches onto the free lists without
-    /// stamping anything new. Useful at commit points when the log is
-    /// empty but earlier batches may have cleared.
-    pub(crate) fn reclaim(&mut self) {
-        let arena = self.arena;
-        arena.reclaim_ready(self.recycler_mut());
-    }
-
-    /// Recycling counters. Slots recorded in a not-yet-stamped
-    /// [`RetireLog`] count as neither free nor pending.
-    pub(crate) fn recycle_stats(&self) -> RecycleStats {
-        // SAFETY: mutable recycler views exist only under `&mut self`, and
-        // the handle is `!Sync`, so none is live while `&self` is.
-        let rec = unsafe { &*self.arena.recycler.get() };
-        let pending = rec
-            .pending_young
-            .iter()
-            .chain(rec.pending_old.iter())
-            .map(PendingBatch::len)
-            .sum::<usize>();
+    pub(crate) fn stats(&self) -> RecycleStats {
+        let queued = self.pending_young.iter().chain(&self.pending_old);
         RecycleStats {
-            free_chunks: rec.free_chunks,
-            free_interiors: rec.free_interiors,
-            pending,
+            free_chunks: self.free.chunks,
+            free_interiors: self.free.interiors,
+            pending: self.log.len() + queued.map(|b| b.slots.len()).sum::<usize>(),
         }
     }
 }
 
-/// Private slot range handed to one compaction thread. Writes are plain
-/// (no atomics): the range is disjoint from every other thread's by the
-/// [`Arena::region`] contract.
-pub struct RegionWriter<'a> {
-    arena: &'a Arena,
-    next_chunk: u32,
-    chunk_end: u32,
-    next_interior: u32,
-    interior_end: u32,
+/// What a free slot stores in place of a node: the next one on its list.
+type ChunkLink = Option<ChunkIdx>;
+type InteriorLink = Option<InteriorIdx>;
+const _: () = assert!(size_of::<ChunkLink>() <= CHUNK_SLOT);
+const _: () = assert!(size_of::<InteriorLink>() <= INTERIOR_SLOT);
+
+/// Keep a drained batch's buffers, or drop them once the pool is full.
+fn return_spare(spare: &mut Vec<Superseded>, slots: Superseded) {
+    debug_assert_eq!(slots.len(), 0);
+    if spare.len() < SPARE_BATCHES {
+        spare.push(slots);
+    }
 }
 
-impl RegionWriter<'_> {
-    /// Write a chunk into the next reserved slot. Panics (debug) past the
-    /// reservation — the compaction prepass sizes ranges exactly.
-    #[inline]
-    pub fn write_chunk(&mut self, val: Chunk) -> u32 {
-        debug_assert!(self.next_chunk < self.chunk_end, "chunk region overrun");
-        let idx = self.next_chunk;
-        self.next_chunk += 1;
-        // SAFETY: `idx` is inside this writer's reservation, in bounds.
-        let p = unsafe { self.arena.ptr.as_ptr().add(idx as usize * CHUNK_SLOT) }.cast::<Chunk>();
-        // SAFETY: the reservation is exclusive to this writer, so the
-        // write cannot race another thread.
-        unsafe { std::ptr::write(p, val) };
-        idx
+/// Queue `batch`, folding it into the queue's newest batch while the merge
+/// stays within [`COALESCE_SLOTS`]. Stamps and phases are nondecreasing
+/// across calls, so the merged batch's requirement is the incoming one.
+fn enqueue(
+    queue: &mut VecDeque<PendingBatch>,
+    spare: &mut Vec<Superseded>,
+    mut batch: PendingBatch,
+) {
+    if batch.slots.len() == 0 {
+        return return_spare(spare, batch.slots);
+    }
+    match queue.back_mut() {
+        Some(back) if back.slots.len() + batch.slots.len() <= COALESCE_SLOTS => {
+            back.slots.append(&mut batch.slots);
+            back.stamp = batch.stamp;
+            back.grace = batch.grace;
+            return_spare(spare, batch.slots);
+        }
+        _ => queue.push_back(batch),
+    }
+}
+
+/// One update in progress: the slots set aside for it, and the ones it
+/// replaces. Dropped without [`publish`](Self::publish), it retires nothing,
+/// and slots it did not use are still free.
+#[must_use]
+pub(crate) struct Reservation<'r> {
+    arena: &'r Arena,
+    rec: &'r mut Recycler,
+    left: Slots,
+    /// Length of the recycler's log without this update's notes.
+    published: Slots,
+}
+
+impl Reservation<'_> {
+    pub(crate) fn arena(&self) -> &Arena {
+        self.arena
     }
 
-    /// Write an interior node into the next reserved slot.
+    pub(crate) fn is_used_up(&self) -> bool {
+        self.left == Slots::default()
+    }
+
+    /// Note that the new tree does not contain chunk `i`.
     #[inline]
-    pub fn write_interior(&mut self, val: Interior) -> u32 {
-        debug_assert!(
-            self.next_interior < self.interior_end,
-            "interior region overrun"
-        );
-        let idx = self.next_interior;
-        self.next_interior += 1;
-        // SAFETY: `idx` is inside this writer's reservation, in bounds.
-        let p = unsafe { self.arena.ptr.as_ptr().add(self.arena.interior_byte(idx)) }
-            .cast::<Interior>();
-        // SAFETY: the reservation is exclusive to this writer, so the
-        // write cannot race another thread.
-        unsafe { std::ptr::write(p, val) };
-        idx
+    pub(crate) fn replaces_chunk(&mut self, i: ChunkIdx) {
+        self.rec.log.chunks.push(i);
+    }
+
+    /// Note that the new tree does not contain interior `i`.
+    #[inline]
+    pub(crate) fn replaces_interior(&mut self, i: InteriorIdx) {
+        self.rec.log.interiors.push(i);
+    }
+
+    /// Publish `root` in `slot`, which unpublishes every replaced slot.
+    #[inline]
+    pub(crate) fn publish(mut self, slot: &RootSlot, root: Root) {
+        slot.store(root);
+        self.published = self.rec.log.lens();
+        let mark = RETIRE_LOG_CAP - RETIRE_LOG_HEADROOM;
+        if self.published.chunks >= mark || self.published.interiors >= mark {
+            self.rec.flush(self.arena);
+            self.published = Slots::default();
+        }
+    }
+}
+
+impl Drop for Reservation<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.rec.log.truncate(self.published);
+    }
+}
+
+/// An update that outgrows its reservation is a costing bug. Checked in
+/// release: past it, two nodes could share a slot.
+const OVERDRAWN: &str = "update outgrew its slot reservation";
+
+impl SlotSink for Reservation<'_> {
+    #[inline]
+    fn put_chunk(&mut self, c: Chunk) -> ChunkIdx {
+        self.left.chunks = self.left.chunks.checked_sub(1).expect(OVERDRAWN);
+        let slot = if let Some(i) = self.rec.free_chunk {
+            // SAFETY: a free slot holds the link `free_batch` wrote.
+            self.rec.free_chunk = unsafe { self.arena.chunk_ptr(i).cast::<ChunkLink>().read() };
+            self.rec.free.chunks -= 1;
+            i
+        } else {
+            let low = &self.arena.cursors.0.0;
+            let at = low.load(Ordering::Relaxed);
+            low.store(at + CHUNK_SLOT, Ordering::Relaxed);
+            ChunkIdx((at / CHUNK_SLOT) as u32)
+        };
+        // SAFETY: the slot is unobservable, aligned, and exactly one chunk.
+        unsafe { self.arena.chunk_ptr(slot).write(c) };
+        slot
+    }
+
+    #[inline]
+    fn put_interior(&mut self, n: Interior) -> InteriorIdx {
+        self.left.interiors = self.left.interiors.checked_sub(1).expect(OVERDRAWN);
+        let slot = if let Some(i) = self.rec.free_interior {
+            // SAFETY: a free slot holds the link `free_batch` wrote.
+            self.rec.free_interior =
+                unsafe { self.arena.interior_ptr(i).cast::<InteriorLink>().read() };
+            self.rec.free.interiors -= 1;
+            i
+        } else {
+            let high = &self.arena.cursors.0.1;
+            let at = high.load(Ordering::Relaxed) - INTERIOR_SLOT;
+            high.store(at, Ordering::Relaxed);
+            InteriorIdx(((self.arena.capacity() - at) / INTERIOR_SLOT - 1) as u32)
+        };
+        // SAFETY: the slot is unobservable, aligned, and exactly one node.
+        unsafe { self.arena.interior_ptr(slot).write(n) };
+        slot
+    }
+}
+
+/// Private slot range of one compaction thread. Writes are plain: the range
+/// is disjoint from every other thread's by the [`Arena::region`] contract.
+pub(crate) struct RegionWriter<'a> {
+    arena: &'a Arena,
+    next: Slots,
+    end: Slots,
+}
+
+impl SlotSink for RegionWriter<'_> {
+    #[inline]
+    fn put_chunk(&mut self, c: Chunk) -> ChunkIdx {
+        assert!(self.next.chunks < self.end.chunks, "{OVERDRAWN}");
+        let slot = ChunkIdx(self.next.chunks as u32);
+        self.next.chunks += 1;
+        // SAFETY: the slot is inside this thread's exclusive region.
+        unsafe { self.arena.chunk_ptr(slot).write(c) };
+        slot
+    }
+
+    #[inline]
+    fn put_interior(&mut self, n: Interior) -> InteriorIdx {
+        assert!(self.next.interiors < self.end.interiors, "{OVERDRAWN}");
+        let slot = InteriorIdx(self.next.interiors as u32);
+        self.next.interiors += 1;
+        // SAFETY: the slot is inside this thread's exclusive region.
+        unsafe { self.arena.interior_ptr(slot).write(n) };
+        slot
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chunk::Chunk;
+    use crate::latest::Latest;
+    use std::sync::Arc;
+
+    const CHUNK: Slots = Slots {
+        chunks: 1,
+        interiors: 0,
+    };
+
+    /// An update that only drops `slots`.
+    fn replace<'r>(rec: &'r mut Recycler, arena: &'r Arena, slots: &[ChunkIdx]) -> Reservation<'r> {
+        let plan = Plan {
+            balanced: Slots::default(),
+            unbalanced: None,
+        };
+        let (_, mut update) = rec.reserve(arena, plan).unwrap();
+        slots.iter().for_each(|&i| update.replaces_chunk(i));
+        update
+    }
+
+    /// An arena with its recycler and a commit chain, driven slot by slot.
+    struct World {
+        arena: Arena,
+        rec: Recycler,
+        latest: Latest<Commit>,
+        slot: RootSlot,
+    }
+
+    impl World {
+        fn new(capacity: usize) -> Self {
+            let arena = Arena::new(capacity);
+            let mut rec = Recycler::new(Epoch::ZERO);
+            rec.begin(&arena, Epoch::ZERO);
+            Self {
+                arena,
+                rec,
+                latest: Latest::new(Commit::empty(1, Epoch::ZERO)),
+                slot: RootSlot::new(Root::EMPTY),
+            }
+        }
+
+        fn take(&mut self, chunks: usize) -> Option<Vec<ChunkIdx>> {
+            let slots = Slots {
+                chunks,
+                interiors: 0,
+            };
+            let plan = Plan {
+                balanced: slots,
+                unbalanced: None,
+            };
+            let (_, mut space) = self.rec.reserve(&self.arena, plan)?;
+            Some(
+                (0..chunks)
+                    .map(|_| space.put_chunk(Chunk::empty()))
+                    .collect(),
+            )
+        }
+
+        /// Retire `slots`, as if publishing a root that replaced them.
+        fn retire(&mut self, slots: &[ChunkIdx]) {
+            replace(&mut self.rec, &self.arena, slots).publish(&self.slot, Root::EMPTY);
+            self.rec.flush(&self.arena);
+        }
+
+        /// Commit the open guard and start the next.
+        fn commit(&mut self) {
+            let epoch = self.latest.publish(&mut self.rec.held, |c| {
+                c.epoch = c.epoch.next();
+                c.epoch
+            });
+            self.rec.committed(epoch);
+            self.rec.flush(&self.arena);
+            self.rec.begin(&self.arena, epoch);
+        }
+
+        fn free(&self) -> usize {
+            self.rec.stats().free_chunks
+        }
+    }
 
     #[test]
-    fn basic_alloc_two_regions() {
+    fn regions_grow_from_both_ends() {
         let arena = Arena::new(4096);
+        let mut rec = Recycler::new(Epoch::ZERO);
         assert_eq!(arena.used(), 0);
-        // SAFETY: sole handle in a single-threaded test.
-        let mut aw = unsafe { arena.writer() };
-
-        assert_eq!(aw.alloc_chunk().unwrap(), 0);
-        assert_eq!(aw.alloc_chunk().unwrap(), 1);
-        assert_eq!(aw.alloc_interior().unwrap(), 0);
-        assert_eq!(arena.used(), 2 * CHUNK_SLOT + INTERIOR_SLOT);
+        let slots = Slots {
+            chunks: 2,
+            interiors: 2,
+        };
+        let plan = Plan {
+            balanced: slots,
+            unbalanced: None,
+        };
+        let (_, mut space) = rec.reserve(&arena, plan).unwrap();
+        let c0 = space.put_chunk(Chunk::from_sorted(&[10, 20, 30]));
+        let c1 = space.put_chunk(Chunk::from_sorted(&[40]));
+        let node = Interior {
+            left: c0.into(),
+            right: c1.into(),
+            count: 4,
+            split_key: 40,
+        };
+        let i0 = space.put_interior(node);
+        let i1 = space.put_interior(node);
+        assert!(space.is_used_up());
+        assert_eq!((c0, c1), (ChunkIdx(0), ChunkIdx(1)));
+        assert_eq!((i0, i1), (InteriorIdx(0), InteriorIdx(1)));
+        assert_eq!(arena.used(), slots.bytes());
+        assert_eq!(arena.chunk(c0).as_slice(), &[10, 20, 30]);
+        assert_eq!(arena.interior(i1).split_key, 40);
+        assert!(arena.interior_ptr(i0) > arena.interior_ptr(i1));
     }
 
     #[test]
-    fn alloc_write_chunk_roundtrip() {
-        let arena = Arena::new(4096);
-        // SAFETY: sole handle in a single-threaded test.
-        let mut aw = unsafe { arena.writer() };
-        let chunk = Chunk::from_sorted(&[10, 20, 30]);
-
-        let idx = aw.alloc_write_chunk(chunk).unwrap();
-        // SAFETY: idx was just written as a Chunk; the writer holds the
-        // sole handle, so the slot cannot have been retired.
-        let read = unsafe { arena.chunk(idx) };
-        assert_eq!(read.as_slice(), &[10, 20, 30]);
+    fn a_refused_reservation_takes_nothing() {
+        let mut w = World::new(4 * CHUNK_SLOT);
+        assert!(w.take(5).is_none());
+        assert_eq!(w.arena.used(), 0);
+        assert_eq!(w.take(4).unwrap().len(), 4);
+        assert!(w.take(1).is_none());
     }
 
     #[test]
-    fn arena_full_returns_none() {
-        let arena = Arena::new(128);
-        // SAFETY: sole handle in a single-threaded test.
-        let mut aw = unsafe { arena.writer() };
-        assert!(aw.alloc_chunk().is_some());
-        assert!(aw.alloc_chunk().is_some());
-        assert!(aw.alloc_chunk().is_none());
+    fn an_unused_reservation_takes_nothing() {
+        let mut w = World::new(4 * CHUNK_SLOT);
+        let plan = Plan {
+            balanced: CHUNK,
+            unbalanced: None,
+        };
+        drop(w.rec.reserve(&w.arena, plan));
+        assert_eq!(w.arena.used(), 0);
     }
 
     #[test]
-    fn regions_meet_in_the_middle() {
-        let arena = Arena::new(2 * CHUNK_SLOT + 2 * INTERIOR_SLOT);
-        // SAFETY: sole handle in a single-threaded test.
-        let mut aw = unsafe { arena.writer() };
-        assert!(aw.alloc_chunk().is_some());
-        assert!(aw.alloc_interior().is_some());
-        assert!(aw.alloc_interior().is_some());
-        // One chunk slot's worth of bytes remains, and it is free.
-        assert!(aw.alloc_chunk().is_some());
-        assert!(aw.alloc_interior().is_none());
-        assert!(aw.alloc_chunk().is_none());
+    fn an_abandoned_update_retires_nothing() {
+        let mut w = World::new(4 * CHUNK_SLOT);
+        let slots = w.take(3).unwrap();
+        // Something published earlier is waiting in the log.
+        replace(&mut w.rec, &w.arena, &slots[..1]).publish(&w.slot, Root::EMPTY);
+        drop(replace(&mut w.rec, &w.arena, &slots[1..]));
+        w.rec.flush(&w.arena);
+        assert_eq!(w.take(1).unwrap(), slots[..1]);
+        assert_eq!(w.rec.stats().pending + w.free(), 0);
     }
 
     #[test]
-    fn recycling_reuses_slots_after_grace() {
-        let arena = Arena::new(4096);
-        let mut log = RetireLog::new();
-        // SAFETY: sole handle in a single-threaded test.
-        let mut aw = unsafe { arena.writer() };
-        let a = aw.alloc_chunk().unwrap();
-        let b = aw.alloc_chunk().unwrap();
-        log.chunks.push(a);
-        log.chunks.push(b);
-        // No readers in flight: grace passes at the next reclaim.
-        // SAFETY: the logged slots are test-local and never published.
-        unsafe { aw.retire(&mut log, 1) };
-        aw.reclaim();
-        let stats = aw.recycle_stats();
-        assert_eq!(stats.free_chunks, 2);
-        // LIFO within a batch: `b` was threaded last.
-        assert_eq!(aw.alloc_chunk().unwrap(), b);
-        assert_eq!(aw.alloc_chunk().unwrap(), a);
-        assert_eq!(aw.recycle_stats().free_chunks, 0);
+    fn the_smaller_option_is_a_last_resort() {
+        let mut w = World::new(2 * CHUNK_SLOT);
+        let slots = w.take(2).unwrap();
+        let plan = Plan {
+            balanced: Slots {
+                chunks: 2,
+                interiors: 0,
+            },
+            unbalanced: Some(CHUNK),
+        };
+        assert!(w.rec.reserve(&w.arena, plan).is_none());
+        w.retire(&slots[..1]);
+        let (mode, _) = w.rec.reserve(&w.arena, plan).unwrap();
+        assert_eq!(mode, Mode::Unbalanced);
+        w.retire(&slots[1..]);
+        let (mode, _) = w.rec.reserve(&w.arena, plan).unwrap();
+        assert_eq!(mode, Mode::Balanced);
     }
 
     #[test]
-    fn active_reader_blocks_reclaim() {
-        let arena = Arena::new(4096);
-        let mut log = RetireLog::new();
-        // SAFETY: sole handle in a single-threaded test (the guard plays
-        // the reader).
-        let mut aw = unsafe { arena.writer() };
-        let a = aw.alloc_chunk().unwrap();
-        let guard = arena.read_guard();
-        log.chunks.push(a);
-        // SAFETY: the logged slot is test-local and never published.
-        unsafe { aw.retire(&mut log, 1) };
-        aw.reclaim();
-        assert_eq!(
-            aw.recycle_stats().free_chunks,
-            0,
-            "slot must stay pending while the reader is inside the gate"
-        );
-        assert_eq!(aw.recycle_stats().pending, 1);
-        drop(guard);
-        aw.reclaim();
-        assert_eq!(aw.recycle_stats().free_chunks, 1);
+    #[should_panic(expected = "outgrew its slot reservation")]
+    fn overdrawing_a_reservation_panics() {
+        let mut w = World::new(4096);
+        let plan = Plan {
+            balanced: CHUNK,
+            unbalanced: None,
+        };
+        let (_, mut space) = w.rec.reserve(&w.arena, plan).unwrap();
+        space.put_chunk(Chunk::empty());
+        space.put_chunk(Chunk::empty());
     }
 
     #[test]
-    fn nested_guard_exit_does_not_release_outer_guard() {
-        // Nested guards share their thread's stripe: an inner guard's exit
-        // must not count toward the outer guard's grace.
-        let arena = Arena::new(4096);
-        let mut log = RetireLog::new();
-        // SAFETY: sole handle in a single-threaded test.
-        let mut aw = unsafe { arena.writer() };
-        let a = aw.alloc_chunk().unwrap();
-        let outer = arena.read_guard();
-        log.chunks.push(a);
-        // SAFETY: the logged slot is test-local and never published.
-        unsafe { aw.retire(&mut log, 1) };
-        let inner = arena.read_guard();
-        drop(inner);
-        aw.reclaim();
-        assert_eq!(aw.recycle_stats().free_chunks, 0, "outer guard still live");
-        drop(outer);
-        aw.reclaim();
-        assert_eq!(aw.recycle_stats().free_chunks, 1);
+    fn retired_slots_are_reused_last_in_first_out() {
+        let mut w = World::new(4096);
+        let slots = w.take(2).unwrap();
+        w.retire(&slots);
+        assert_eq!(w.free(), 2);
+        assert_eq!(w.take(2).unwrap(), [slots[1], slots[0]]);
+        assert_eq!(w.free(), 0);
+        assert_eq!(w.arena.used(), 2 * CHUNK_SLOT);
     }
 
     #[test]
-    fn many_guards_on_one_stripe_all_block_reclaim() {
-        let arena = Arena::new(4096);
-        let mut log = RetireLog::new();
-        // SAFETY: sole handle in a single-threaded test.
-        let mut aw = unsafe { arena.writer() };
-        let a = aw.alloc_chunk().unwrap();
+    fn a_gated_reader_blocks_reuse_until_it_leaves() {
+        let mut w = World::new(4096);
+        let slots = w.take(1).unwrap();
+        // Many guards share a stripe; none may stand in for another.
+        let arena = std::mem::replace(&mut w.arena, Arena::new(64));
         let guards: Vec<_> = (0..40).map(|_| arena.read_guard()).collect();
-        log.chunks.push(a);
-        // SAFETY: the logged slot is test-local and never published.
-        unsafe { aw.retire(&mut log, 1) };
-        // Churn fresh guards through the same stripe; none may stand in
-        // for the ones entered before the retirement.
+        replace(&mut w.rec, &arena, &slots).publish(&w.slot, Root::EMPTY);
         for _ in 0..100 {
             drop(arena.read_guard());
-            aw.reclaim();
+            w.rec.flush(&arena);
         }
-        assert_eq!(aw.recycle_stats().free_chunks, 0);
+        let stats = w.rec.stats();
+        assert_eq!((stats.free_chunks, stats.pending), (0, 1));
         drop(guards);
-        aw.reclaim();
-        assert_eq!(aw.recycle_stats().free_chunks, 1);
+        w.rec.flush(&arena);
+        assert_eq!(w.free(), 1);
+    }
+
+    #[test]
+    fn a_reader_entering_later_does_not_block() {
+        let mut w = World::new(4096);
+        let slots = w.take(1).unwrap();
+        w.retire(&slots);
+        let _guard = w.arena.gate.enter();
+        assert_eq!(w.free(), 1);
+    }
+
+    #[test]
+    fn committed_slots_outlive_every_commit_that_reaches_them() {
+        let mut w = World::new(4096);
+        let slots = w.take(1).unwrap();
+        w.commit();
+        // The newest commit reaches the slot until the next one is out.
+        w.retire(&slots);
+        assert_eq!(w.free(), 0);
+        let reader = w.latest.get();
+        let clone = Arc::clone(&reader);
+        w.commit();
+        drop(reader);
+        w.rec.flush(&w.arena);
+        assert_eq!(w.free(), 0, "the clone still holds the old commit");
+        drop(clone);
+        w.rec.flush(&w.arena);
+        assert_eq!(w.free(), 1);
+    }
+
+    #[test]
+    fn a_reader_of_a_newer_commit_does_not_block() {
+        let mut w = World::new(4096);
+        let slots = w.take(1).unwrap();
+        w.commit();
+        w.retire(&slots);
+        w.commit();
+        let _reader = w.latest.get();
+        w.commit();
+        assert_eq!(w.free(), 1);
+    }
+
+    #[test]
+    fn slots_no_commit_ever_reached_need_only_the_gate() {
+        let mut w = World::new(4096);
+        w.commit();
+        let _reader = w.latest.get();
+        w.commit();
+        let slots = w.take(1).unwrap();
+        w.retire(&slots);
+        assert_eq!(w.free(), 1);
+    }
+
+    #[test]
+    fn small_retirements_coalesce_under_a_held_commit() {
+        let mut w = World::new(1 << 20);
+        let slots = w.take(3000).unwrap();
+        w.commit();
+        let reader = w.latest.get();
+        for s in &slots {
+            w.retire(&[*s]);
+            w.commit();
+        }
+        assert_eq!(w.rec.pending_old.len(), 1, "one-slot batches must merge");
+        assert_eq!(w.rec.stats().pending, slots.len());
+        drop(reader);
+        w.rec.flush(&w.arena);
+        assert_eq!(w.free(), slots.len());
     }
 
     #[test]
     fn capacity_rounds_down_to_an_aligned_interior_slot() {
         let arena = Arena::new(1001);
         assert_eq!(arena.capacity(), 992);
-        // SAFETY: sole handle in a single-threaded test.
-        let mut aw = unsafe { arena.writer() };
-        let i0 = aw.alloc_interior().unwrap();
-        // SAFETY: slot `i0` was just allocated.
-        let p = unsafe { arena.interior_ptr(i0) };
-        assert_eq!(p.addr() % std::mem::align_of::<Interior>(), 0);
-        assert_eq!(p.addr() % INTERIOR_SLOT, 0);
-    }
-
-    #[test]
-    fn small_retirements_coalesce_under_a_pin() {
-        let arena = Arena::new(1 << 20);
-        let slots: Vec<u32> = {
-            // SAFETY: dropped before the second handle exists.
-            let mut aw = unsafe { arena.writer() };
-            (0..3000).map(|_| aw.alloc_chunk().unwrap()).collect()
-        };
-        // SAFETY: the first handle is gone.
-        let mut aw = unsafe { arena.writer() };
-        let ticket = PinTicket::new(Arc::clone(arena.pins()), 0);
-        let mut log = RetireLog::new();
-        for (i, &s) in slots.iter().enumerate() {
-            log.chunks.push(s);
-            // SAFETY: the logged slots are test-local and never published.
-            unsafe { aw.retire(&mut log, 1 + i as u64) };
-        }
-        let arena_ref = aw.arena();
-        // SAFETY: shared view while no mutable recycler borrow is live.
-        let rec = unsafe { &*arena_ref.recycler.get() };
-        assert_eq!(rec.pending_old.len(), 1, "one-slot retirements must merge");
-        assert_eq!(aw.recycle_stats().pending, slots.len());
-        drop(ticket);
-        aw.reclaim();
-        assert_eq!(aw.recycle_stats().free_chunks, slots.len());
-    }
-
-    #[test]
-    fn reader_entered_after_stamp_does_not_block() {
-        let arena = Arena::new(4096);
-        let mut log = RetireLog::new();
-        // SAFETY: sole handle in a single-threaded test.
-        let mut aw = unsafe { arena.writer() };
-        let a = aw.alloc_chunk().unwrap();
-        log.chunks.push(a);
-        // SAFETY: the logged slot is test-local and never published.
-        unsafe { aw.retire(&mut log, 1) };
-        // This reader entered after the snapshot: it can only see the
-        // post-retirement roots, so it must not block reuse.
-        let _guard = arena.read_guard();
-        aw.reclaim();
-        assert_eq!(aw.recycle_stats().free_chunks, 1);
-    }
-
-    #[test]
-    fn alloc_exhaustion_reclaims_pending() {
-        // Room for exactly two chunk slots.
-        let arena = Arena::new(128);
-        let mut log = RetireLog::new();
-        // SAFETY: sole handle in a single-threaded test.
-        let mut aw = unsafe { arena.writer() };
-        let a = aw.alloc_chunk().unwrap();
-        let _b = aw.alloc_chunk().unwrap();
-        log.chunks.push(a);
-        // SAFETY: the logged slot is test-local and never published.
-        unsafe { aw.retire(&mut log, 1) };
-        // The stamped batch is reclaimed by the exhausted alloc itself.
-        let c = aw.alloc_chunk().unwrap();
-        assert_eq!(c, a);
-    }
-
-    #[test]
-    fn interior_recycling_roundtrip() {
-        let arena = Arena::new(4096);
-        let mut log = RetireLog::new();
-        // SAFETY: sole handle in a single-threaded test.
-        let mut aw = unsafe { arena.writer() };
-        let i0 = aw.alloc_interior().unwrap();
-        let i1 = aw.alloc_interior().unwrap();
-        log.interiors.push(i0);
-        // SAFETY: the logged slot is test-local and never published.
-        unsafe { aw.retire(&mut log, 1) };
-        aw.reclaim();
-        assert_eq!(aw.recycle_stats().free_interiors, 1);
-        assert_eq!(aw.alloc_interior().unwrap(), i0);
-        // The bump cursor was untouched by the recycled alloc.
-        assert_eq!(aw.alloc_interior().unwrap(), i1 + 1);
-    }
-
-    #[test]
-    fn interior_slots_count_from_the_top() {
-        let arena = Arena::new(4096);
-        // SAFETY: sole handle in a single-threaded test.
-        let mut aw = unsafe { arena.writer() };
-        let i0 = aw.alloc_interior().unwrap();
-        let i1 = aw.alloc_interior().unwrap();
-        assert_eq!((i0, i1), (0, 1));
-        // SAFETY: slot 0 was just allocated.
-        let p0 = unsafe { arena.interior_ptr(0) };
-        // SAFETY: slot 1 was just allocated.
-        let p1 = unsafe { arena.interior_ptr(1) };
-        assert!(p0 > p1);
-        assert_eq!(p0.addr() % INTERIOR_SLOT, 0);
-    }
-
-    #[test]
-    fn pin_blocks_old_batches_until_release() {
-        let arena = Arena::new(4096);
-        // SAFETY: dropped before the second handle exists.
-        let a = unsafe { arena.writer() }.alloc_chunk().unwrap();
-
-        // `a` predates this guard, so it partitions as old.
-        // SAFETY: the first handle is gone.
-        let mut aw = unsafe { arena.writer() };
-        let ticket = PinTicket::new(Arc::clone(arena.pins()), 5);
-        let mut log = RetireLog::new();
-        log.chunks.push(a);
-        // SAFETY: the logged slot is test-local and never published.
-        unsafe { aw.retire(&mut log, 10) };
-        aw.reclaim();
-        assert_eq!(
-            aw.recycle_stats().free_chunks,
-            0,
-            "pin 5 must block stamp 10"
-        );
-        assert_eq!(aw.recycle_stats().pending, 1);
-        drop(ticket);
-        aw.reclaim();
-        assert_eq!(aw.recycle_stats().free_chunks, 1);
-    }
-
-    #[test]
-    fn pin_at_or_past_stamp_does_not_block() {
-        let arena = Arena::new(4096);
-        // SAFETY: dropped before the second handle exists.
-        let a = unsafe { arena.writer() }.alloc_chunk().unwrap();
-        // SAFETY: the first handle is gone.
-        let mut aw = unsafe { arena.writer() };
-        let _ticket = PinTicket::new(Arc::clone(arena.pins()), 10);
-        let mut log = RetireLog::new();
-        log.chunks.push(a);
-        // SAFETY: the logged slot is test-local and never published.
-        unsafe { aw.retire(&mut log, 10) };
-        aw.reclaim();
-        assert_eq!(aw.recycle_stats().free_chunks, 1);
-    }
-
-    #[test]
-    fn young_slots_recycle_under_any_pin() {
-        let arena = Arena::new(4096);
-        // SAFETY: sole handle in a single-threaded test.
-        let mut aw = unsafe { arena.writer() };
-        let _ticket = PinTicket::new(Arc::clone(arena.pins()), 0);
-        // Allocated by this guard: young, gate grace alone frees it.
-        let b = aw.alloc_chunk().unwrap();
-        let mut log = RetireLog::new();
-        log.chunks.push(b);
-        // SAFETY: the logged slot is test-local and never published.
-        unsafe { aw.retire(&mut log, 10) };
-        aw.reclaim();
-        assert_eq!(aw.recycle_stats().free_chunks, 1);
-    }
-
-    #[test]
-    fn min_pinned_tracks_registrations() {
-        let reg = Arc::new(PinRegistry::new());
-        assert_eq!(reg.min_pinned(), u64::MAX);
-        let t5 = PinTicket::new(Arc::clone(&reg), 5);
-        let t5b = t5.clone();
-        let t7 = PinTicket::new(Arc::clone(&reg), 7);
-        assert_eq!(reg.min_pinned(), 5);
-        assert_eq!(reg.pin_count(), 3);
-        drop(t5);
-        assert_eq!(reg.min_pinned(), 5, "refcount holds the epoch");
-        drop(t5b);
-        assert_eq!(reg.min_pinned(), 7);
-        drop(t7);
-        assert_eq!(reg.min_pinned(), u64::MAX);
-    }
-
-    #[test]
-    fn region_writer_places_slots_exactly() {
-        let arena = Arena::new(4096);
-        // SAFETY: fresh arena, single region, cursors committed below.
-        let mut region = unsafe { arena.region(0, 2, 0, 1) };
-        let c0 = region.write_chunk(Chunk::from_sorted(&[1, 2]));
-        let c1 = region.write_chunk(Chunk::from_sorted(&[3]));
-        assert_eq!((c0, c1), (0, 1));
-        // SAFETY: the sole region writer is finished; its range tiles the
-        // committed extents exactly.
-        unsafe { arena.commit_regions(2, 1) };
-        assert_eq!(arena.used(), 2 * CHUNK_SLOT + INTERIOR_SLOT);
-        // SAFETY: slot 0 was written above and never retired.
-        let read = unsafe { arena.chunk(0) };
-        assert_eq!(read.as_slice(), &[1, 2]);
+        assert_eq!(arena.interior_ptr(InteriorIdx(0)).addr() % INTERIOR_SLOT, 0);
     }
 
     #[test]
@@ -1413,8 +964,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "exceeds MAX_CAPACITY")]
     fn over_max_capacity_panics() {
-        // The assert fires before any allocation happens, so this test
-        // does not actually try to reserve >32 GiB.
+        // The assert fires before any allocation happens.
         let _ = Arena::new(Arena::MAX_CAPACITY + 1);
     }
 }

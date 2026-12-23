@@ -1,20 +1,22 @@
 //! Heterogeneous graph representation for multi-relational GNN sampling.
 //!
-//! A `HeteroGraph` holds multiple CSR matrices (one per edge type) plus type metadata.
-//! Each edge type's CSR uses per-type local node IDs: source IDs are local to the
-//! source node type, destination IDs are local to the destination node type.
+//! A `HeteroGraph` holds one adjacency per edge type plus type metadata.
+//! Node IDs are local to their type: source IDs to the source node type,
+//! destination IDs to the destination node type.
 
-use crate::graph::csr::MAX_NODES;
-use crate::graph::{Graph, GraphValidationMode, NodeId};
-use rayon::prelude::*;
+use crate::graph::NodeId;
+use crate::graph::build::{self, EdgeList};
+use crate::graph::csr::{Csr, MAX_NODES};
 use std::collections::HashMap;
-use std::sync::OnceLock;
 
 /// Integer identifier for a node type.
 pub type NodeTypeId = u8;
 
 /// Integer identifier for an edge type.
 pub type EdgeTypeId = u8;
+
+/// Most node types, and most edge types, one graph can hold.
+pub(crate) const MAX_TYPES: usize = u8::MAX as usize;
 
 /// Metadata for a node type.
 #[derive(Debug, Clone)]
@@ -31,89 +33,67 @@ pub struct EdgeTypeMeta {
     pub dst_type: NodeTypeId,
 }
 
-/// A heterogeneous graph: multiple CSR matrices indexed by edge type.
+/// A heterogeneous graph: one incoming adjacency per edge type.
 ///
-/// Each edge type has its own CSR graph using per-type local node IDs.
-/// For example, in a ("user", "votes", "post") edge type, source IDs
-/// are local to the "user" type and destination IDs are local to "post".
+/// Sampling expands a node along the edges that point into it, so each
+/// relation is stored by destination. For example, a ("user", "votes",
+/// "post") relation holds, for every post, the users who voted on it.
 ///
-/// Construction proves, for every edge type: monotone CSR offsets, no
-/// edges from rows at or past the source type's count, and every
-/// destination below the destination type's count. Consumers index
-/// per-type arrays by destination with no range check.
+/// Every stored source is below its source type's node count and every
+/// relation has one row per node of its destination type, so consumers
+/// index per-type arrays with no range check.
 #[derive(Debug, Clone)]
 pub struct HeteroGraph {
     node_types: Vec<NodeTypeMeta>,
     node_type_index: HashMap<String, NodeTypeId>,
     edge_types: Vec<EdgeTypeMeta>,
     edge_type_index: HashMap<(String, String, String), EdgeTypeId>,
-    /// Per-edge-type CSR graph. csr_graphs[edge_type_id] is the CSR for that edge type.
-    csr_graphs: Vec<Graph>,
-    /// Per-edge-type incoming adjacency, built on first use.
-    in_adjacency: OnceLock<Vec<InAdjacency>>,
+    /// Indexed by edge type ID.
+    in_adjacency: Vec<InAdjacency>,
 }
 
 /// Incoming adjacency of one edge type: for each destination node, the
-/// source nodes with an edge into it, in stored edge order.
+/// source nodes with an edge into it.
 ///
-/// Built by [`HeteroGraph::in_adjacency`]. Rows past the source type's count
-/// and destinations past the destination type's count are dropped while
-/// building, so every stored source is in range for its node type.
-#[derive(Debug, Clone, Default)]
-pub struct InAdjacency {
-    offsets: Vec<u64>,
-    sources: Vec<NodeId>,
-}
+/// A [`Csr`] proven `Full` whose rows are the destination type's nodes and
+/// whose entries are source IDs.
+#[derive(Debug, Clone)]
+pub struct InAdjacency(Csr);
 
 impl InAdjacency {
-    /// Transpose `csr` (rows are sources) into per-destination source lists.
-    fn transpose(csr: &Graph, num_src: usize, num_dst: usize) -> Self {
-        let view = csr.csr_view();
-        let rows = view.num_nodes().min(num_src) as NodeId;
-
-        let mut offsets = vec![0u64; num_dst + 1];
-        for s in 0..rows {
-            for &d in view.neighbors(s) {
-                if (d as usize) < num_dst {
-                    offsets[d as usize + 1] += 1;
-                }
-            }
-        }
-        for i in 1..offsets.len() {
-            offsets[i] += offsets[i - 1];
-        }
-
-        let mut cursor = offsets[..num_dst].to_vec();
-        let mut sources = vec![0 as NodeId; offsets[num_dst] as usize];
-        for s in 0..rows {
-            for &d in view.neighbors(s) {
-                if let Some(slot) = cursor.get_mut(d as usize) {
-                    sources[*slot as usize] = s;
-                    *slot += 1;
-                }
-            }
-        }
-        Self { offsets, sources }
-    }
-
     /// Sources with an edge into `dst`; empty when `dst` is out of range.
-    #[inline]
+    #[inline(always)]
     pub fn sources(&self, dst: NodeId) -> &[NodeId] {
-        let d = dst as usize;
-        match (self.offsets.get(d), self.offsets.get(d + 1)) {
-            (Some(&start), Some(&end)) => &self.sources[start as usize..end as usize],
-            _ => &[],
-        }
+        self.0.neighbors(dst)
     }
 
     /// Offset array (`num_dst + 1` entries), for prefetching.
-    #[inline]
+    #[inline(always)]
     pub fn offsets(&self) -> &[u64] {
-        &self.offsets
+        self.0.offsets()
+    }
+
+    /// The adjacency as a CSR over destinations, with its per-edge columns.
+    #[inline(always)]
+    pub fn as_csr(&self) -> &Csr {
+        &self.0
+    }
+
+    /// Wrap a CSR that already lists sources by destination.
+    pub(crate) fn from_csr(csr: Csr, num_src: usize, num_dst: usize) -> Result<Self, String> {
+        if (csr.num_nodes(), csr.num_dst_nodes()) != (num_dst, num_src) {
+            return Err(format!(
+                "adjacency is {} by {}, its types need {num_dst} by {num_src}",
+                csr.num_nodes(),
+                csr.num_dst_nodes()
+            ));
+        }
+        csr.validate().map_err(|e| e.to_string())?;
+        Ok(Self(csr))
     }
 }
 
-/// Errors returned when constructing a [`HeteroGraph`] via [`HeteroGraph::try_from_parts`].
+/// Errors returned when constructing a [`HeteroGraph`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeteroBuildError {
     TooManyNodeTypes(usize),
@@ -125,7 +105,7 @@ pub enum HeteroBuildError {
     DuplicateEdgeType(String, String, String),
     /// A node type's count exceeds the `u32` node-id space.
     NodeTypeTooLarge(String, usize),
-    /// An edge type's CSR does not fit its endpoint types.
+    /// An edge type's edges do not fit its endpoint types.
     InvalidEdgeType {
         src: String,
         rel: String,
@@ -137,8 +117,8 @@ pub enum HeteroBuildError {
 impl std::fmt::Display for HeteroBuildError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TooManyNodeTypes(n) => write!(f, "too many node types ({n}, max 255)"),
-            Self::TooManyEdgeTypes(n) => write!(f, "too many edge types ({n}, max 255)"),
+            Self::TooManyNodeTypes(n) => write!(f, "too many node types ({n}, max {MAX_TYPES})"),
+            Self::TooManyEdgeTypes(n) => write!(f, "too many edge types ({n}, max {MAX_TYPES})"),
             Self::UnknownNodeType(name) => write!(f, "unknown node type: {name}"),
             Self::DuplicateNodeType(name) => write!(f, "duplicate node type: {name}"),
             Self::DuplicateEdgeType(src, rel, dst) => {
@@ -158,49 +138,37 @@ impl std::fmt::Display for HeteroBuildError {
     }
 }
 
-/// Prove `csr` fits an edge type from `src_count` sources to `dst_count`
-/// destinations.
+/// Transpose a CSR over sources into the incoming adjacency of an edge type
+/// from `src_count` sources to `dst_count` destinations.
 ///
 /// Rows past `src_count` are allowed only when empty, so CSRs built over a
-/// shared, larger row count stay valid. With monotone offsets that is one
-/// comparison. Destinations are scanned unless the CSR's own `Full` proof
-/// already bounds them.
-fn check_edge_type(csr: &Graph, src_count: usize, dst_count: usize) -> Result<(), String> {
-    csr.validate_with_mode(GraphValidationMode::OffsetsOnly)
-        .map_err(|e| e.to_string())?;
+/// shared, larger row count stay valid.
+fn incoming(csr: &Csr, src_count: usize, dst_count: usize) -> Result<InAdjacency, String> {
+    csr.validate().map_err(|e| e.to_string())?;
     if csr.num_nodes() > src_count {
-        let tail = csr.edge_offset(src_count as NodeId);
-        if tail != csr.num_edges() as u64 {
+        let past = csr.num_edges() as u64 - csr.edge_offset(src_count as NodeId);
+        if past != 0 {
             return Err(format!(
-                "{} edges leave source ids at or past the source type's count {src_count}",
-                csr.num_edges() as u64 - tail
+                "{past} edges leave source ids at or past the source type's count {src_count}"
             ));
         }
     }
-    let bounded = csr.validated() == GraphValidationMode::Full && csr.num_dst_nodes() <= dst_count;
-    if !bounded {
-        let edges = csr.edges();
-        let bad = if edges.len() > 100_000 {
-            edges
-                .par_iter()
-                .position_any(|&d| (d as usize) >= dst_count)
-        } else {
-            edges.iter().position(|&d| (d as usize) >= dst_count)
-        };
-        if let Some(i) = bad {
-            return Err(format!(
-                "destination {} at edge {i} is not below the destination type's count {dst_count}",
-                edges[i]
-            ));
-        }
+    if csr.num_dst_nodes() > dst_count
+        && let Some(i) = csr.edges().iter().position(|&d| (d as usize) >= dst_count)
+    {
+        return Err(format!(
+            "destination {} at edge {i} is not below the destination type's count {dst_count}",
+            csr.edges()[i]
+        ));
     }
-    Ok(())
+    Ok(InAdjacency(csr.transpose(dst_count, src_count)))
 }
 
 impl std::error::Error for HeteroBuildError {}
 
 impl HeteroGraph {
-    /// Build a heterogeneous graph from node types and edge types.
+    /// Build a heterogeneous graph from node types and one CSR over sources
+    /// per edge type.
     ///
     /// # Arguments
     /// * `node_types` - Vec of (name, count) pairs for each node type
@@ -209,15 +177,52 @@ impl HeteroGraph {
     /// Returns `Err` if there are too many types, a name repeats, an edge
     /// type references an unknown node type, or an edge type's CSR does not
     /// fit its endpoint types (see [`HeteroGraph`]'s invariants). For tests
-    /// / one-shot scripts, see [`Self::from_parts`].
-    pub fn try_from_parts(
+    /// / one-shot scripts, see [`Self::from_parts`]. Callers holding edge
+    /// lists build faster through [`Self::from_edge_lists`].
+    pub fn try_from_parts<G: Into<Csr>>(
         node_types: Vec<(String, usize)>,
-        edge_types: Vec<(String, String, String, Graph)>,
+        edge_types: Vec<(String, String, String, G)>,
     ) -> Result<Self, HeteroBuildError> {
-        if node_types.len() > 255 {
+        Self::build(node_types, edge_types, |csr, num_src, num_dst| {
+            incoming(&csr.into(), num_src, num_dst)
+        })
+    }
+
+    /// Build a heterogeneous graph from one edge list per edge type, given
+    /// as (src_type_name, relation, dst_type_name, edges).
+    ///
+    /// Errors as [`Self::try_from_parts`] does. Each node's sources keep
+    /// their input order.
+    pub fn from_edge_lists(
+        node_types: Vec<(String, usize)>,
+        edge_types: Vec<(String, String, String, EdgeList<'_>)>,
+    ) -> Result<Self, HeteroBuildError> {
+        Self::build(node_types, edge_types, |edges, num_src, num_dst| {
+            build::incoming_from_edge_list(num_src, num_dst, &edges)
+                .map(InAdjacency)
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    /// Build from adjacencies that already list sources by destination.
+    pub(crate) fn from_incoming(
+        node_types: Vec<(String, usize)>,
+        edge_types: Vec<(String, String, String, Csr)>,
+    ) -> Result<Self, HeteroBuildError> {
+        Self::build(node_types, edge_types, InAdjacency::from_csr)
+    }
+
+    /// Register every type, turning each edge type's `T` into an adjacency
+    /// for its `(source, destination)` node counts.
+    fn build<T>(
+        node_types: Vec<(String, usize)>,
+        edge_types: Vec<(String, String, String, T)>,
+        adjacency: impl Fn(T, usize, usize) -> Result<InAdjacency, String>,
+    ) -> Result<Self, HeteroBuildError> {
+        if node_types.len() > MAX_TYPES {
             return Err(HeteroBuildError::TooManyNodeTypes(node_types.len()));
         }
-        if edge_types.len() > 255 {
+        if edge_types.len() > MAX_TYPES {
             return Err(HeteroBuildError::TooManyEdgeTypes(edge_types.len()));
         }
 
@@ -239,9 +244,9 @@ impl HeteroGraph {
 
         let mut edge_type_index = HashMap::with_capacity(edge_types.len());
         let mut edge_metas = Vec::with_capacity(edge_types.len());
-        let mut csr_graphs = Vec::with_capacity(edge_types.len());
+        let mut in_adjacency = Vec::with_capacity(edge_types.len());
 
-        for (i, (src, rel, dst, graph)) in edge_types.into_iter().enumerate() {
+        for (i, (src, rel, dst, edges)) in edge_types.into_iter().enumerate() {
             let src_id = *node_type_index
                 .get(&src)
                 .ok_or_else(|| HeteroBuildError::UnknownNodeType(src.clone()))?;
@@ -255,24 +260,26 @@ impl HeteroGraph {
             {
                 return Err(HeteroBuildError::DuplicateEdgeType(src, rel, dst));
             }
-            let (src_count, dst_count) = (
+            match adjacency(
+                edges,
                 node_metas[src_id as usize].count,
                 node_metas[dst_id as usize].count,
-            );
-            if let Err(reason) = check_edge_type(&graph, src_count, dst_count) {
-                return Err(HeteroBuildError::InvalidEdgeType {
-                    src,
-                    rel,
-                    dst,
-                    reason,
-                });
+            ) {
+                Ok(adj) => in_adjacency.push(adj),
+                Err(reason) => {
+                    return Err(HeteroBuildError::InvalidEdgeType {
+                        src,
+                        rel,
+                        dst,
+                        reason,
+                    });
+                }
             }
             edge_metas.push(EdgeTypeMeta {
                 src_type: src_id,
                 relation: rel,
                 dst_type: dst_id,
             });
-            csr_graphs.push(graph);
         }
 
         Ok(Self {
@@ -280,16 +287,15 @@ impl HeteroGraph {
             node_type_index,
             edge_types: edge_metas,
             edge_type_index,
-            csr_graphs,
-            in_adjacency: OnceLock::new(),
+            in_adjacency,
         })
     }
 
     /// Build a heterogeneous graph, panicking on validation errors.
     /// Convenience wrapper over [`Self::try_from_parts`] for tests and demos.
-    pub fn from_parts(
+    pub fn from_parts<G: Into<Csr>>(
         node_types: Vec<(String, usize)>,
-        edge_types: Vec<(String, String, String, Graph)>,
+        edge_types: Vec<(String, String, String, G)>,
     ) -> Self {
         Self::try_from_parts(node_types, edge_types).expect("HeteroGraph::from_parts failed")
     }
@@ -320,10 +326,13 @@ impl HeteroGraph {
         &self.edge_types[id as usize]
     }
 
-    /// Get the CSR graph for an edge type.
-    #[inline]
-    pub fn csr(&self, edge_type: EdgeTypeId) -> &Graph {
-        &self.csr_graphs[edge_type as usize]
+    /// The edge type as a CSR over sources, destinations ascending in each
+    /// row. Transposes the stored adjacency on every call, O(edges).
+    pub fn csr(&self, edge_type: EdgeTypeId) -> Csr {
+        let meta = self.edge_type_meta(edge_type);
+        self.in_adjacency[edge_type as usize]
+            .0
+            .transpose(self.num_nodes(meta.src_type), self.num_nodes(meta.dst_type))
     }
 
     /// Number of nodes of a given type.
@@ -335,7 +344,7 @@ impl HeteroGraph {
     /// Number of edges of a given edge type.
     #[inline]
     pub fn num_edges(&self, edge_type: EdgeTypeId) -> usize {
-        self.csr_graphs[edge_type as usize].num_edges()
+        self.in_adjacency[edge_type as usize].0.num_edges()
     }
 
     /// Total number of nodes across all types.
@@ -345,10 +354,7 @@ impl HeteroGraph {
 
     /// Total number of edges across all edge types.
     pub fn total_edges(&self) -> usize {
-        self.csr_graphs
-            .iter()
-            .map(super::csr::Graph::num_edges)
-            .sum()
+        self.in_adjacency.iter().map(|adj| adj.0.num_edges()).sum()
     }
 
     /// Number of node types.
@@ -403,29 +409,16 @@ impl HeteroGraph {
     }
 
     /// Incoming adjacency of every edge type, indexed by edge type ID.
-    ///
-    /// Built on the first call — one O(edges) transpose per edge type, in
-    /// parallel — and shared by every later caller of this graph.
+    #[inline]
     pub fn in_adjacency(&self) -> &[InAdjacency] {
-        self.in_adjacency.get_or_init(|| {
-            self.edge_types
-                .par_iter()
-                .zip(self.csr_graphs.par_iter())
-                .map(|(meta, csr)| {
-                    InAdjacency::transpose(
-                        csr,
-                        self.num_nodes(meta.src_type),
-                        self.num_nodes(meta.dst_type),
-                    )
-                })
-                .collect()
-        })
+        &self.in_adjacency
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph::Graph;
 
     /// Build a Reddit-like heterogeneous graph for testing.
     ///
@@ -643,8 +636,46 @@ mod tests {
     #[test]
     fn test_rejects_node_type_past_id_space() {
         let err =
-            HeteroGraph::try_from_parts(vec![("huge".into(), MAX_NODES + 1)], vec![]).unwrap_err();
+            HeteroGraph::from_edge_lists(vec![("huge".into(), MAX_NODES + 1)], vec![]).unwrap_err();
         assert!(matches!(err, HeteroBuildError::NodeTypeTooLarge(..)));
+    }
+
+    /// Edge lists and source CSRs build the same relation; edge lists keep
+    /// input order among a destination's sources.
+    #[test]
+    fn test_edge_lists_build_the_incoming_adjacency() {
+        let types = || vec![("a".to_string(), 3), ("b".to_string(), 2)];
+        let (src, dst) = ([2, 0, 1, 0], [1, 1, 0, 1]);
+        let w = [0.5, 1.5, 2.5, 3.5];
+        let list = EdgeList::new(&src, &dst, Some(&w), None).unwrap();
+        let g =
+            HeteroGraph::from_edge_lists(types(), vec![("a".into(), "r".into(), "b".into(), list)])
+                .unwrap();
+        let adj = &g.in_adjacency()[0];
+        assert_eq!((adj.sources(0), adj.sources(1)), (&[1][..], &[2, 0, 0][..]));
+        assert!(adj.sources(2).is_empty());
+        assert_eq!(adj.as_csr().neighbor_weights(1), Some(&[0.5, 1.5, 3.5][..]));
+
+        let csr = g.csr(0);
+        assert_eq!(
+            (csr.neighbors(0), csr.neighbors(2)),
+            (&[1, 1][..], &[1][..])
+        );
+        assert_eq!(csr.neighbor_weights(0), Some(&[1.5, 3.5][..]));
+        let again =
+            HeteroGraph::try_from_parts(types(), vec![("a".into(), "r".into(), "b".into(), csr)])
+                .unwrap();
+        assert_eq!(again.in_adjacency()[0].sources(1), &[0, 0, 2]);
+
+        for (s, d, want) in [([3], [0], "node 3"), ([0], [2], "node 2")] {
+            let list = EdgeList::new(&s, &d, None, None).unwrap();
+            let err = HeteroGraph::from_edge_lists(
+                types(),
+                vec![("a".into(), "r".into(), "b".into(), list)],
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains(want), "got {err}");
+        }
     }
 
     #[test]

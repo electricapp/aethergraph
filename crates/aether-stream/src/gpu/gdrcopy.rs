@@ -62,6 +62,9 @@ unsafe extern "C" {
     fn gdr_unpin_buffer(g: *mut Gdr, handle: GdrMh) -> c_int;
     fn gdr_map(g: *mut Gdr, handle: GdrMh, va: *mut *mut c_void, size: usize) -> c_int;
     fn gdr_unmap(g: *mut Gdr, handle: GdrMh, va: *mut c_void, size: usize) -> c_int;
+    /// The header's `gdr_get_info` macro. The symbol of that bare name is
+    /// the v1 ABI, which knows only the gdrdrv backend.
+    #[link_name = "gdr_get_info_v2"]
     fn gdr_get_info(g: *mut Gdr, handle: GdrMh, info: *mut GdrInfo) -> c_int;
     fn gdr_copy_to_mapping(
         handle: GdrMh,

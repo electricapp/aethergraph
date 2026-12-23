@@ -175,6 +175,31 @@ class TestCollateToPyg:
         with pytest.raises(ValueError, match="exactly one row"):
             collate_to_pyg(batch)
 
+    @pytest.mark.requires_pyg
+    @pytest.mark.parametrize("compressed", [False, True])
+    def test_rows_name_the_inputs_they_answer(
+        self, small_graph: Graph, temp_dir: Path, compressed: bool
+    ) -> None:
+        """Every row maps back to its input positions, duplicates included,
+        whichever format the graph file is in."""
+        from aethergraph.ray import AetherGraphDatasource, collate_to_pyg
+
+        graph_path = temp_dir / "graph.bin"
+        small_graph.save(graph_path, compressed=compressed)
+        inputs = np.array([5, 5, 7, 90, 2, 7, 11], dtype=np.int64)
+        source = AetherGraphDatasource(graph_path, [3], input_nodes=inputs, batch_size=2)
+        answered: dict[int, int] = {}
+        for task in reversed(source.get_read_tasks(3)):
+            for table in task():
+                row = {name: np.asarray(table[name].to_pylist()) for name in table.column_names}
+                data = collate_to_pyg(row)
+                assert data.num_nodes == data.n_id.shape[0]
+                assert sum(data.num_sampled_nodes) == data.num_nodes
+                assert sum(data.num_sampled_edges) == data.edge_index.shape[1]
+                seeds = data.n_id[data.seed_index].tolist()
+                answered.update(zip(data.input_id.tolist(), seeds, strict=True))
+        assert [answered[i] for i in range(len(inputs))] == inputs.tolist()
+
 
 class TestRayIntegration:
     """Integration tests for full Ray workflow."""

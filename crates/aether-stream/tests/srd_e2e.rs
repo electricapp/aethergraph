@@ -4,7 +4,7 @@
 //! p4d.24xlarge, etc.) and exercises the full SRD path in loopback:
 //!   1. Open the EFA device, allocate PD + extended CQ
 //!   2. Register source + destination MRs
-//!   3. Create an SRD QP via `efadv_create_qp_ex` and transition it to RTS
+//!   3. Create an SRD QP via `efadv_create_qp_ex`, which brings it to RTS
 //!   4. Build an AH pointing at ourselves and query its AHN
 //!   5. Post an RDMA READ on the SRD QP addressed via that AH
 //!   6. Drain the extended CQ and verify the destination buffer now holds
@@ -15,10 +15,13 @@
 
 #![cfg(all(target_os = "linux", feature = "efa"))]
 
+use aether_stream::feature_table::FeatureTable;
 use aether_stream::rdma::ffi::{IBV_ACCESS_LOCAL_WRITE, IBV_ACCESS_REMOTE_READ, IBV_WC_SUCCESS};
 use aether_stream::rdma::srd::{
-    DEFAULT_SRD_QKEY, DEFAULT_SRD_QP_CAP, LocalBuf, RemoteBuf, SrdAddressHandle, SrdContext, SrdQp,
+    DEFAULT_SRD_QKEY, DEFAULT_SRD_QP_CAP, LocalBuf, RemoteBuf, SrdAddressHandle, SrdAdvertisement,
+    SrdContext, SrdFeatureClient, SrdQp, SrdShardedFeatureClient, serve_srd_control_plane,
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// EFA ships with its routable GID at index 0 on AWS (unlike RoCE where it's
@@ -49,7 +52,6 @@ fn srd_rdma_read_loopback_bytes_match() {
     // -- context + QP --------------------------------------------------
     let ctx = SrdContext::open(64, EFA_GID_INDEX).expect("SrdContext::open");
     let qp = SrdQp::create(&ctx, &DEFAULT_SRD_QP_CAP).expect("SrdQp::create");
-    qp.bring_up().expect("RESET→INIT→RTR→RTS");
 
     // -- buffers -------------------------------------------------------
     const LEN: usize = 4096;
@@ -145,10 +147,10 @@ fn srd_endpoint_has_qpn_and_ahn() {
     );
 }
 
-/// Small pipelined run to confirm per-CQE ordering on SRD (EFA SRD
-/// preserves per-QP ordering for signaled completions).
+/// Small pipelined run: every READ completes exactly once and lands in its own
+/// slot. SRD is reliable but unordered, so completions may arrive in any order.
 #[test]
-fn srd_four_reads_in_order() {
+fn srd_four_reads_complete_once_each() {
     skip_if_no_srd!();
 
     const LEN: usize = 256;
@@ -156,7 +158,6 @@ fn srd_four_reads_in_order() {
 
     let ctx = SrdContext::open(16, EFA_GID_INDEX).expect("ctx");
     let qp = SrdQp::create(&ctx, &DEFAULT_SRD_QP_CAP).expect("qp");
-    qp.bring_up().expect("bring_up");
 
     // Fill src with a per-slot signature so each RDMA READ lands in a
     // different destination slot with a distinguishable payload.
@@ -202,23 +203,158 @@ fn srd_four_reads_in_order() {
     }
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    let mut seen = 0usize;
-    while seen < N {
+    let mut seen = Vec::with_capacity(N);
+    while seen.len() < N {
         match ctx.poll_one().expect("poll") {
             Some(snap) => {
-                assert_eq!(snap.status, IBV_WC_SUCCESS, "wc {seen}: {snap:?}");
-                assert_eq!(snap.wr_id, (seen as u64) + 10, "out-of-order wr_id");
-                seen += 1;
+                assert_eq!(snap.status, IBV_WC_SUCCESS, "wc {}: {snap:?}", seen.len());
+                seen.push(snap.wr_id);
             }
             None => {
                 if Instant::now() > deadline {
-                    panic!("stuck: drained {seen}/{N}");
+                    panic!("stuck: drained {}/{N}", seen.len());
                 }
                 std::hint::spin_loop();
             }
         }
     }
+    seen.sort_unstable();
+    assert_eq!(seen, (10..10 + N as u64).collect::<Vec<_>>());
     assert_eq!(&dst[..], &src[..], "all {N} reads must land correctly");
+}
+
+/// Serve `table` over SRD from this process; returns the control address and
+/// the advertisement. Everything the server holds is leaked.
+fn serve(table: &'static FeatureTable) -> (String, SrdAdvertisement) {
+    let ctx: &'static SrdContext = Box::leak(Box::new(
+        SrdContext::open(64, EFA_GID_INDEX).expect("server ctx"),
+    ));
+    // SAFETY: the table is leaked, so the range outlives every READ.
+    let mr = unsafe {
+        ctx.reg_mr(
+            table.base_addr() as *mut u8,
+            table.total_size(),
+            IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ,
+        )
+    }
+    .expect("server mr");
+    let qp = SrdQp::create(ctx, &DEFAULT_SRD_QP_CAP).expect("server qp");
+    let adv = SrdAdvertisement {
+        base_addr: table.base_addr(),
+        rkey: mr.rkey(),
+        schema: table.schema(),
+        endpoint: qp.endpoint(ctx),
+    };
+    Box::leak(Box::new((mr, qp)));
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    let (bind, served) = (addr.clone(), adv.clone());
+    std::thread::spawn(move || serve_srd_control_plane(&bind, &served, ctx));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::net::TcpStream::connect(&addr).is_err() {
+        assert!(Instant::now() < deadline, "server never bound {addr}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    (addr, adv)
+}
+
+fn leak_table(nodes: usize, dim: usize) -> &'static FeatureTable {
+    Box::leak(Box::new(
+        FeatureTable::new(nodes, dim, vec![]).expect("table"),
+    ))
+}
+
+/// One client and a sharded one return the same rows, in node order.
+#[test]
+fn srd_gather_returns_rows_in_node_order() {
+    skip_if_no_srd!();
+    const NODES: usize = 200;
+    const DIM: usize = 24;
+    let table = leak_table(NODES, DIM);
+    for n in 0..NODES {
+        let row: Vec<f32> = (0..DIM).map(|d| (n * 100 + d) as f32).collect();
+        table.write_node(n, &row);
+    }
+    let (addr, adv) = serve(table);
+    let nodes: Vec<usize> = (0..NODES).rev().step_by(3).collect();
+    let stride = adv.schema.slot_size;
+    let first_lane = |rows: &[u8], i: usize| {
+        let at = i * stride + adv.schema.feature_offset_in_slot;
+        f32::from_le_bytes(rows[at..at + 4].try_into().unwrap())
+    };
+
+    let mut one = SrdFeatureClient::connect(&addr, EFA_GID_INDEX, NODES).expect("connect");
+    for take in [nodes.len(), 5, 1, 0] {
+        let rows = one.gather(&nodes[..take]).expect("gather").to_vec();
+        assert_eq!(rows.len(), take * stride, "exactly the rows asked for");
+        for (i, &n) in nodes[..take].iter().enumerate() {
+            assert_eq!(first_lane(&rows, i), (n * 100) as f32, "row {i}");
+        }
+
+        let mut sharded =
+            SrdShardedFeatureClient::connect(&addr, EFA_GID_INDEX, 3, NODES).expect("sharded");
+        let blocks = sharded.gather(&nodes[..take]).expect("sharded gather");
+        assert_eq!(blocks.concat(), rows, "{take} nodes over 3 shards");
+    }
+}
+
+/// A row nobody wrote fails at once, by name; a row a writer is holding is
+/// waited for.
+#[test]
+fn srd_gather_tells_unwritten_rows_from_contended_ones() {
+    skip_if_no_srd!();
+    let table = leak_table(8, 4);
+    for n in [0usize, 1, 2, 4, 5, 6, 7] {
+        table.write_node(n, &[n as f32; 4]);
+    }
+    let (addr, adv) = serve(table);
+    let mut client = SrdFeatureClient::connect(&addr, EFA_GID_INDEX, 8).expect("connect");
+
+    let started = Instant::now();
+    let err = client.gather(&[1, 3, 2]).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    assert!(err.to_string().contains("node 3"), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "not retried"
+    );
+
+    // Hold node 2 mid-write for longer than any burst of immediate re-reads.
+    let head = (adv.base_addr + 2 * adv.schema.slot_size as u64) as *const AtomicU64;
+    // SAFETY: the table is leaked; a slot starts with its aligned head word.
+    let head: &'static AtomicU64 = unsafe { &*head };
+    head.fetch_add(1, Ordering::SeqCst);
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        head.fetch_sub(1, Ordering::SeqCst);
+    });
+    client.gather(&[1, 2]).expect("the row settles");
+    writer.join().unwrap();
+}
+
+/// A client whose queues could lose completions is refused at construction.
+#[test]
+fn srd_client_refuses_queues_shallower_than_its_window() {
+    skip_if_no_srd!();
+    let (_addr, adv) = serve(leak_table(4, 4));
+    let build = |cq: u32, max_inflight: usize| {
+        let ctx = SrdContext::open(cq, EFA_GID_INDEX).expect("ctx");
+        let qp = SrdQp::create(&ctx, &DEFAULT_SRD_QP_CAP).expect("qp");
+        SrdFeatureClient::from_components(ctx, qp, adv.clone(), max_inflight).map(|_| ())
+    };
+    assert!(build(64, 64).is_ok());
+    assert!(build(64, 65).is_err(), "CQ too shallow");
+    assert!(build(8192, 4097).is_err(), "send queue too shallow");
+    assert!(build(64, 0).is_err());
+
+    let (a, b) = (
+        SrdContext::open(64, EFA_GID_INDEX).expect("a"),
+        SrdContext::open(64, EFA_GID_INDEX).expect("b"),
+    );
+    let foreign = SrdQp::create(&a, &DEFAULT_SRD_QP_CAP).expect("qp");
+    assert!(SrdFeatureClient::from_components(b, foreign, adv, 4).is_err());
 }
 
 /// Ablation harness for the SRD QP-cap sizing question. Every combination
@@ -248,11 +384,8 @@ fn srd_qp_cap_ablation() {
         };
         let ctx = SrdContext::open(cq, EFA_GID_INDEX)
             .unwrap_or_else(|e| panic!("shape {name}: ctx open cq={cq}: {e}"));
-        let qp = SrdQp::create(&ctx, &cap)
+        let _qp = SrdQp::create(&ctx, &cap)
             .unwrap_or_else(|e| panic!("shape {name}: qp create {send_wr}/{recv_wr}: {e}"));
-        qp.bring_up().unwrap_or_else(|e| {
-            panic!("shape {name}: bring_up cq={cq} send={send_wr} recv={recv_wr}: {e}")
-        });
         eprintln!("shape {name}: OK cq={cq} send_wr={send_wr} recv_wr={recv_wr}");
     }
 }
@@ -399,7 +532,6 @@ fn bench_srd_rdma_read_latency() {
 
     let ctx = SrdContext::open(2048, EFA_GID_INDEX).expect("ctx");
     let qp = SrdQp::create(&ctx, &DEFAULT_SRD_QP_CAP).expect("qp");
-    qp.bring_up().expect("bring_up");
     let ah = SrdAddressHandle::create(&ctx, &ctx.gid()).expect("ah");
 
     eprintln!("\n=== EFA SRD RDMA READ latency (1 inflight, loopback) ===");

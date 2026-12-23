@@ -2,17 +2,15 @@
 //!
 //! Exercises the feature-gather pipeline on a box that has CUDA but no
 //! peer-memory module — the NIC writes into a regular host buffer, the CPU
-//! stages the bytes into VRAM, and the seqlock kernel verifies each slot.
-//! Mirrors the two-snapshot protocol: each slot is READ twice, sequentially,
-//! into two host regions that become the kernel's two staging inputs.
+//! stages the bytes into VRAM, and the validate kernel checks each slot's stamp.
 //! Requires a loaded RDMA device and a CUDA-capable GPU; otherwise the test
 //! skips cleanly.
 
 #![cfg(all(target_os = "linux", feature = "rdma", feature = "gpudirect"))]
 
 use aether_stream::feature_table::FeatureTable;
-use aether_stream::gpu::kernel::SeqlockValidator;
-use aether_stream::gpu::kernels::validate::StagingRegions;
+use aether_stream::gpu::kernels::SeqlockValidator;
+use aether_stream::gpu::kernels::validate::StagingRegion;
 use aether_stream::rdma::context::RdmaContext;
 use aether_stream::rdma::ffi::*;
 use aether_stream::rdma::layout::SlotGeometry;
@@ -36,16 +34,13 @@ fn cuda_available() -> bool {
 /// Drain the client CQ until a single completion shows up, mirroring
 /// `softroce_e2e::drain_one_completion`. Duplicated here to keep the test
 /// file self-contained.
-fn drain_one_completion(
-    qp: &RdmaQp,
-    ctx: &RdmaContext,
-    deadline: Duration,
-) -> Result<IbvWc, String> {
+fn drain_one_completion(qp: &RdmaQp, deadline: Duration) -> Result<IbvWc, String> {
     let start = Instant::now();
     let mut wcs = [IbvWc::default(); 32];
     loop {
         let n = qp
-            .poll_cq(ctx, &mut wcs)
+            .send_cq()
+            .poll(&mut wcs)
             .map_err(|e| format!("poll_cq: {e}"))?;
         if n > 0 {
             return Ok(wcs[0]);
@@ -106,18 +101,14 @@ fn rdma_into_host_then_memcpy_into_vram_and_validate() {
     let client_ctx = RdmaContext::open(64, ROCE_V2_GID_INDEX).expect("client open");
     let server_qp = RdmaQp::create(&server_ctx, &DEFAULT_QP_CAP).expect("server qp");
     let client_qp = RdmaQp::create(&client_ctx, &DEFAULT_QP_CAP).expect("client qp");
-    server_qp
+    let server_qp = server_qp
         .connect(&server_ctx, &client_qp.endpoint(&client_ctx))
         .unwrap();
-    client_qp
+    let client_qp = client_qp
         .connect(&client_ctx, &server_qp.endpoint(&server_ctx))
         .unwrap();
 
-    // Two snapshot regions, back-to-back in one host buffer. Snapshot 2 is
-    // READ only after snapshot 1's completion has been drained, matching the
-    // production client's ordering.
-    let snap_len = NODES_READ * schema.slot_size;
-    let host_len = snap_len * 2;
+    let host_len = NODES_READ * schema.slot_size;
     let mut host_buf = vec![0u8; host_len];
     // SAFETY: `host_buf` owns the registered range and outlives `client_mr`,
     // which is dropped before the buffer at end of test.
@@ -126,25 +117,21 @@ fn rdma_into_host_then_memcpy_into_vram_and_validate() {
             .expect("client reg_mr");
     let client_lkey = client_mr.lkey();
 
-    // --- RDMA READ both snapshots of NODES_READ slots -------------------------
+    // --- RDMA READ NODES_READ slots --------------------------------------------
     let server_base = server_table.base_addr();
     let host_base = host_buf.as_mut_ptr() as u64;
-    for snapshot in 0..2usize {
-        let reads: Vec<RdmaRead> = (0..NODES_READ)
-            .map(|i| RdmaRead {
-                local_addr: host_base + (snapshot * snap_len + i * schema.slot_size) as u64,
-                local_lkey: client_lkey,
-                remote_addr: server_base + (i * schema.slot_size) as u64,
-                remote_rkey: server_rkey,
-                length: schema.slot_size as u32,
-            })
-            .collect();
-
-        client_qp.post_reads(&reads).expect("post_reads");
-        let wc = drain_one_completion(&client_qp, &client_ctx, Duration::from_secs(5))
-            .expect("CQ drain");
-        assert_eq!(wc.status, IBV_WC_SUCCESS, "RDMA READ must succeed");
-    }
+    let reads: Vec<RdmaRead> = (0..NODES_READ)
+        .map(|i| RdmaRead {
+            local_addr: host_base + (i * schema.slot_size) as u64,
+            local_lkey: client_lkey,
+            remote_addr: server_base + (i * schema.slot_size) as u64,
+            remote_rkey: server_rkey,
+            length: schema.slot_size as u32,
+        })
+        .collect();
+    client_qp.post_reads(&reads).expect("post_reads");
+    let wc = drain_one_completion(&client_qp, Duration::from_secs(5)).expect("CQ drain");
+    assert_eq!(wc.status, IBV_WC_SUCCESS, "RDMA READ must succeed");
 
     // --- Stage the host buffer in VRAM and run the validator -----------------
     let cuda_ctx = CudaContext::new(0).expect("CUDA init");
@@ -154,22 +141,23 @@ fn rdma_into_host_then_memcpy_into_vram_and_validate() {
     stream
         .memcpy_htod(&host_buf, &mut staging)
         .expect("H2D memcpy");
-    let staging1_ptr = {
+    let staging_ptr = {
         let (p, _g) = staging.device_ptr_mut(&stream);
         p
     };
-    let staging2_ptr = staging1_ptr + snap_len as u64;
 
     let geometry = SlotGeometry::from_schema(&schema).expect("table geometry");
-    // SAFETY: `staging` holds both snapshot regions of NODES_READ slots and
-    // outlives the validate below.
-    let regions = unsafe { StagingRegions::new(staging1_ptr, staging2_ptr, NODES_READ, geometry) }
-        .expect("staging regions");
+    // SAFETY: `staging` holds NODES_READ slots and outlives the validate below.
+    let region =
+        unsafe { StagingRegion::new(staging_ptr, NODES_READ, geometry) }.expect("staging region");
     let mut validator = SeqlockValidator::new(&cuda_ctx, &stream, NODES_READ, &geometry)
         .expect("SeqlockValidator nvrtc compile");
 
+    let mut output: CudaSlice<f32> = stream
+        .alloc_zeros(NODES_READ * FEATURE_DIM)
+        .expect("alloc output");
     let retries = validator
-        .validate(&regions, NODES_READ)
+        .validate(&region, NODES_READ, &mut output)
         .expect("kernel launch");
     assert_eq!(
         retries, 0,
@@ -177,10 +165,9 @@ fn rdma_into_host_then_memcpy_into_vram_and_validate() {
     );
 
     // --- Read compacted output back and assert byte-for-byte match -----------
-    let output = validator.output();
     let mut host_out = vec![0.0f32; NODES_READ * FEATURE_DIM];
     stream
-        .memcpy_dtoh(output, &mut host_out)
+        .memcpy_dtoh(&output, &mut host_out)
         .expect("D2H output readback");
 
     for (i, expected_feats) in expected.iter().enumerate() {

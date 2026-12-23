@@ -35,13 +35,33 @@ fn main() {
         build.compile("aether_ibv_shim");
         println!("cargo:rerun-if-changed=csrc/ibv_shim.c");
 
-        // Cross-check our #[repr(C)] ibverbs mirrors against the real headers.
-        // The file is only `_Static_assert`s, so it compiles to an empty object
-        // but fails the build on any ABI drift. Separate `cc::Build` so it
-        // cannot perturb the shim's compile flags.
-        cc::Build::new()
-            .file("csrc/abi_assert.c")
-            .compile("aether_abi_assert");
+        // Check our ibverbs mirrors against the installed headers: layouts in
+        // abi_assert.c, constants generated from the Rust definitions. Both
+        // are only `_Static_assert`s — an empty object, or a failed build.
+        let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
+        let consts = format!("{out_dir}/abi_consts.c");
+        let mut asserts = String::from("#include <infiniband/verbs.h>\n");
+        if efa {
+            asserts.push_str("#include <infiniband/efadv.h>\n");
+        }
+        for src in [
+            Some("../aether-mem/src/hooks/rdma.rs"),
+            Some("src/rdma/ffi.rs"),
+            efa.then_some("src/rdma/efa_ffi.rs"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            asserts.push_str(&const_asserts(src));
+            println!("cargo:rerun-if-changed={src}");
+        }
+        std::fs::write(&consts, asserts).expect("write abi_consts.c");
+        let mut abi = cc::Build::new();
+        abi.file("csrc/abi_assert.c").file(&consts);
+        if efa {
+            abi.define("AETHER_EFA_SHIM", None);
+        }
+        abi.compile("aether_abi_assert");
         println!("cargo:rerun-if-changed=csrc/abi_assert.c");
 
         println!("cargo:rerun-if-changed=build.rs");
@@ -130,4 +150,25 @@ fn main() {
             }
         }
     }
+}
+
+/// One `_Static_assert` per `pub const IBV_*` / `EFADV_*` in `path`, comparing
+/// it to the header symbol of the same name. The initializers are integer
+/// expressions, which read the same in C.
+fn const_asserts(path: &str) -> String {
+    let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    src.lines()
+        .filter_map(|line| line.strip_prefix("pub const "))
+        .filter(|decl| decl.starts_with("IBV_") || decl.starts_with("EFADV_"))
+        .map(|decl| {
+            let (name, value) = decl
+                .split_once(": ")
+                .and_then(|(name, rest)| {
+                    let (_ty, value) = rest.split_once(" = ")?;
+                    Some((name, value.strip_suffix(';')?))
+                })
+                .unwrap_or_else(|| panic!("{path}: cannot pin `{decl}` to the C headers"));
+            format!("_Static_assert(({name}) == ({value}), \"{name}\");\n")
+        })
+        .collect()
 }

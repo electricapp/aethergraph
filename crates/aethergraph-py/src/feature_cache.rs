@@ -1,12 +1,13 @@
 use aethergraph_core::features::{FeatureCache, FeatureCacheConfig};
-use numpy::{PyArray1, PyArrayMethods};
+use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray1};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use pyo3_async_runtimes::tokio::future_into_py;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::error::cache_error;
+use crate::error::{NodeIds, cache_error, copy_array1};
 
 /// Python wrapper for FeatureCacheConfig.
 #[pyclass(name = "FeatureCacheConfig", from_py_object)]
@@ -24,11 +25,13 @@ impl PyFeatureCacheConfig {
     ///     cpu_capacity: Maximum number of features in CPU cache
     ///     feature_dim: Feature vector dimension
     ///     nvme_path: Path to NVMe storage for cold features. Required —
-    ///         the cache always spills cold features to this directory.
+    ///         every inserted row is written to a file in this directory.
     ///     cold_store_path: Optional feature-store file to compress into a
     ///         resident backing tier. With it, a node in no other tier
     ///         decompresses out of its block instead of raising, so the
-    ///         cache becomes a complete feature source.
+    ///         cache becomes a complete feature source. Sparse or repetitive
+    ///         features shrink many times over; dense float embeddings
+    ///         barely compress, so the tier costs nearly the raw matrix.
     ///     cold_level: zstd level for that tier (1-22, default 12).
     ///
     /// Returns:
@@ -47,11 +50,11 @@ impl PyFeatureCacheConfig {
         cold_store_path: Option<PathBuf>,
         cold_level: i32,
     ) -> PyResult<Self> {
-        if feature_dim == 0 {
+        let Some(feature_dim) = NonZeroUsize::new(feature_dim) else {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "feature_dim must be > 0",
             ));
-        }
+        };
         if gpu_capacity == 0 && cpu_capacity == 0 {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "at least one of gpu_capacity / cpu_capacity must be > 0",
@@ -72,12 +75,9 @@ impl PyFeatureCacheConfig {
             inner: FeatureCacheConfig {
                 gpu_capacity,
                 cpu_capacity,
-                feature_dim,
-                nvme_path: Some(nvme_path),
-                warmup_frequencies: None,
-                pin_ratio: 0.8,
                 cold_store_path,
                 cold_level,
+                ..FeatureCacheConfig::new(nvme_path, feature_dim)
             },
         })
     }
@@ -94,15 +94,12 @@ impl PyFeatureCacheConfig {
 
     #[getter]
     fn feature_dim(&self) -> usize {
-        self.inner.feature_dim
+        self.inner.feature_dim.get()
     }
 
     #[getter]
-    fn nvme_path(&self) -> Option<String> {
-        self.inner
-            .nvme_path
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string())
+    fn nvme_path(&self) -> String {
+        self.inner.nvme_path.to_string_lossy().into_owned()
     }
 
     #[getter]
@@ -119,14 +116,30 @@ impl PyFeatureCacheConfig {
     }
 
     fn __repr__(&self) -> String {
-        let nvme_str = match &self.inner.nvme_path {
-            Some(p) => p.display().to_string(),
-            None => "None".to_string(),
-        };
         format!(
             "FeatureCacheConfig(gpu_capacity={}, cpu_capacity={}, feature_dim={}, nvme_path={})",
-            self.inner.gpu_capacity, self.inner.cpu_capacity, self.inner.feature_dim, nvme_str
+            self.inner.gpu_capacity,
+            self.inner.cpu_capacity,
+            self.inner.feature_dim,
+            self.inner.nvme_path.display()
         )
+    }
+}
+
+/// A feature row argument: a float32 array, copied in one pass, or any
+/// sequence of floats.
+#[derive(FromPyObject)]
+enum FeatureRow<'py> {
+    Array(PyReadonlyArray1<'py, f32>),
+    Sequence(Vec<f32>),
+}
+
+impl FeatureRow<'_> {
+    fn into_vec(self) -> PyResult<Vec<f32>> {
+        match self {
+            Self::Array(row) => copy_array1(row),
+            Self::Sequence(row) => Ok(row),
+        }
     }
 }
 
@@ -144,7 +157,7 @@ impl PyFeatureCache {
     ///     config: FeatureCacheConfig with capacity and dimension settings
     ///
     /// Returns:
-    ///     Coroutine that resolves to FeatureCache instance
+    ///     asyncio.Future: Resolves to the FeatureCache
     ///
     /// Example:
     ///     config = FeatureCacheConfig(nvme_path="/tmp/feature_cache")
@@ -170,7 +183,7 @@ impl PyFeatureCache {
     /// Returns:
     ///     numpy.ndarray: Feature vector (dtype=float32)
     ///
-    /// GIL: the returned coroutine releases the GIL while it awaits the
+    /// GIL: the returned future releases the GIL while it awaits the
     /// underlying I/O, so other Python threads run concurrently. The GIL is
     /// reacquired only to materialize the numpy result.
     fn get<'py>(&self, py: Python<'py>, node: u32) -> PyResult<Bound<'py, PyAny>> {
@@ -193,38 +206,33 @@ impl PyFeatureCache {
     /// This is more efficient than calling get() multiple times.
     ///
     /// Args:
-    ///     nodes: List of node IDs
+    ///     nodes: List, integer numpy array, or CPU tensor of node IDs
     ///
     /// Returns:
     ///     numpy.ndarray: Feature matrix with shape [len(nodes), feature_dim] (dtype=float32)
     ///
     /// # Async/GIL contract
-    /// The coroutine returned by `future_into_py` runs the inner `async move`
+    /// The future returned by `future_into_py` runs the inner `async move`
     /// block on the `pyo3-async-runtimes` tokio runtime. The GIL is released
     /// across `cache.get_batch(...).await`. The `Python::attach(|py| ...)`
     /// block at the end reacquires the GIL on the worker thread purely to
     /// materialize the numpy result — `pyo3-async-runtimes` guarantees this
     /// is sound for any task it drives. Do not hand-spawn the inner future
     /// onto a different runtime, or `Python::attach` may panic.
-    fn get_batch<'py>(&self, py: Python<'py>, nodes: Vec<u32>) -> PyResult<Bound<'py, PyAny>> {
+    fn get_batch<'py>(&self, py: Python<'py>, nodes: NodeIds) -> PyResult<Bound<'py, PyAny>> {
+        let nodes = nodes.into_vec();
         let cache = Arc::clone(&self.inner);
         let feature_dim = self.inner.feature_dim();
 
         future_into_py(py, async move {
-            let features_vec = cache
+            let flat = cache
                 .get_batch(&nodes)
                 .await
                 .map_err(|e| cache_error(format!("Failed to get batch features: {e}")))?;
 
             Python::attach(|py| {
-                // Every row is `feature_dim` wide: the cache checks widths
-                // where rows enter it.
-                let num_nodes = features_vec.len();
-                let flat: Vec<f32> = features_vec.concat();
-
-                let array = PyArray1::from_vec(py, flat);
-                let array_2d = array
-                    .reshape([num_nodes, feature_dim])
+                let array_2d = PyArray1::from_vec(py, flat)
+                    .reshape([nodes.len(), feature_dim])
                     .map_err(|e| cache_error(format!("Failed to reshape array: {e}")))?;
 
                 Ok(array_2d.unbind().into_any())
@@ -232,7 +240,11 @@ impl PyFeatureCache {
         })
     }
 
-    /// Insert features for a node into the cache (async).
+    /// Insert features for a node into the cache (async), replacing any row
+    /// the node already has.
+    ///
+    /// Once the future completes, every later read returns the new row. A
+    /// read that overlaps it returns the old row or the new one, never a mix.
     ///
     /// Args:
     ///     node: Node ID
@@ -241,9 +253,10 @@ impl PyFeatureCache {
         &self,
         py: Python<'py>,
         node: u32,
-        features: Vec<f32>,
+        features: FeatureRow<'py>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let cache = Arc::clone(&self.inner);
+        let features = features.into_vec()?;
 
         future_into_py(py, async move {
             cache
@@ -259,10 +272,11 @@ impl PyFeatureCache {
     ///
     /// Returns:
     ///     dict: Dictionary with keys:
-    ///         - gpu_hits: Number of GPU cache hits
-    ///         - cpu_hits: Number of CPU cache hits
-    ///         - nvme_hits: Number of NVMe cache hits
-    ///         - cold_hits: Number of compressed backing-tier hits
+    ///         - gpu_hits: Rows served from the GPU tier
+    ///         - cpu_hits: Rows served from the CPU tier
+    ///         - nvme_hits: Rows read from NVMe; a node repeated in one
+    ///           batch is read once
+    ///         - cold_hits: Rows read from the compressed backing tier
     ///         - misses: Number of cache misses
     ///         - evictions: Number of evictions
     ///         - gpu_hit_rate: GPU hit rate percentage
@@ -271,8 +285,7 @@ impl PyFeatureCache {
     fn stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let stats = self.inner.stats();
 
-        let total_requests =
-            stats.gpu_hits + stats.cpu_hits + stats.nvme_hits + stats.cold_hits + stats.misses;
+        let total_requests = stats.total_requests();
 
         let gpu_hit_rate = if total_requests > 0 {
             (stats.gpu_hits as f64 / total_requests as f64) * 100.0
@@ -300,14 +313,17 @@ impl PyFeatureCache {
         Ok(dict.into())
     }
 
-    /// Print cache statistics to console.
-    fn print_stats(&self) {
-        self.inner.print_stats();
+    /// Print hit rates and tier occupancy through Python's `print`, so a
+    /// redirected `sys.stdout` or a notebook receives them.
+    fn print_stats(&self, py: Python<'_>) -> PyResult<()> {
+        py.import("builtins")?
+            .call_method1("print", (self.inner.summary(),))?;
+        Ok(())
     }
 
     /// `cache[node]` — awaitable shorthand for `cache.get(node)`.
     ///
-    /// Returns the coroutine; users still need to `await` it. Matches the
+    /// Returns the future; users still need to `await` it. Matches the
     /// `__getitem__` shape PyG users expect from feature stores.
     fn __getitem__<'py>(&self, py: Python<'py>, node: u32) -> PyResult<Bound<'py, PyAny>> {
         self.get(py, node)

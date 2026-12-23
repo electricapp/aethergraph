@@ -18,9 +18,12 @@ use crate::graph::{Graph, NodeId};
 use anyhow::{Context, Result, bail};
 use arrow_array::cast::AsArray;
 use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
 use std::path::Path;
 use tracing::info;
+
+/// Rows decoded per batch.
+const BATCH_ROWS: usize = 1 << 16;
 
 /// Read edges from a single Parquet file and build a CSR graph.
 ///
@@ -55,12 +58,28 @@ pub fn from_parquet_files(
     dst_col: &str,
     num_nodes: usize,
 ) -> Result<Graph> {
-    let mut src: Vec<NodeId> = Vec::new();
-    let mut dst: Vec<NodeId> = Vec::new();
-
+    // The footers give the edge count, so both arrays are allocated once.
+    let mut footers = Vec::with_capacity(paths.len());
+    let mut rows = 0usize;
     for path in paths {
         let path = path.as_ref();
-        read_edge_columns(path, src_col, dst_col, &mut src, &mut dst)?;
+        let footer = ArrowReaderMetadata::load(&open(path)?, Default::default())
+            .with_context(|| format!("read metadata: {}", path.display()))?;
+        let count = usize::try_from(footer.metadata().file_metadata().num_rows())
+            .with_context(|| format!("negative row count in {}", path.display()))?;
+        rows = rows.checked_add(count).context("row count overflows")?;
+        footers.push((path, footer));
+    }
+    let mut src: Vec<NodeId> = Vec::new();
+    let mut dst: Vec<NodeId> = Vec::new();
+    for column in [&mut src, &mut dst] {
+        column
+            .try_reserve_exact(rows)
+            .with_context(|| format!("no memory for {rows} edges"))?;
+    }
+
+    for (path, footer) in footers {
+        read_edge_columns(path, footer, src_col, dst_col, &mut src, &mut dst)?;
         info!(
             path = %path.display(),
             total_edges = src.len(),
@@ -72,6 +91,10 @@ pub fn from_parquet_files(
     Graph::from_src_dst(num_nodes, &src, &dst, None)
 }
 
+fn open(path: &Path) -> Result<std::fs::File> {
+    std::fs::File::open(path).with_context(|| format!("open {}", path.display()))
+}
+
 /// Append one file's `src_col`/`dst_col` values to `src`/`dst`.
 ///
 /// Only the two edge columns are decoded: the projection is resolved
@@ -79,14 +102,13 @@ pub fn from_parquet_files(
 /// features, timestamps, …) is never decompressed.
 fn read_edge_columns(
     path: &Path,
+    footer: ArrowReaderMetadata,
     src_col: &str,
     dst_col: &str,
     src: &mut Vec<NodeId>,
     dst: &mut Vec<NodeId>,
 ) -> Result<()> {
-    let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file)
-        .with_context(|| format!("read metadata: {}", path.display()))?;
+    let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(open(path)?, footer);
     let field_index = |name: &str| {
         builder
             .schema()
@@ -97,18 +119,17 @@ fn read_edge_columns(
     let mask = ProjectionMask::roots(builder.parquet_schema(), [src_root, dst_root]);
     let reader = builder
         .with_projection(mask)
+        .with_batch_size(BATCH_ROWS)
         .build()
         .with_context(|| format!("build reader: {}", path.display()))?;
 
     for batch in reader {
-        let batch = batch.context("read record batch")?;
+        let batch = batch.with_context(|| format!("read {}", path.display()))?;
         let column = |name: &str| {
             batch
                 .column_by_name(name)
                 .with_context(|| format!("column '{name}' not found"))
         };
-        src.reserve(batch.num_rows());
-        dst.reserve(batch.num_rows());
         append_as_u32(column(src_col)?.as_ref(), src_col, src)?;
         append_as_u32(column(dst_col)?.as_ref(), dst_col, dst)?;
     }
@@ -223,6 +244,47 @@ mod tests {
         assert_eq!(graph.num_edges(), 5);
         assert_eq!(graph.degree(0), 2); // 0→1, 0→2
         assert_eq!(graph.degree(2), 2); // 2→0, 2→3
+    }
+
+    /// Files compressed with each codec a writer may default to.
+    #[test]
+    fn reads_every_codec() {
+        use parquet::basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
+        use parquet::file::properties::WriterProperties;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edges.parquet");
+        let src: Vec<u32> = (0..5000).map(|i| i % 97).collect();
+        let dst: Vec<u32> = (0..5000).map(|i| (i * 7) % 97).collect();
+        let want = Graph::from_src_dst(97, &src, &dst, None).unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("src", DataType::UInt32, false),
+            Field::new("dst", DataType::UInt32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt32Array::from(src)),
+                Arc::new(UInt32Array::from(dst)),
+            ],
+        )
+        .unwrap();
+        for codec in [
+            Compression::UNCOMPRESSED,
+            Compression::SNAPPY,
+            Compression::GZIP(GzipLevel::default()),
+            Compression::BROTLI(BrotliLevel::default()),
+            Compression::ZSTD(ZstdLevel::default()),
+            Compression::LZ4_RAW,
+        ] {
+            let props = WriterProperties::builder().set_compression(codec).build();
+            let file = std::fs::File::create(&path).unwrap();
+            let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let graph = from_parquet(&path, "src", "dst", 97).unwrap();
+            assert_eq!(graph.edges(), want.edges(), "{codec:?}");
+        }
     }
 
     #[test]

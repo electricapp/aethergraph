@@ -1,8 +1,11 @@
-//! AF_XDP socket lifecycle — create, configure, bind.
+//! AF_XDP socket lifecycle — create, configure, bind — and the frame
+//! traffic between the socket's rings and its UMEM pool.
 
 use super::constants::*;
-use super::rings::{RxTxDesc, UmemDesc, XdpMmapOffsets, XdpRing};
+use super::rings::{ConsumerRing, ProducerRing, RxTxDesc, UmemDesc, XdpMmapOffsets, XdpRingOffset};
+use crate::umem::{FRAME_SIZE, Frame, FrameBatch, Umem};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::Arc;
 
 /// UMEM registration struct passed to `setsockopt(XDP_UMEM_REG)`.
 ///
@@ -17,7 +20,7 @@ pub struct XdpUmemReg {
     pub addr: u64,
     /// Total size in bytes.
     pub len: u64,
-    /// Size of each frame (must be 2048 or 4096).
+    /// Size of each frame.
     pub chunk_size: u32,
     /// Headroom before each frame's data (typically 0).
     pub headroom: u32,
@@ -44,15 +47,45 @@ pub struct SockaddrXdp {
     pub sxdp_shared_umem_fd: u32,
 }
 
-/// An AF_XDP socket with its four kernel-mmap'd rings.
+const _: () = assert!(size_of::<SockaddrXdp>() == 16);
+
+/// How packets reach the UMEM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindMode {
+    /// The kernel copies each packet in; works on any driver.
+    Copy,
+    /// The NIC writes the UMEM directly; needs driver support.
+    ZeroCopy,
+}
+
+impl BindMode {
+    fn flags(self) -> u16 {
+        let mode = match self {
+            Self::Copy => XDP_COPY,
+            Self::ZeroCopy => XDP_ZEROCOPY,
+        };
+        mode | XDP_USE_NEED_WAKEUP
+    }
+}
+
+/// An AF_XDP socket bound to one NIC queue, with its four kernel-mmap'd
+/// rings and the UMEM pool they carry frames of.
+///
+/// Frames in the FILL ring belong to the kernel until it delivers them.
+/// Closing the socket does not bring the undelivered ones back, so give a
+/// new socket a new [`Umem`].
 pub struct XdpSocket {
+    /// First, so the kernel stops using the rings before they unmap.
     fd: OwnedFd,
-    pub fill: XdpRing<UmemDesc>,
-    pub rx: XdpRing<RxTxDesc>,
-    pub tx: XdpRing<RxTxDesc>,
-    pub completion: XdpRing<UmemDesc>,
+    pub fill: ProducerRing<UmemDesc>,
+    pub rx: ConsumerRing<RxTxDesc>,
+    pub tx: ProducerRing<RxTxDesc>,
+    pub completion: ConsumerRing<UmemDesc>,
+    /// Frames on their way between the pool and a ring; empty between calls.
+    scratch: Vec<Frame>,
     /// Keep mmap'd regions alive
-    _ring_mmaps: Vec<MmapRegion>,
+    _ring_mmaps: [MmapRegion; 4],
+    umem: Arc<Umem>,
 }
 
 /// Owned mmap region — unmapped on drop.
@@ -63,11 +96,9 @@ struct MmapRegion {
 
 impl Drop for MmapRegion {
     fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            // SAFETY: ptr/len from our mmap call
-            unsafe {
-                libc::munmap(self.ptr as *mut libc::c_void, self.len);
-            }
+        // SAFETY: ptr/len from our mmap call
+        unsafe {
+            libc::munmap(self.ptr as *mut libc::c_void, self.len);
         }
     }
 }
@@ -78,27 +109,18 @@ unsafe impl Send for MmapRegion {}
 unsafe impl Sync for MmapRegion {}
 
 impl XdpSocket {
-    /// Create and configure an AF_XDP socket.
+    /// Create and configure an AF_XDP socket over `umem`.
     ///
     /// # Arguments
-    /// * `umem_addr` - Base address of the UMEM region
-    /// * `umem_size` - Total UMEM size in bytes
-    /// * `frame_size` - Frame size (2048 or 4096)
     /// * `ring_size` - Size of each ring (must be power of two)
     /// * `ifindex` - Network interface index
     /// * `queue_id` - NIC RX queue to bind
-    /// * `bind_flags` - XDP_COPY or XDP_ZEROCOPY
-    ///
-    /// # Safety
-    /// `umem_addr` must point to a valid, mlock'd memory region of `umem_size` bytes.
-    pub unsafe fn create(
-        umem_addr: *mut u8,
-        umem_size: usize,
-        frame_size: u32,
+    pub fn create(
+        umem: Arc<Umem>,
         ring_size: u32,
         ifindex: u32,
         queue_id: u32,
-        bind_flags: u16,
+        mode: BindMode,
     ) -> std::io::Result<Self> {
         if !ring_size.is_power_of_two() {
             return Err(std::io::Error::new(
@@ -118,84 +140,53 @@ impl XdpSocket {
 
         // 2. Register UMEM
         let umem_reg = XdpUmemReg {
-            addr: umem_addr as u64,
-            len: umem_size as u64,
-            chunk_size: frame_size,
+            addr: umem.base_addr(),
+            len: umem.total_size() as u64,
+            chunk_size: FRAME_SIZE as u32,
             headroom: 0,
             flags: 0,
             tx_metadata_len: 0,
         };
-        setsockopt_xdp(
-            fd.as_raw_fd(),
-            XDP_UMEM_REG,
-            &umem_reg as *const _ as *const libc::c_void,
-            std::mem::size_of::<XdpUmemReg>() as u32,
-        )?;
+        setsockopt_xdp(fd.as_raw_fd(), XDP_UMEM_REG, &umem_reg)?;
 
         // 3. Set ring sizes
-        let ring_size_val = ring_size;
         for opt in [
             XDP_UMEM_FILL_RING,
             XDP_UMEM_COMPLETION_RING,
             XDP_RX_RING,
             XDP_TX_RING,
         ] {
-            setsockopt_xdp(
-                fd.as_raw_fd(),
-                opt,
-                &ring_size_val as *const _ as *const libc::c_void,
-                std::mem::size_of::<u32>() as u32,
-            )?;
+            setsockopt_xdp(fd.as_raw_fd(), opt, &ring_size)?;
         }
 
         // 4. Get mmap offsets
         let offsets = getsockopt_mmap_offsets(fd.as_raw_fd())?;
 
         // 5. mmap each ring
-        let mut ring_mmaps = Vec::with_capacity(4);
-
-        // SAFETY: `fd` is the AF_XDP socket; `offsets` came from getsockopt above.
-        let fill_mmap = unsafe {
-            mmap_ring::<UmemDesc>(fd.as_raw_fd(), &offsets.fr, ring_size, XDP_PGOFF_FILL_RING)?
+        let map = |offsets: &XdpRingOffset, desc_size: usize, pgoff: u64| {
+            mmap_ring(fd.as_raw_fd(), offsets, ring_size, desc_size, pgoff)
         };
-        // SAFETY: fill_mmap.ptr is a valid mmap region for the fill ring.
-        let fill = unsafe { XdpRing::<UmemDesc>::from_mmap(fill_mmap.ptr, &offsets.fr, ring_size) };
-        ring_mmaps.push(fill_mmap);
-
-        // SAFETY: `fd` is the AF_XDP socket; `offsets` came from getsockopt above.
-        let comp_mmap = unsafe {
-            mmap_ring::<UmemDesc>(
-                fd.as_raw_fd(),
-                &offsets.cr,
-                ring_size,
-                XDP_PGOFF_COMPLETION_RING,
-            )?
-        };
-        // SAFETY: comp_mmap.ptr is a valid mmap region for the completion ring.
+        let umem_desc = size_of::<UmemDesc>();
+        let packet_desc = size_of::<RxTxDesc>();
+        let fill_map = map(&offsets.fr, umem_desc, XDP_PGOFF_FILL_RING)?;
+        let completion_map = map(&offsets.cr, umem_desc, XDP_PGOFF_COMPLETION_RING)?;
+        let rx_map = map(&offsets.rx, packet_desc, XDP_PGOFF_RX_RING)?;
+        let tx_map = map(&offsets.tx, packet_desc, XDP_PGOFF_TX_RING)?;
+        // SAFETY: each mapping is the named ring at `ring_size` entries,
+        // kept alive by `_ring_mmaps`, and wrapped exactly once.
+        let fill = unsafe { ProducerRing::from_mmap(fill_map.ptr, &offsets.fr, ring_size) };
+        // SAFETY: as above.
         let completion =
-            unsafe { XdpRing::<UmemDesc>::from_mmap(comp_mmap.ptr, &offsets.cr, ring_size) };
-        ring_mmaps.push(comp_mmap);
-
-        // SAFETY: `fd` is the AF_XDP socket; `offsets` came from getsockopt above.
-        let rx_mmap = unsafe {
-            mmap_ring::<RxTxDesc>(fd.as_raw_fd(), &offsets.rx, ring_size, XDP_PGOFF_RX_RING)?
-        };
-        // SAFETY: rx_mmap.ptr is a valid mmap region for the rx ring.
-        let rx = unsafe { XdpRing::<RxTxDesc>::from_mmap(rx_mmap.ptr, &offsets.rx, ring_size) };
-        ring_mmaps.push(rx_mmap);
-
-        // SAFETY: `fd` is the AF_XDP socket; `offsets` came from getsockopt above.
-        let tx_mmap = unsafe {
-            mmap_ring::<RxTxDesc>(fd.as_raw_fd(), &offsets.tx, ring_size, XDP_PGOFF_TX_RING)?
-        };
-        // SAFETY: tx_mmap.ptr is a valid mmap region for the tx ring.
-        let tx = unsafe { XdpRing::<RxTxDesc>::from_mmap(tx_mmap.ptr, &offsets.tx, ring_size) };
-        ring_mmaps.push(tx_mmap);
+            unsafe { ConsumerRing::from_mmap(completion_map.ptr, &offsets.cr, ring_size) };
+        // SAFETY: as above.
+        let rx = unsafe { ConsumerRing::from_mmap(rx_map.ptr, &offsets.rx, ring_size) };
+        // SAFETY: as above.
+        let tx = unsafe { ProducerRing::from_mmap(tx_map.ptr, &offsets.tx, ring_size) };
 
         // 6. Bind to NIC queue
         let addr = SockaddrXdp {
             sxdp_family: AF_XDP as u16,
-            sxdp_flags: bind_flags,
+            sxdp_flags: mode.flags(),
             sxdp_ifindex: ifindex,
             sxdp_queue_id: queue_id,
             sxdp_shared_umem_fd: 0,
@@ -218,7 +209,9 @@ impl XdpSocket {
             rx,
             tx,
             completion,
-            _ring_mmaps: ring_mmaps,
+            scratch: Vec::new(),
+            _ring_mmaps: [fill_map, completion_map, rx_map, tx_map],
+            umem,
         })
     }
 
@@ -226,16 +219,86 @@ impl XdpSocket {
     pub fn fd(&self) -> i32 {
         self.fd.as_raw_fd()
     }
+
+    /// The pool this socket's frames come from.
+    pub fn umem(&self) -> &Arc<Umem> {
+        &self.umem
+    }
+
+    /// Post up to `max` free frames to the FILL ring for the kernel to
+    /// receive into, and wake the driver if it asked for that.
+    pub fn refill(&mut self, max: u32) {
+        let room = self.fill.room(max);
+        self.umem.acquire_batch(room as usize, &mut self.scratch);
+        let umem = &self.umem;
+        // SAFETY: `lend` consumes each lease, so the frames are the
+        // kernel's. There are at most `room`, so every one is published.
+        unsafe {
+            self.fill
+                .produce(self.scratch.drain(..).map(|frame| umem.lend(frame)));
+        }
+        if self.fill.needs_wakeup() {
+            kick_rx(self.fd.as_raw_fd());
+        }
+    }
+
+    /// Take up to `max` received packets, or `None` when the RX ring is
+    /// empty.
+    pub fn receive(&mut self, max: u32) -> Option<FrameBatch> {
+        let ready = self.rx.ready(max);
+        if ready == 0 {
+            return None;
+        }
+        let mut batch = FrameBatch::with_capacity(Arc::clone(&self.umem), ready as usize);
+        self.rx
+            .consume(ready, |desc| batch.push(desc.addr, desc.len));
+        Some(batch)
+    }
+
+    /// Return transmitted frames from the COMPLETION ring to the pool.
+    pub fn reclaim(&mut self) {
+        let (umem, scratch) = (&self.umem, &mut self.scratch);
+        self.completion
+            .consume(u32::MAX, |addr| match umem.claim(addr, 0) {
+                Some((frame, _)) => scratch.push(frame),
+                None => tracing::warn!(addr, "completion outside the UMEM; dropping it"),
+            });
+        if !scratch.is_empty() {
+            umem.release_all(scratch);
+        }
+    }
 }
 
-fn setsockopt_xdp(
-    fd: i32,
-    optname: i32,
-    optval: *const libc::c_void,
-    optlen: u32,
-) -> std::io::Result<()> {
-    // SAFETY: fd is valid, optval points to correct type
-    let ret = unsafe { libc::setsockopt(fd, SOL_XDP, optname, optval, optlen) };
+/// Resume the driver's RX/FILL processing. A non-blocking zero-length
+/// `recvfrom` is the documented kick; it moves no data. Errors such as
+/// `EAGAIN` are expected and ignored — the caller re-checks the flag on its
+/// next pass.
+fn kick_rx(fd: i32) {
+    // SAFETY: `fd` is the live AF_XDP socket; all pointer args are null and
+    // the length is 0, so the kernel touches no user buffer.
+    unsafe {
+        libc::recvfrom(
+            fd,
+            std::ptr::null_mut(),
+            0,
+            libc::MSG_DONTWAIT,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+fn setsockopt_xdp<T>(fd: i32, optname: i32, value: &T) -> std::io::Result<()> {
+    // SAFETY: `value` is live for the call and the length is its own size.
+    let ret = unsafe {
+        libc::setsockopt(
+            fd,
+            SOL_XDP,
+            optname,
+            std::ptr::from_ref(value).cast(),
+            size_of::<T>() as u32,
+        )
+    };
     if ret < 0 {
         Err(std::io::Error::last_os_error())
     } else {
@@ -265,23 +328,24 @@ fn getsockopt_mmap_offsets(fd: i32) -> std::io::Result<XdpMmapOffsets> {
 
 /// mmap a single ring region.
 ///
-/// Ring size in bytes = offsets.desc + ring_size * sizeof(descriptor). The
+/// Ring size in bytes = offsets.desc + ring_size * descriptor size. The
 /// kernel rejects (EINVAL) any request larger than the ring's page-aligned
 /// allocation, so the size must be exact — no defensive padding.
-unsafe fn mmap_ring<T>(
+fn mmap_ring(
     fd: i32,
-    offsets: &super::rings::XdpRingOffset,
+    offsets: &XdpRingOffset,
     ring_size: u32,
+    desc_size: usize,
     pgoff: u64,
 ) -> std::io::Result<MmapRegion> {
-    let mmap_size = offsets.desc as usize + (ring_size as usize) * std::mem::size_of::<T>();
+    let len = offsets.desc as usize + ring_size as usize * desc_size;
 
-    // SAFETY: `fd` is the AF_XDP socket; `pgoff` selects a kernel-known ring
-    // region whose size is at most `mmap_size`.
+    // SAFETY: a fresh mapping chosen by the kernel; `pgoff` selects one of
+    // the socket's rings.
     let ptr = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
-            mmap_size,
+            len,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_SHARED | libc::MAP_POPULATE,
             fd,
@@ -295,6 +359,6 @@ unsafe fn mmap_ring<T>(
 
     Ok(MmapRegion {
         ptr: ptr as *mut u8,
-        len: mmap_size,
+        len,
     })
 }

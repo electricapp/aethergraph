@@ -6,63 +6,60 @@
 //!
 //! # Durability contract
 //!
-//! - `WalWriter::append_edge` writes (buffered) but does not fsync.
-//! - `WalWriter::sync` calls `fdatasync(2)` so all preceding edges survive a
-//!   process / kernel / power crash.
-//! - [`DynamicGraph`](crate::DynamicGraph) integration: each clean `Writer::drop` calls `sync`
-//!   exactly once. Crash mid-writer-guard loses every insert in that guard;
-//!   crash after a clean drop loses zero inserts.
-//! - A panicked writer guard never commits: its drop path calls
-//!   [`WalWriter::discard_pending`], dropping the still-buffered records
-//!   instead of flushing them. This is best-effort discard — records the
-//!   buffer already spilled to the OS (a guard that appends more than the
-//!   buffer holds) are out of reach and will replay as a valid prefix.
+//! - [`WalWriter::append_edges`] stages records in memory, spilling to the
+//!   file when the buffer fills; neither is a durability point.
+//! - [`WalWriter::sync`] writes what is staged and calls `fdatasync(2)`, so
+//!   all preceding edges survive a process / kernel / power crash.
+//! - [`Writer::commit`](crate::Writer::commit) calls `sync` once. A crash
+//!   before it returns can lose any of the guard's inserts, keeping a prefix;
+//!   a crash after it loses none.
+//! - A guard that fails or panics calls [`WalWriter::rollback`], which cuts
+//!   the file back to the last sync, spilled records included.
 //!
-//! # Record format
+//! # File format
 //!
 //! Header (16 bytes, written once at file creation):
 //!
 //! ```text
 //! [0..8 ] magic    = b"AGWAL\0\0\0"
-//! [8..12] version  = u32 LE (currently 1)
+//! [8..12] version  = u32 LE, 1
 //! [12..16] reserved = 0
 //! ```
 //!
-//! Each record (12 bytes):
+//! Then 12-byte records, each an edge or a mark:
 //!
 //! ```text
-//! [0..4 ] src      u32 LE
-//! [4..8 ] dst      u32 LE
+//! [0..4 ] src      u32 LE  — u32::MAX, which no vertex can be, for a mark
+//! [4..8 ] dst      u32 LE  — for a mark, this record's position (mod 2^32)
 //! [8..12] crc32    u32 LE  — CRC32 of bytes [0..8] (IEEE polynomial)
 //! ```
 //!
-//! The payload is exactly the edge: an epoch stamp would be identical for
-//! every record in a writer guard and is ignored on replay, so carrying
-//! it per record only inflated log I/O. A future record version can
-//! reintroduce per-record metadata (epoch pinning, deletes) behind the
-//! header's version field.
+//! # Torn or corrupt?
 //!
-//! Fixed-size records keep replay branchless. Torn writes are detected
-//! two ways: a tail shorter than one record is caught by the fixed
-//! stride, and a full-size but partially-flushed record is caught by its
-//! CRC. Both surface as [`ReplayOutcome::truncate_to`] so recovery
-//! truncates back to the last clean boundary before appending.
+//! A mark is written only when everything before it has been fsynced: first
+//! thing after a sync, and on close. That settles what a bad record means:
+//!
+//! - With a mark somewhere after it, the record was durable once, so the
+//!   file has been damaged. Replay fails with [`WalError::Corrupt`] and
+//!   nothing is cut.
+//! - With no mark after it, it belongs to a commit that was being written
+//!   when the process died. Recovery cuts the file there.
+//!
+//! The one case the format cannot tell apart is damage to the very last
+//! commit of a run that crashed after syncing it.
 //!
 //! # What is NOT in scope
 //!
 //! - **Checkpoints / log truncation**: the log grows unbounded today. A
 //!   future checkpoint API will let callers snapshot the in-memory state
 //!   and truncate everything below the checkpoint epoch.
-//! - **Atomic batch semantics**: there is no "transaction begin / commit".
-//!   A crash mid-batch can recover a prefix.
+//! - **Atomic batch semantics**: a crash mid-commit can recover a prefix.
 //! - **Concurrent writers**: a `WalWriter` holds an exclusive advisory
 //!   lock on the file for its lifetime, so a second open of the same path
-//!   fails with [`WalError::Locked`] instead of interleaving appends. The
-//!   surrounding [`DynamicGraph`](crate::DynamicGraph) additionally enforces single-writer
-//!   in-process with the `Writer` guard.
+//!   fails with [`WalError::Locked`] instead of interleaving appends.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 pub(crate) const MAGIC: [u8; 8] = *b"AGWAL\0\0\0";
@@ -75,9 +72,11 @@ pub(crate) const RECORD_LEN: usize = 12;
 /// and replay pulls the log in 1 MiB reads.
 pub(crate) const BUF_CAPACITY: usize = 1 << 20;
 
-/// Errors surfaced by WAL writes / replay. Corruption is not an error:
-/// a torn or corrupt tail is reported through
-/// [`ReplayOutcome::truncate_to`] so callers can truncate-and-recover.
+/// `src` of a mark record. Vertex ids stop below it.
+const MARK: u32 = u32::MAX;
+
+/// Errors surfaced by WAL writes / replay. A torn tail is not an error: it
+/// is reported through [`ReplayOutcome::truncate_to`].
 #[derive(Debug)]
 pub enum WalError {
     /// Underlying I/O failure (open, read, write, fsync).
@@ -89,7 +88,10 @@ pub enum WalError {
     /// process or another). Two writers appending to one log would
     /// silently overwrite each other, so only one may hold it open.
     Locked,
-    /// Header says a version we don't know how to read.
+    /// The record at `offset` is damaged, and later records prove it was
+    /// durable once. The file has not been changed.
+    Corrupt { offset: u64 },
+    /// The header names a version other than ours.
     UnknownVersion(u32),
     /// A replayed record references a vertex at or beyond the
     /// `num_vertices` the graph was opened with — the WAL was written
@@ -110,6 +112,12 @@ impl std::fmt::Display for WalError {
             Self::Io(e) => write!(f, "WAL io error: {e}"),
             Self::BadMagic { found } => write!(f, "WAL bad magic: {found:?}"),
             Self::Locked => write!(f, "WAL file is locked by another writer"),
+            Self::Corrupt { offset } => write!(
+                f,
+                "WAL is damaged at byte {offset}, before records that were already durable; \
+                 nothing was changed. Restore the file, or cut it at that byte to accept \
+                 losing everything after it"
+            ),
             Self::UnknownVersion(v) => write!(f, "WAL version {v} not supported"),
             Self::RecordOutOfRange {
                 src,
@@ -146,8 +154,7 @@ pub struct EdgeRecord {
     pub dst: u32,
 }
 
-/// Append-only log writer. Single-threaded by construction — never
-/// `Send + Sync` from multiple writers concurrently.
+/// Append-only log writer.
 #[derive(Debug)]
 pub struct WalWriter {
     file: File,
@@ -157,9 +164,15 @@ pub struct WalWriter {
     /// straight out of this buffer, and `BufWriter` exposes no way to
     /// discard bytes it has already handed to the kernel.
     buf: Vec<u8>,
-    /// Bytes appended since the last `sync()`. Used by the
-    /// [`DynamicGraph`](crate::DynamicGraph) integration to skip no-op fsyncs.
-    pending: u64,
+    /// File length. The write position is always here.
+    written: u64,
+    /// The prefix of the file known to be on the medium.
+    synced: u64,
+    /// The synced prefix holds records and no mark says so yet.
+    mark_due: bool,
+    /// The kernel may still be writing an unconfirmed commit, so the file's
+    /// length is unknown; nothing may touch it again.
+    abandoned: bool,
     /// Lazily-built ring for the linked write→fdatasync group commit.
     /// `None` before first use or after ring setup failed (the portable
     /// two-syscall path serves those cases).
@@ -189,14 +202,19 @@ impl std::fmt::Debug for UringCommit {
 }
 
 impl WalWriter {
-    /// Open (or create) the WAL at `path` under its exclusive lock, replay
-    /// every clean record through `apply`, and truncate a torn tail —
-    /// fsynced — before returning the writer positioned for appends.
+    /// Open the WAL at `path` for appending, creating it if needed.
+    pub fn create_or_open(path: impl AsRef<Path>) -> Result<Self, WalError> {
+        Self::open_replaying(path, |_| Ok(())).map(|(wal, _)| wal)
+    }
+
+    /// Open (or create) the WAL at `path`, replay every intact record
+    /// through `apply`, cut a torn tail, and return the writer positioned
+    /// for appends. Everything replayed is durable when this returns.
     ///
-    /// Replay and truncation run only once the lock is held, so an opener
-    /// that loses the race for the lock fails with [`WalError::Locked`]
-    /// before reading, and can never cut records the lock holder is
-    /// appending. An `Err` from `apply` aborts before any truncation.
+    /// Takes an exclusive advisory lock on the file, held until the writer
+    /// is dropped, before reading anything: an opener that loses the race
+    /// fails with [`WalError::Locked`] and can never cut records the lock
+    /// holder is appending. An `Err` from `apply` aborts before any change.
     pub fn open_replaying<F>(
         path: impl AsRef<Path>,
         apply: F,
@@ -204,29 +222,6 @@ impl WalWriter {
     where
         F: FnMut(EdgeRecord) -> Result<(), WalError>,
     {
-        let mut wal = Self::create_or_open(path)?;
-        let total_len = wal.file.metadata()?.len();
-        wal.file.seek(SeekFrom::Start(HEADER_LEN))?;
-        let outcome = replay_records(&wal.file, total_len, apply)?;
-        if let Some(off) = outcome.truncate_to {
-            // An unsynced set_len could be undone by a later crash,
-            // resurrecting the torn bytes mid-log under new appends.
-            wal.file.set_len(off)?;
-            wal.file.sync_data()?;
-        }
-        wal.file.seek(SeekFrom::End(0))?;
-        Ok((wal, outcome))
-    }
-
-    /// Open an existing WAL or create one at `path`. The header is
-    /// written and fsynced before this returns, so an interrupted
-    /// open never leaves a half-initialized file.
-    ///
-    /// Takes an exclusive advisory lock on the file, held until the
-    /// writer (and its `File`) is dropped. A second `create_or_open` on
-    /// the same path fails with [`WalError::Locked`] while the lock is
-    /// held.
-    pub fn create_or_open(path: impl AsRef<Path>) -> Result<Self, WalError> {
         let path = path.as_ref();
         let mut file = OpenOptions::new()
             .read(true)
@@ -234,72 +229,46 @@ impl WalWriter {
             .create(true)
             .truncate(false)
             .open(path)?;
-
-        // Lock before reading or writing anything: a concurrent holder
-        // may be mid-append, and our header write below would clobber it.
         file.try_lock().map_err(|e| match e {
             TryLockError::WouldBlock => WalError::Locked,
             TryLockError::Error(e) => WalError::Io(e),
         })?;
 
         let len = file.metadata()?.len();
-        if len < HEADER_LEN {
-            // Brand-new file (len == 0), or a header torn by a crash during
-            // the very first creation (0 < len < HEADER_LEN). A partial
-            // header carries no records — every append lands after a fully
-            // written, fsynced header — so clearing it back to empty is
-            // lossless. Truncate first so stray partial bytes don't sit
-            // ahead of the header we write.
-            if len != 0 {
-                file.set_len(0)?;
-                file.seek(SeekFrom::Start(0))?;
-            }
-            // Write the header and durably persist it before anyone appends
-            // a record.
-            let mut header = [0u8; HEADER_LEN as usize];
-            header[..8].copy_from_slice(&MAGIC);
-            header[8..12].copy_from_slice(&VERSION.to_le_bytes());
-            file.write_all(&header)?;
-            file.sync_data()?;
-            // The new directory entry must also be durable: without an
-            // fsync of the parent directory, a power loss can lose the
-            // whole file even though every later sync() succeeded.
-            #[cfg(unix)]
-            {
-                let parent = match path.parent() {
-                    Some(p) if !p.as_os_str().is_empty() => p,
-                    _ => Path::new("."),
-                };
-                File::open(parent)?.sync_all()?;
-            }
+        let outcome = if read_header(&mut file, len)? {
+            replay_records(&file, len, apply)?
         } else {
-            file.seek(SeekFrom::Start(0))?;
-            let mut header = [0u8; HEADER_LEN as usize];
-            file.read_exact(&mut header)?;
-            let mut magic = [0u8; 8];
-            magic.copy_from_slice(&header[..8]);
-            if magic != MAGIC {
-                return Err(WalError::BadMagic { found: magic });
-            }
-            let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
-            if version != VERSION {
-                return Err(WalError::UnknownVersion(version));
-            }
+            create(&mut file, path)?;
+            Replayed::default()
+        };
+        if let Some(end) = outcome.torn_at {
+            tracing::warn!(
+                offset = end,
+                dropped_bytes = len - end,
+                "WAL ends in an unfinished commit; cutting it"
+            );
+            file.set_len(end)?;
         }
-
-        // Seek to end for append-only writes.
-        file.seek(SeekFrom::End(0))?;
-        Ok(Self {
+        let end = file.seek(SeekFrom::End(0))?;
+        // Without this, a later crash could bring the torn bytes back under
+        // new appends, or lose records a killed process had not synced but
+        // that were just replayed.
+        file.sync_data()?;
+        let wal = Self {
             file,
             buf: Vec::with_capacity(BUF_CAPACITY),
-            pending: 0,
+            written: end,
+            synced: end,
+            mark_due: end > HEADER_LEN && !outcome.ends_in_mark,
+            abandoned: false,
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
             ring: None,
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
             ring_probed: false,
             #[cfg(test)]
             fault_after: None,
-        })
+        };
+        Ok((wal, outcome.into()))
     }
 
     /// Append one edge record. The bytes stage in the in-process buffer; a
@@ -314,52 +283,70 @@ impl WalWriter {
     /// room — runs before any of these is staged, so an `Err` leaves none
     /// of them to be flushed later. A batch larger than the buffer grows it
     /// rather than spilling part of itself.
+    ///
+    /// # Panics
+    /// Panics if `src` is `u32::MAX`, which is not a vertex id.
     pub fn append_edges(&mut self, src: u32, dsts: &[u32]) -> Result<(), WalError> {
-        let need = dsts.len() * RECORD_LEN;
+        assert!(src != MARK, "u32::MAX is not a vertex id");
+        let need = (dsts.len() + 1) * RECORD_LEN;
         if !self.buf.is_empty() && self.buf.len() + need > BUF_CAPACITY {
             self.flush_buf()?;
         }
         self.buf.reserve(need);
+        self.stage_mark();
         for &dst in dsts {
-            let mut rec = [0u8; RECORD_LEN];
-            rec[0..4].copy_from_slice(&src.to_le_bytes());
-            rec[4..8].copy_from_slice(&dst.to_le_bytes());
-            let crc = crc32fast::hash(&rec[..8]);
-            rec[8..12].copy_from_slice(&crc.to_le_bytes());
-            self.buf.extend_from_slice(&rec);
+            self.buf.extend_from_slice(&encode(src, dst));
         }
-        self.pending += need as u64;
+        Ok(())
+    }
+
+    /// Stage a mark if one is due. It is due only right after a sync, when
+    /// nothing is staged or spilled, so its claim holds.
+    fn stage_mark(&mut self) {
+        if std::mem::take(&mut self.mark_due) {
+            debug_assert_eq!(self.pending_bytes(), 0);
+            let mark = encode(MARK, position(self.written));
+            self.buf.extend_from_slice(&mark);
+        }
+    }
+
+    /// Make the log's end provable: every record so far was synced.
+    fn close_with_mark(&mut self) -> Result<(), WalError> {
+        self.stage_mark();
+        self.sync()?;
+        self.mark_due = false;
         Ok(())
     }
 
     /// Hand the staged bytes to the kernel and empty the buffer, without a
-    /// durability barrier. `pending` is deliberately left alone: it tracks
-    /// what is unsynced, and these bytes are in the page cache, not on the
-    /// medium.
+    /// durability barrier.
     ///
     /// On a write error, the bytes the kernel already accepted are dropped
     /// from the buffer, so a retry resumes exactly where the file ends
     /// instead of writing that prefix twice.
     fn flush_buf(&mut self) -> Result<(), WalError> {
-        let mut written = 0;
-        while written < self.buf.len() {
-            match self.write_some(written) {
-                Ok(0) => {
-                    self.buf.drain(..written);
-                    return Err(WalError::Io(io::ErrorKind::WriteZero.into()));
-                }
-                Ok(n) => written += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    self.buf.drain(..written);
-                    return Err(WalError::Io(e));
-                }
+        let mut done = 0;
+        let result = loop {
+            if done == self.buf.len() {
+                break Ok(());
             }
-        }
-        self.buf.clear();
+            match self.write_some(done) {
+                Ok(0) => break Err(WalError::Io(ErrorKind::WriteZero.into())),
+                Ok(n) => done += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => break Err(WalError::Io(e)),
+            }
+        };
+        self.took(done);
+        result
+    }
+
+    /// The file accepted the first `n` staged bytes.
+    fn took(&mut self, n: usize) {
+        self.buf.drain(..n);
+        self.written += n as u64;
         // A batch that outgrew the buffer doesn't keep its capacity.
         self.buf.shrink_to(BUF_CAPACITY);
-        Ok(())
     }
 
     /// One `write(2)` of the staged bytes from `from` onward.
@@ -394,22 +381,53 @@ impl WalWriter {
     /// `io_uring_enter` replaces the write + fdatasync syscall pair, and
     /// the link makes the kernel enforce write-before-sync ordering.
     pub fn sync(&mut self) -> Result<(), WalError> {
-        if self.pending == 0 {
+        if self.abandoned {
+            return Err(WalError::Io(io::Error::other(
+                "an earlier commit was never confirmed",
+            )));
+        }
+        if self.pending_bytes() == 0 {
             return Ok(());
         }
         #[cfg(all(target_os = "linux", feature = "io-uring"))]
-        if self.sync_uring()? {
-            return Ok(());
+        let durable = self.sync_uring()?;
+        #[cfg(not(all(target_os = "linux", feature = "io-uring")))]
+        let durable = false;
+        if !durable {
+            self.flush_buf()?;
+            self.file.sync_data()?;
         }
-        self.flush_buf()?;
-        self.file.sync_data()?;
-        self.pending = 0;
+        self.synced = self.written;
+        self.mark_due = true;
         Ok(())
     }
 
-    /// Group commit over io_uring. Returns `Ok(true)` when the commit
-    /// completed here, `Ok(false)` to route to the portable path (ring
-    /// unavailable), `Err` on a real I/O failure.
+    /// Drop everything appended since the last [`sync`](Self::sync), staged
+    /// or already in the file.
+    pub fn rollback(&mut self) -> Result<(), WalError> {
+        self.buf.clear();
+        if self.abandoned {
+            return Ok(());
+        }
+        if self.written != self.synced {
+            self.file.set_len(self.synced)?;
+            self.file.seek(SeekFrom::Start(self.synced))?;
+            self.written = self.synced;
+        }
+        // The rolled-back bytes may have included the mark.
+        self.mark_due = self.synced > HEADER_LEN;
+        Ok(())
+    }
+
+    /// Bytes appended since the last successful `sync()`. Mainly for
+    /// telemetry / tests.
+    pub fn pending_bytes(&self) -> u64 {
+        self.written - self.synced + self.buf.len() as u64
+    }
+
+    /// Group commit over io_uring. Returns `Ok(true)` when everything
+    /// appended is durable, `Ok(false)` to let the portable path finish (ring
+    /// unavailable, or a short write), `Err` on a real I/O failure.
     #[cfg(all(target_os = "linux", feature = "io-uring"))]
     fn sync_uring(&mut self) -> Result<bool, WalError> {
         use io_uring::{IoUring, opcode, types};
@@ -447,13 +465,27 @@ impl WalWriter {
             // only the durability barrier is outstanding, and a bare
             // fdatasync beats a two-SQE chain carrying a zero-length write.
             self.file.sync_data()?;
-            self.pending = 0;
             return Ok(true);
         }
         // Raw pointer rather than a slice borrow: the SQE build below needs
         // `self.ring` mutably while the kernel reads these bytes.
         let buf_ptr = self.buf.as_ptr();
         let fd = types::Fd(self.file.as_raw_fd());
+        let want = len.min(u32::MAX as usize);
+        #[cfg(test)]
+        let (fd, want) = match self.fault_after {
+            // The kernel itself refuses this one, so the ring's own error
+            // handling runs.
+            Some(0) => {
+                self.fault_after = None;
+                (types::Fd(-1), want)
+            }
+            Some(left) => {
+                self.fault_after = Some(left - left.min(want));
+                (fd, left.min(want))
+            }
+            None => (fd, want),
+        };
         let commit = self
             .ring
             .as_mut()
@@ -462,7 +494,7 @@ impl WalWriter {
         // Offset -1: append at the file's own cursor and advance it,
         // exactly like the write(2) the portable path would issue. A buffer
         // past u32::MAX is written short and finished by the portable path.
-        let write_sqe = opcode::Write::new(fd, buf_ptr, len.min(u32::MAX as usize) as u32)
+        let write_sqe = opcode::Write::new(fd, buf_ptr, want as u32)
             .offset(u64::MAX)
             .build()
             .flags(io_uring::squeue::Flags::IO_LINK)
@@ -490,8 +522,8 @@ impl WalWriter {
                 // Completion can't be confirmed, so the kernel may still be
                 // reading the buffer, and a later sync would reap this
                 // commit's CQEs as its own. Leak both rather than free or
-                // reuse them; the log's tail is unknown, so the error
-                // poisons the graph.
+                // reuse them, and leave the file alone: its tail is unknown.
+                self.abandoned = true;
                 std::mem::forget(std::mem::take(&mut self.buf));
                 std::mem::forget(self.ring.take());
                 return Err(WalError::Io(e));
@@ -502,24 +534,17 @@ impl WalWriter {
             return Err(WalError::Io(io::Error::from_raw_os_error(-written)));
         }
         let written = written as usize;
+        self.took(written);
         if written < len {
-            // Rare (disk full mid-write): the linked fsync covered only
-            // the short prefix. Finish the tail through the portable
-            // path so its own fdatasync provides the guarantee.
-            self.buf.drain(..written);
-            self.flush_buf()?;
-            self.file.sync_data()?;
-            self.pending = 0;
-            return Ok(true);
+            // Rare (disk full mid-write): the linked fsync was canceled.
+            // The portable path finishes the tail.
+            return Ok(false);
         }
         // A canceled link (-ECANCELED) cannot happen here: the write
         // completed fully, so the chain proceeded to the fsync.
         if synced < 0 {
             return Err(WalError::Io(io::Error::from_raw_os_error(-synced)));
         }
-
-        self.buf.clear();
-        self.pending = 0;
         Ok(true)
     }
 }
@@ -566,51 +591,104 @@ fn reap_commit(ring: &mut io_uring::IoUring) -> io::Result<(i32, i32)> {
     }
 }
 
-impl WalWriter {
-    /// Discard every buffered record that has not yet been flushed to the
-    /// OS, without writing it. Called from the panicked-writer drop path:
-    /// a guard that never committed must not have its records persisted
-    /// by a later flush. Bytes already flushed to the file are untouched
-    /// — the discard reaches only the in-process buffer.
-    pub fn discard_pending(&mut self) -> Result<(), WalError> {
-        // The staging buffer holds exactly the records the kernel has not
-        // seen; anything a capacity flush already wrote stays in the file.
-        self.buf.clear();
-        self.pending = 0;
-        Ok(())
-    }
-
-    /// Bytes appended since the last successful `sync()`. Mainly for
-    /// telemetry / tests.
-    pub fn pending_bytes(&self) -> u64 {
-        self.pending
-    }
-}
-
 impl Drop for WalWriter {
     fn drop(&mut self) {
-        // Best-effort flush on drop. If sync fails (disk full, etc.) the
-        // error is logged via tracing — the panic path would re-poison an
-        // already-panicking thread.
-        if let Err(e) = self.sync() {
+        if self.abandoned {
+            return;
+        }
+        // Best effort: there is nobody to report to.
+        if let Err(e) = self.sync().and_then(|()| self.close_with_mark()) {
             tracing::error!(error = %e, "WAL sync on drop failed; recent edges may be lost");
         }
     }
 }
 
+fn encode(src: u32, dst: u32) -> [u8; RECORD_LEN] {
+    let mut rec = [0u8; RECORD_LEN];
+    rec[0..4].copy_from_slice(&src.to_le_bytes());
+    rec[4..8].copy_from_slice(&dst.to_le_bytes());
+    let crc = crc32fast::hash(&rec[..8]);
+    rec[8..12].copy_from_slice(&crc.to_le_bytes());
+    rec
+}
+
+/// `(src, dst)` if the checksum holds.
+fn decode(rec: &[u8; RECORD_LEN]) -> Option<(u32, u32)> {
+    let word = |i: usize| u32::from_le_bytes([rec[i], rec[i + 1], rec[i + 2], rec[i + 3]]);
+    (word(8) == crc32fast::hash(&rec[..8])).then(|| (word(0), word(4)))
+}
+
+/// Position of the record at file offset `at`, as a mark there stores it: a
+/// stale mark from elsewhere on the disk doesn't match.
+fn position(at: u64) -> u32 {
+    ((at - HEADER_LEN) / RECORD_LEN as u64) as u32
+}
+
+fn header() -> [u8; HEADER_LEN as usize] {
+    let mut header = [0u8; HEADER_LEN as usize];
+    header[..8].copy_from_slice(&MAGIC);
+    header[8..12].copy_from_slice(&VERSION.to_le_bytes());
+    header
+}
+
+/// Read the header of a log `len` bytes long, leaving `file` just past it.
+///
+/// False means there is no log yet: the file is empty, or holds the start of
+/// our header, torn by a crash during creation. Records only follow a synced
+/// header, so there is nothing to lose. Any other short file is somebody
+/// else's.
+fn read_header(file: &mut File, len: u64) -> Result<bool, WalError> {
+    let mut found = [0u8; HEADER_LEN as usize];
+    let found = &mut found[..len.min(HEADER_LEN) as usize];
+    file.read_exact(found)?;
+    let whole = found.len() as u64 == HEADER_LEN;
+    if header().starts_with(found) {
+        return Ok(whole);
+    }
+    let mut magic = [0u8; 8];
+    let n = found.len().min(8);
+    magic[..n].copy_from_slice(&found[..n]);
+    if magic != MAGIC || !whole {
+        return Err(WalError::BadMagic { found: magic });
+    }
+    match u32::from_le_bytes([found[8], found[9], found[10], found[11]]) {
+        // Only the reserved bytes differ.
+        VERSION => Ok(true),
+        other => Err(WalError::UnknownVersion(other)),
+    }
+}
+
+/// Start a fresh log in `file`, durable before anyone appends a record.
+fn create(file: &mut File, path: &Path) -> Result<(), WalError> {
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&header())?;
+    file.sync_data()?;
+    // The new directory entry must also be durable: without an fsync of the
+    // parent directory, a power loss can lose the whole file even though
+    // every later sync() succeeded.
+    #[cfg(unix)]
+    {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// Replay every record in the WAL at `path`, invoking `apply` for each;
 /// an `Err` from `apply` aborts the walk and is returned as-is. Stops
-/// cleanly at end-of-file or at the first torn record (kernel crashed
-/// mid-write), whether the tear is a short tail (fewer than `RECORD_LEN`
-/// trailing bytes) or a full-size record with a CRC mismatch. Returns the
-/// number of records successfully applied and, if truncation is needed,
-/// the byte offset to truncate to.
+/// cleanly at end-of-file or at a torn tail — a commit that was being
+/// written when the process died — and reports where it starts. Damage to
+/// records that were already durable is [`WalError::Corrupt`], returned
+/// after the intact records before it have been applied.
 ///
-/// A missing file or a zero-byte file is treated as "no records yet" —
-/// callers about to create a fresh WAL get an empty outcome rather than an
-/// error. A file shorter than the header is a header torn during initial
-/// creation; it holds no records and surfaces as `truncate_to: Some(0)` so
-/// the caller can clear the partial header before reopening.
+/// A missing file, an empty one, or one holding only the start of a header
+/// is treated as "no records yet".
 ///
 /// This reads without the writer's lock: it inspects the log as of the
 /// length measured at open and ignores bytes appended afterwards. Recovery
@@ -619,106 +697,85 @@ pub fn replay<F>(path: impl AsRef<Path>, apply: F) -> Result<ReplayOutcome, WalE
 where
     F: FnMut(EdgeRecord) -> Result<(), WalError>,
 {
-    let path = path.as_ref();
     let mut file = match File::open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok(ReplayOutcome {
-                applied: 0,
-                truncate_to: None,
-            });
-        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Replayed::default().into()),
         Err(e) => return Err(WalError::Io(e)),
     };
-    let total_len = file.metadata()?.len();
-    if total_len == 0 {
-        return Ok(ReplayOutcome {
-            applied: 0,
-            truncate_to: None,
-        });
+    let len = file.metadata()?.len();
+    if read_header(&mut file, len)? {
+        return replay_records(file, len, apply).map(Into::into);
     }
+    Ok(ReplayOutcome {
+        applied: 0,
+        truncate_to: (len > 0).then_some(0),
+    })
+}
 
-    // A header torn by a crash during initial creation (0 < len < HEADER_LEN,
-    // since len == 0 returned above) holds no records. Report a truncate-to-0
-    // so the caller clears the partial header before reopening; the writer's
-    // create path then writes a fresh one.
-    if total_len < HEADER_LEN {
-        return Ok(ReplayOutcome {
-            applied: 0,
-            truncate_to: Some(0),
-        });
-    }
+/// What [`replay_records`] found.
+#[derive(Default)]
+struct Replayed {
+    applied: u64,
+    torn_at: Option<u64>,
+    /// The last intact record is a mark.
+    ends_in_mark: bool,
+}
 
-    let mut header = [0u8; HEADER_LEN as usize];
-    file.read_exact(&mut header)?;
-    let mut magic = [0u8; 8];
-    magic.copy_from_slice(&header[..8]);
-    if magic != MAGIC {
-        return Err(WalError::BadMagic { found: magic });
+impl From<Replayed> for ReplayOutcome {
+    fn from(r: Replayed) -> Self {
+        Self {
+            applied: r.applied,
+            truncate_to: r.torn_at,
+        }
     }
-    let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
-    if version != VERSION {
-        return Err(WalError::UnknownVersion(version));
-    }
-    replay_records(file, total_len, apply)
 }
 
 /// Walk the records of a log `total_len` bytes long from a reader
 /// positioned just past the header. Bytes past `total_len` are never read,
 /// so a log growing underneath is not mistaken for a torn tail.
-fn replay_records<R, F>(inner: R, total_len: u64, mut apply: F) -> Result<ReplayOutcome, WalError>
+fn replay_records<R, F>(inner: R, total_len: u64, mut apply: F) -> Result<Replayed, WalError>
 where
     R: Read,
     F: FnMut(EdgeRecord) -> Result<(), WalError>,
 {
-    // 1 MiB buffer: the default 8 KiB would issue a read(2) every ~680
-    // records on a recovery path that must chew the whole log.
-    let mut reader = BufReader::with_capacity(BUF_CAPACITY, inner.take(total_len - HEADER_LEN));
-    let mut applied: u64 = 0;
-    let mut offset: u64 = HEADER_LEN;
+    let mut records = BufReader::with_capacity(BUF_CAPACITY, inner.take(total_len - HEADER_LEN));
+    let mut out = Replayed::default();
+    let mut at = HEADER_LEN;
     let mut buf = [0u8; RECORD_LEN];
-    loop {
-        match reader.read_exact(&mut buf) {
+    while at + RECORD_LEN as u64 <= total_len {
+        match records.read_exact(&mut buf) {
             Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                // Clean end-of-file when the file ends exactly on a record
-                // boundary. Anything shorter is a torn write: report the
-                // boundary so callers truncate before appending — appends
-                // on top of a partial record would land misaligned and be
-                // discarded wholesale by the next replay's CRC check.
-                if offset != total_len {
-                    return Ok(ReplayOutcome {
-                        applied,
-                        truncate_to: Some(offset),
-                    });
-                }
-                break;
-            }
+            // The file shrank since it was measured.
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(WalError::Io(e)),
         }
-        let crc_recorded = u32::from_le_bytes(buf[8..12].try_into().unwrap());
-        let crc_computed = crc32fast::hash(&buf[..8]);
-        if crc_recorded != crc_computed {
-            // Partial or torn write detected. Stop replay; callers
-            // truncate the file to `offset` to drop the corrupt tail.
-            return Ok(ReplayOutcome {
-                applied,
-                truncate_to: Some(offset),
-            });
+        let record = decode(&buf);
+        let mark = record == Some((MARK, position(at)));
+        match (record, out.torn_at) {
+            (None, None) => out.torn_at = Some(at),
+            (None, Some(_)) => {}
+            // Past a bad record nothing is applied; the rest only tells
+            // whether that record had been durable.
+            (Some(_), Some(offset)) => {
+                if mark {
+                    return Err(WalError::Corrupt { offset });
+                }
+            }
+            (Some((src, dst)), None) => {
+                out.ends_in_mark = mark;
+                if !mark {
+                    apply(EdgeRecord { src, dst })?;
+                    out.applied += 1;
+                }
+            }
         }
-        let rec = EdgeRecord {
-            src: u32::from_le_bytes(buf[0..4].try_into().unwrap()),
-            dst: u32::from_le_bytes(buf[4..8].try_into().unwrap()),
-        };
-        apply(rec)?;
-        applied += 1;
-        offset += RECORD_LEN as u64;
+        at += RECORD_LEN as u64;
     }
-
-    Ok(ReplayOutcome {
-        applied,
-        truncate_to: None,
-    })
+    if at != total_len {
+        // A partial record at the end.
+        out.torn_at.get_or_insert(at);
+    }
+    Ok(out)
 }
 
 /// Summary of a `replay()` call.
@@ -726,9 +783,8 @@ where
 pub struct ReplayOutcome {
     /// Number of records successfully delivered to the apply callback.
     pub applied: u64,
-    /// If `Some`, the file ends in a corrupt/torn record; callers should
-    /// truncate the file to this byte offset before opening a fresh
-    /// `WalWriter` so future appends don't sit on top of garbage.
+    /// If `Some`, the file ends in an unfinished commit starting at this
+    /// byte. [`WalWriter::open_replaying`] cuts it there.
     pub truncate_to: Option<u64>,
 }
 
@@ -740,6 +796,17 @@ mod tests {
         tempfile::NamedTempFile::new().unwrap()
     }
 
+    const REC: u64 = RECORD_LEN as u64;
+
+    fn collect(path: &Path) -> (Vec<EdgeRecord>, Result<ReplayOutcome, WalError>) {
+        let mut got = Vec::new();
+        let outcome = replay(path, |r| {
+            got.push(r);
+            Ok(())
+        });
+        (got, outcome)
+    }
+
     #[test]
     fn create_writes_header_and_fsyncs() {
         let tmp = tmp_wal();
@@ -747,11 +814,7 @@ mod tests {
             let _w = WalWriter::create_or_open(tmp.path()).unwrap();
         }
         let bytes = std::fs::read(tmp.path()).unwrap();
-        assert_eq!(&bytes[..8], &MAGIC);
-        assert_eq!(
-            u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-            VERSION
-        );
+        assert_eq!(bytes, b"AGWAL\0\0\0\x01\0\0\0\0\0\0\0");
     }
 
     #[test]
@@ -815,8 +878,6 @@ mod tests {
             w.sync().unwrap();
         }
         // Simulate a torn write: append a "record" with the wrong CRC.
-        // (16 bytes of payload then 4 bytes of zero CRC — definitely not
-        // the real CRC32 of that payload.)
         {
             let mut f = OpenOptions::new().append(true).open(tmp.path()).unwrap();
             f.write_all(&[0xAA; RECORD_LEN]).unwrap();
@@ -831,8 +892,8 @@ mod tests {
         assert_eq!(got.len(), 1, "first (good) record applied");
         assert_eq!(
             out.truncate_to,
-            Some(HEADER_LEN + RECORD_LEN as u64),
-            "truncate-to points at the start of the bad record"
+            Some(HEADER_LEN + 2 * REC),
+            "the edge and the closing mark stay"
         );
     }
 
@@ -859,7 +920,7 @@ mod tests {
         assert_eq!(got.len(), 1, "good record applied");
         assert_eq!(
             out.truncate_to,
-            Some(HEADER_LEN + RECORD_LEN as u64),
+            Some(HEADER_LEN + 2 * REC),
             "short tail must be reported for truncation, not ignored"
         );
     }
@@ -894,7 +955,8 @@ mod tests {
         }
         let bytes = std::fs::read(tmp.path()).unwrap();
         assert_eq!(&bytes[..8], &MAGIC, "header rewritten");
-        assert_eq!(bytes.len(), HEADER_LEN as usize + RECORD_LEN);
+        // One edge and the closing mark.
+        assert_eq!(bytes.len(), HEADER_LEN as usize + 2 * RECORD_LEN);
 
         let mut got = Vec::new();
         let out = replay(tmp.path(), |r| {
@@ -941,31 +1003,186 @@ mod tests {
     }
 
     #[test]
-    fn discard_pending_drops_unflushed_records() {
+    fn rollback_drops_everything_since_the_last_sync() {
+        for spill in [false, true] {
+            let tmp = tmp_wal();
+            let mut w = WalWriter::create_or_open(tmp.path()).unwrap();
+            w.append_edge(EdgeRecord { src: 0, dst: 1 }).unwrap();
+            w.sync().unwrap();
+            // More than the buffer holds, so part of it reaches the file.
+            let n = if spill { BUF_CAPACITY / RECORD_LEN } else { 5 } as u32;
+            for i in 0..=n {
+                w.append_edge(EdgeRecord { src: 2, dst: i }).unwrap();
+            }
+            assert_eq!(w.written > w.synced, spill);
+            w.rollback().unwrap();
+            assert_eq!(w.pending_bytes(), 0);
+            w.append_edge(EdgeRecord { src: 4, dst: 5 }).unwrap();
+            w.sync().unwrap();
+            drop(w);
+
+            let (got, outcome) = collect(tmp.path());
+            assert!(outcome.unwrap().truncate_to.is_none());
+            let srcs: Vec<u32> = got.iter().map(|r| r.src).collect();
+            assert_eq!(srcs, [0, 4]);
+        }
+    }
+
+    #[test]
+    fn damage_to_synced_records_is_reported_and_nothing_is_cut() {
+        let tmp = tmp_wal();
+        // Three commits, then a clean close.
+        let mut w = WalWriter::create_or_open(tmp.path()).unwrap();
+        for c in 0..3 {
+            w.append_edges(c, &[10, 11]).unwrap();
+            w.sync().unwrap();
+        }
+        drop(w);
+        let good = std::fs::read(tmp.path()).unwrap();
+        // The last record is the closing mark: without it no edge is lost.
+        let edges_end = good.len() - RECORD_LEN;
+        for at in (HEADER_LEN as usize..edges_end).step_by(5) {
+            let mut bad = good.clone();
+            bad[at] ^= 0x10;
+            std::fs::write(tmp.path(), &bad).unwrap();
+            let opened = WalWriter::open_replaying(tmp.path(), |_| Ok(()));
+            let start = HEADER_LEN + (at as u64 - HEADER_LEN) / REC * REC;
+            match opened {
+                Err(WalError::Corrupt { offset }) => assert_eq!(offset, start),
+                other => panic!("byte {at}: expected Corrupt, got {other:?}"),
+            }
+            assert_eq!(std::fs::read(tmp.path()).unwrap(), bad, "byte {at}");
+        }
+    }
+
+    /// Damage the last edge of the closed log at `path`; is it noticed?
+    fn last_edge_is_proven(path: &Path) -> bool {
+        let mut bytes = std::fs::read(path).unwrap();
+        let edge = bytes.len() - 2 * RECORD_LEN;
+        bytes[edge] ^= 1;
+        std::fs::write(path, &bytes).unwrap();
+        matches!(collect(path).1, Err(WalError::Corrupt { .. }))
+    }
+
+    #[test]
+    fn closing_proves_the_last_commit_after_a_rollback() {
         let tmp = tmp_wal();
         let mut w = WalWriter::create_or_open(tmp.path()).unwrap();
         w.append_edge(EdgeRecord { src: 0, dst: 1 }).unwrap();
         w.sync().unwrap();
-        // Buffered but never synced — must not survive the discard.
+        // This stages the mark for the first commit, then takes it back.
         w.append_edge(EdgeRecord { src: 2, dst: 3 }).unwrap();
-        assert_eq!(w.pending_bytes(), RECORD_LEN as u64);
-        w.discard_pending().unwrap();
-        assert_eq!(w.pending_bytes(), 0);
-        // Appends after a discard land on the last flushed boundary.
-        w.append_edge(EdgeRecord { src: 4, dst: 5 }).unwrap();
-        w.sync().unwrap();
+        w.rollback().unwrap();
         drop(w);
+        assert!(last_edge_is_proven(tmp.path()));
+    }
 
-        let mut got = Vec::new();
-        let out = replay(tmp.path(), |r| {
-            got.push(r);
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(out.applied, 2);
-        assert!(out.truncate_to.is_none());
-        assert_eq!(got[0].src, 0);
-        assert_eq!(got[1].src, 4);
+    #[test]
+    fn reopening_proves_the_last_commit_of_a_killed_process() {
+        let tmp = tmp_wal();
+        let mut w = WalWriter::create_or_open(tmp.path()).unwrap();
+        w.append_edge(EdgeRecord { src: 0, dst: 1 }).unwrap();
+        w.sync().unwrap();
+        // Killed after the commit, before it could close the log.
+        let left = std::fs::read(tmp.path()).unwrap();
+        assert_eq!(left.len(), HEADER_LEN as usize + RECORD_LEN);
+        drop(w);
+        std::fs::write(tmp.path(), &left).unwrap();
+        drop(WalWriter::create_or_open(tmp.path()).unwrap());
+        assert!(last_edge_is_proven(tmp.path()));
+    }
+
+    #[test]
+    fn a_commit_torn_out_of_order_is_cut_at_its_first_hole() {
+        let tmp = tmp_wal();
+        let mut w = WalWriter::create_or_open(tmp.path()).unwrap();
+        w.append_edges(1, &[2, 3]).unwrap();
+        w.sync().unwrap();
+        let synced = w.synced;
+        w.append_edges(4, &(0..1000).collect::<Vec<_>>()).unwrap();
+        w.flush_buf().unwrap();
+        let mut bytes = std::fs::read(tmp.path()).unwrap();
+        // The process dies here. A later page of the commit got written, an
+        // earlier one did not.
+        std::mem::forget(w);
+        let hole = synced as usize + 100;
+        bytes[hole..hole + 4096].fill(0);
+        let tmp = tmp_wal();
+        std::fs::write(tmp.path(), &bytes).unwrap();
+
+        let (got, outcome) = collect(tmp.path());
+        let cut = synced + 100 / REC * REC;
+        assert_eq!(outcome.unwrap().truncate_to, Some(cut));
+        let (w, outcome) = WalWriter::open_replaying(tmp.path(), |_| Ok(())).unwrap();
+        assert_eq!(outcome.applied, got.len() as u64);
+        assert_eq!(w.synced, cut);
+        assert_eq!(std::fs::metadata(tmp.path()).unwrap().len(), cut);
+        // What survived the cut is durable now, and says so on close.
+        drop(w);
+        let (again, outcome) = collect(tmp.path());
+        assert!(outcome.unwrap().truncate_to.is_none());
+        assert_eq!(again, got);
+        let mut bytes = std::fs::read(tmp.path()).unwrap();
+        bytes[HEADER_LEN as usize] ^= 1;
+        std::fs::write(tmp.path(), &bytes).unwrap();
+        assert!(matches!(
+            collect(tmp.path()).1,
+            Err(WalError::Corrupt { .. })
+        ));
+    }
+
+    #[test]
+    fn a_mark_out_of_place_proves_nothing() {
+        let tmp = tmp_wal();
+        let mut bytes = header().to_vec();
+        bytes.extend_from_slice(&encode(1, 2));
+        bytes.extend_from_slice(&[0xAA; RECORD_LEN]);
+        // A stale block from some other log.
+        bytes.extend_from_slice(&encode(MARK, 77));
+        std::fs::write(tmp.path(), &bytes).unwrap();
+        let (got, outcome) = collect(tmp.path());
+        assert_eq!(got.len(), 1);
+        assert_eq!(outcome.unwrap().truncate_to, Some(HEADER_LEN + REC));
+    }
+
+    #[test]
+    fn a_short_foreign_file_is_refused_untouched() {
+        let tmp = tmp_wal();
+        for foreign in [
+            &b"my notes"[..],
+            b"A",
+            b"AGWALxyz",
+            b"AGWAL\0\0\0\x09",
+            b"AGWAL\0\0\0\x01\0\0\0\x07",
+        ] {
+            std::fs::write(tmp.path(), foreign).unwrap();
+            for result in [
+                WalWriter::create_or_open(tmp.path()).map(drop),
+                replay(tmp.path(), |_| Ok(())).map(drop),
+            ] {
+                let expected = foreign == b"A";
+                match result {
+                    Err(WalError::BadMagic { .. }) if !expected => {}
+                    Ok(()) if expected => {}
+                    other => panic!("{foreign:?}: got {other:?}"),
+                }
+            }
+            if foreign != b"A" {
+                assert_eq!(std::fs::read(tmp.path()).unwrap(), foreign);
+            }
+        }
+    }
+
+    #[test]
+    fn other_versions_are_refused() {
+        let tmp = tmp_wal();
+        let mut bytes = header();
+        bytes[8] += 1;
+        std::fs::write(tmp.path(), bytes).unwrap();
+        assert!(matches!(
+            WalWriter::create_or_open(tmp.path()),
+            Err(WalError::UnknownVersion(v)) if v == VERSION + 1
+        ));
     }
 
     #[test]
@@ -1104,43 +1321,5 @@ mod tests {
                 .zip(&dsts)
                 .all(|(r, &d)| r.src == 3 && r.dst == d)
         );
-    }
-
-    /// A discard after the buffer has already spilled keeps the spilled
-    /// prefix — it is in the file and out of reach — and drops only what
-    /// is still staged. The durability contract documents this as a
-    /// best-effort discard, so the replayed log must be a clean prefix.
-    #[test]
-    fn discard_after_a_capacity_flush_keeps_the_spilled_prefix() {
-        let tmp = tmp_wal();
-        let count = (BUF_CAPACITY / RECORD_LEN) as u32 + 1000;
-        {
-            let mut w = WalWriter::create_or_open(tmp.path()).unwrap();
-            for i in 0..count {
-                w.append_edge(EdgeRecord { src: i, dst: i + 1 }).unwrap();
-            }
-            w.discard_pending().unwrap();
-            assert_eq!(w.pending_bytes(), 0);
-        }
-
-        let mut got = Vec::new();
-        let out = replay(tmp.path(), |r| {
-            got.push(r);
-            Ok(())
-        })
-        .unwrap();
-        assert!(
-            out.truncate_to.is_none(),
-            "a spilled prefix is record-aligned, not torn"
-        );
-        assert!(
-            !got.is_empty() && got.len() < count as usize,
-            "expected a strict prefix, got {} of {count}",
-            got.len()
-        );
-        for (i, rec) in got.iter().enumerate() {
-            let i = i as u32;
-            assert_eq!(*rec, EdgeRecord { src: i, dst: i + 1 }, "record {i}");
-        }
     }
 }

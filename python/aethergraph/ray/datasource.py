@@ -11,7 +11,8 @@ and only distribute the seed node workload.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -46,7 +47,8 @@ class AetherGraphDatasource(Datasource):
     """Ray Data datasource for distributed graph sampling.
 
     This datasource splits seed nodes across Ray workers, where each worker:
-    1. Loads the graph via memory-mapping (instant, zero RAM overhead)
+    1. Loads the graph: memory-mapped for a flat file (instant, zero RAM
+       overhead), decoded into RAM for a compressed one
     2. Uses the existing NeighborLoader to sample k-hop neighborhoods
     3. Returns Arrow tables (converted from PyG Data) for Ray Data integration
 
@@ -108,29 +110,22 @@ class AetherGraphDatasource(Datasource):
             replace: Whether to sample with replacement.
             features_path: Optional path to features file (.bin).
         """
+        from aethergraph import Graph
+        from aethergraph.pytorch._base import normalize_input_nodes
+
         self.graph_path = str(graph_path)
         self.features_path = str(features_path) if features_path else None
         self.num_neighbors = list(num_neighbors)
         self.batch_size = batch_size
         self.replace = replace
 
-        if input_nodes is None:
-            from aethergraph import Graph
-
-            # Only the node count is needed here. Open mmap-backed with
-            # header-only validation so the driver reads just the file header
-            # instead of paging in (and validating) the whole graph; topology
-            # pages stay on disk and are never touched.
-            graph = Graph.load(self.graph_path, storage="mmap", validation="header_only")
-            self._input_nodes = None
-            self._num_input_nodes = graph.num_nodes
-        else:
-            from aethergraph import Graph
-            from aethergraph.pytorch.loader import normalize_input_nodes
-
-            graph = Graph.load(self.graph_path, storage="mmap", validation="header_only")
-            self._input_nodes = normalize_input_nodes(input_nodes, num_nodes=graph.num_nodes)
-            self._num_input_nodes = len(self._input_nodes)
+        num_nodes, _ = Graph.file_shape(self.graph_path)
+        self._input_nodes = (
+            normalize_input_nodes(input_nodes, num_nodes=num_nodes)
+            if input_nodes is not None
+            else None
+        )
+        self._num_input_nodes = num_nodes if self._input_nodes is None else len(self._input_nodes)
 
     def get_read_tasks(
         self,
@@ -153,108 +148,32 @@ class AetherGraphDatasource(Datasource):
                 it; accepting it satisfies the Liskov override.
         """
         del per_task_row_limit, data_context
-        total_nodes = self._num_input_nodes
-        num_tasks = min(parallelism, total_nodes)
-        if num_tasks == 0:
-            return []
-
+        total = self._num_input_nodes
+        num_tasks = min(parallelism, total)
         tasks: list[ReadTask] = []
-        if self._input_nodes is not None:
-            node_splits = np.array_split(self._input_nodes, num_tasks)
-
-            for task_nodes in node_splits:
-                if len(task_nodes) == 0:
-                    continue
-
-                def make_read_fn(
-                    task_nodes: npt.NDArray[np.int64] = task_nodes,
-                    graph_path: str = self.graph_path,
-                    features_path: str | None = self.features_path,
-                    num_neighbors: list[int] = self.num_neighbors,
-                    batch_size: int = self.batch_size,
-                    replace: bool = self.replace,
-                ) -> Callable[[], Iterator[pa.Table]]:
-                    """Create a read function closure for Ray task execution.
-
-                    Uses default arguments to capture values at definition time,
-                    avoiding late binding issues when closures are sent to workers.
-
-                    Returns:
-                        Callable that yields Arrow tables from neighborhood sampling.
-                    """
-
-                    def read_fn() -> Iterator[pa.Table]:
-                        """Execute neighborhood sampling on a Ray worker.
-
-                        Loads graph via memory-mapping and yields Arrow tables
-                        for each sampled batch.
-                        """
-                        return _run_neighbor_loader(
-                            task_nodes,
-                            graph_path,
-                            features_path,
-                            num_neighbors,
-                            batch_size,
-                            replace,
-                        )
-
-                    return read_fn
-
-                num_batches = (len(task_nodes) + self.batch_size - 1) // self.batch_size
-                task = ReadTask(
-                    read_fn=make_read_fn(),
+        for task in range(num_tasks):
+            span = range(task * total // num_tasks, (task + 1) * total // num_tasks)
+            nodes = self._input_nodes
+            tasks.append(
+                ReadTask(
+                    read_fn=partial(
+                        _run_neighbor_loader,
+                        span,
+                        nodes[span.start : span.stop] if nodes is not None else None,
+                        self.graph_path,
+                        self.features_path,
+                        self.num_neighbors,
+                        self.batch_size,
+                        self.replace,
+                    ),
                     metadata=BlockMetadata(
-                        num_rows=num_batches,
+                        num_rows=(len(span) + self.batch_size - 1) // self.batch_size,
                         size_bytes=None,
                         input_files=(self.graph_path,),
                         exec_stats=None,
                     ),
                 )
-                tasks.append(task)
-        else:
-            for task_idx in range(num_tasks):
-                start = (task_idx * total_nodes) // num_tasks
-                end = ((task_idx + 1) * total_nodes) // num_tasks
-                if start >= end:
-                    continue
-
-                def make_range_read_fn(
-                    start: int = start,
-                    end: int = end,
-                    graph_path: str = self.graph_path,
-                    features_path: str | None = self.features_path,
-                    num_neighbors: list[int] = self.num_neighbors,
-                    batch_size: int = self.batch_size,
-                    replace: bool = self.replace,
-                ) -> Callable[[], Iterator[pa.Table]]:
-                    """Create a read function closure for range-partitioned sampling."""
-
-                    def read_fn() -> Iterator[pa.Table]:
-                        task_nodes = np.arange(start, end, dtype=np.int64)
-                        return _run_neighbor_loader(
-                            task_nodes,
-                            graph_path,
-                            features_path,
-                            num_neighbors,
-                            batch_size,
-                            replace,
-                        )
-
-                    return read_fn
-
-                num_task_nodes = end - start
-                num_batches = (num_task_nodes + self.batch_size - 1) // self.batch_size
-                task = ReadTask(
-                    read_fn=make_range_read_fn(),
-                    metadata=BlockMetadata(
-                        num_rows=num_batches,
-                        size_bytes=None,
-                        input_files=(self.graph_path,),
-                        exec_stats=None,
-                    ),
-                )
-                tasks.append(task)
-
+            )
         return tasks
 
     def estimate_inmemory_data_size(self) -> int | None:
@@ -275,7 +194,8 @@ class AetherGraphDatasource(Datasource):
 
 
 def _run_neighbor_loader(
-    input_nodes: npt.NDArray[np.int64],
+    span: range,
+    input_nodes: npt.NDArray[np.int64] | None,
     graph_path: str,
     features_path: str | None,
     num_neighbors: list[int],
@@ -284,15 +204,16 @@ def _run_neighbor_loader(
 ) -> Iterator[pa.Table]:
     """Run the existing NeighborLoader on a Ray worker.
 
-    This function is executed by Ray workers. It loads the graph via
-    memory-mapping (instant, zero RAM overhead) and uses the existing
-    NeighborLoader to sample neighborhoods.
+    This function is executed by Ray workers. It loads the graph and uses the
+    existing NeighborLoader to sample neighborhoods.
 
     If OpenTelemetry is configured, emits a "ray_worker" span with attributes
     for the worker's assigned nodes and graph path.
 
     Args:
-        input_nodes: Seed node IDs assigned to this worker.
+        span: Positions in the datasource's input nodes this worker samples.
+        input_nodes: The seed node IDs at those positions; None when the
+            input is every node, so a position is its node ID.
         graph_path: Path to the binary graph file.
         features_path: Optional path to features file.
         num_neighbors: Number of neighbors per hop.
@@ -312,18 +233,22 @@ def _run_neighbor_loader(
     tracer = get_tracer()
     worker_span = tracer.start_span("ray_worker") if tracer else None
     if worker_span:
-        worker_span.set_attribute("num_input_nodes", len(input_nodes))
+        worker_span.set_attribute("num_input_nodes", len(span))
         worker_span.set_attribute("graph_path", graph_path)
         worker_span.set_attribute("num_neighbors", str(num_neighbors))
         worker_span.set_attribute("batch_size", batch_size)
 
     batches_yielded = 0
     try:
-        graph = Graph.load(graph_path, storage="mmap", validation="offsets_only")
+        graph = Graph.load(graph_path, validation="offsets_only")
         loader = NeighborLoader(
             graph,
             num_neighbors=num_neighbors,
-            input_nodes=input_nodes,
+            input_nodes=(
+                input_nodes
+                if input_nodes is not None
+                else np.arange(span.start, span.stop, dtype=np.int64)
+            ),
             batch_size=batch_size,
             shuffle=False,
             replace=replace,
@@ -332,24 +257,13 @@ def _run_neighbor_loader(
 
         for data in loader:
             batches_yielded += 1
+            data.input_id += span.start
             yield _pyg_data_to_arrow(data)
 
-    except GraphLoadError as e:
+    except (GraphLoadError, SamplingError, OSError, ValueError) as e:
         if worker_span:
             worker_span.set_attribute("error", str(e))
-        raise RuntimeError(f"Ray worker failed to load graph '{graph_path}': {e}") from e
-    except SamplingError as e:
-        if worker_span:
-            worker_span.set_attribute("error", str(e))
-        raise RuntimeError(f"Ray worker sampling failed for graph '{graph_path}': {e}") from e
-    except OSError as e:
-        if worker_span:
-            worker_span.set_attribute("error", str(e))
-        raise RuntimeError(f"Ray worker I/O error for graph '{graph_path}': {e}") from e
-    except ValueError as e:
-        if worker_span:
-            worker_span.set_attribute("error", str(e))
-        raise RuntimeError(f"Ray worker config error for graph '{graph_path}': {e}") from e
+        raise RuntimeError(f"Ray worker failed on graph '{graph_path}': {e}") from e
     finally:
         if worker_span:
             worker_span.set_attribute("batches_yielded", batches_yielded)
@@ -394,18 +308,16 @@ def _pyg_data_to_arrow(data: Data) -> pa.Table:
     columns for variable-length arrays. Uses zero-copy where possible.
 
     Contract: one PyG batch maps to exactly one Arrow row. The variable-length
-    arrays (edge_index, n_id, e_id, x) are packed into single list cells so a
+    arrays (edge_index, n_id, x, ...) are packed into single list cells so a
     whole batch survives as one row. :func:`aethergraph.ray.collate_to_pyg`
     relies on this and must be fed one row at a time
     (``iter_batches(batch_size=1)``).
 
     Args:
-        data: PyG Data object from NeighborLoader containing edge_index,
-            n_id, e_id, batch_size, and optionally x (features).
+        data: PyG Data object from NeighborLoader.
 
     Returns:
-        PyArrow Table with columns: edge_index_0, edge_index_1, n_id, e_id,
-        batch_size, and optionally x, x_shape_0, x_shape_1.
+        PyArrow Table with the columns of :mod:`aethergraph.ray._schema`.
     """
     # These tensors are already int64/float32 from the loader; the only
     # array that isn't C-contiguous is the edge_index row slice, and
@@ -414,17 +326,19 @@ def _pyg_data_to_arrow(data: Data) -> pa.Table:
     edge_src: npt.NDArray[np.int64] = data.edge_index[0].numpy()
     edge_dst: npt.NDArray[np.int64] = data.edge_index[1].numpy()
     n_id: npt.NDArray[np.int64] = data.n_id.numpy()
-    e_id: npt.NDArray[np.int64]
-    if data.e_id is not None:
-        e_id = data.e_id.numpy()
-    else:
-        e_id = np.array([], dtype=np.int64)
+    e_id: npt.NDArray[np.int64] = data.e_id.numpy()
+    per_hop_nodes = np.asarray(data.num_sampled_nodes, dtype=np.int64)
+    per_hop_edges = np.asarray(data.num_sampled_edges, dtype=np.int64)
 
     columns: dict[str, pa.Array] = {
         _schema.EDGE_SRC: _numpy_to_list_array(edge_src, pa.int64()),
         _schema.EDGE_DST: _numpy_to_list_array(edge_dst, pa.int64()),
         _schema.N_ID: _numpy_to_list_array(n_id, pa.int64()),
         _schema.E_ID: _numpy_to_list_array(e_id, pa.int64()),
+        _schema.INPUT_ID: _numpy_to_list_array(data.input_id.numpy(), pa.int64()),
+        _schema.SEED_INDEX: _numpy_to_list_array(data.seed_index.numpy(), pa.int64()),
+        _schema.NUM_SAMPLED_NODES: _numpy_to_list_array(per_hop_nodes, pa.int64()),
+        _schema.NUM_SAMPLED_EDGES: _numpy_to_list_array(per_hop_edges, pa.int64()),
         _schema.BATCH_SIZE: pa.array([data.batch_size], type=pa.int32()),
     }
 

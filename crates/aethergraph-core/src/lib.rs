@@ -25,15 +25,18 @@ pub use aether_epoch::{Epoch, EpochClock};
 
 // Primary public exports
 pub use graph::{
-    AsyncCsrGraph, CsrView, EdgeOffset, EdgeTypeId, EdgeTypeMeta, Graph, GraphStats,
-    GraphValidationMode, HeteroBuildError, HeteroGraph, MAX_NODES, NodeId, NodeTypeId,
-    NodeTypeMeta, partition_aligned_batches,
+    AsyncCsrGraph, Csr, CsrView, Delimiter, EdgeList, EdgeOffset, EdgeTextError, EdgeTextFormat,
+    EdgeTypeId, EdgeTypeMeta, Graph, GraphStats, GraphValidationMode, HeteroBuildError,
+    HeteroGraph, InAdjacency, MAX_NODES, NodeId, NodeTypeId, NodeTypeMeta, TimestampError,
+    partition_aligned_batches, read_edge_text,
 };
 pub use loader::{
-    HeteroNeighborLoader, HeteroNeighborSampler, HeteroSampledSubgraph, HeteroSamplingConfig,
-    LocalEdgeIndex, NeighborLoader, NeighborSampler, ParallelBatchSampler, PrefetchError,
-    PrefetchStats, SampleError, SampledSubgraph, SamplerConfigError, SamplingConfig,
-    SeedOutOfRange, Seeds, SubgraphType, SyncFeatureStore, TemporalSamplingError, TemporalStrategy,
+    ALL_NEIGHBORS, BuildError, Draw, FeatureReader, HeteroFanout, HeteroNeighborLoader,
+    HeteroNeighborSampler, HeteroSampledSubgraph, HeteroSamplingConfig, HopCounts, LoadedBatch,
+    Loader, LoaderOptions, NeighborLoader, NeighborSampler, ParallelBatchSampler, PrefetchError,
+    PrefetchStats, PrefetchWork, RaggedFanout, SampleError, SampledSubgraph, SamplerConfigError,
+    SamplingConfig, SeedError, Seeds, SubgraphType, SubmitError, SyncFeatureStore,
+    TemporalStrategy,
 };
 
 // Feature store exports (needed for file-backed features)
@@ -53,9 +56,11 @@ pub use features::{
 
 // Graph (de)serialization entry points — public API surface; the `internal`
 // module path is an implementation detail.
-pub use internal::compressed_graph::{load_graph_compressed, save_graph_compressed};
+pub use internal::compressed_graph::save_graph_compressed;
+/// Fork-safe entry into rayon, for hosts that fork (Python's `multiprocessing`).
+pub use internal::fork;
 pub use internal::mmap::{
-    load_graph, load_graph_mmap, load_graph_owned, load_graph_with_validation, save_graph,
+    GraphInfo, LoadOptions, Storage, graph_info, load_graph, load_graph_with, save_graph,
 };
 pub use internal::mmap_hetero::{load_hetero_graph, save_hetero_graph};
 #[cfg(feature = "parquet")]
@@ -64,14 +69,20 @@ pub use internal::parquet_import::{from_parquet, from_parquet_files};
 pub use internal::perf::{Counter, CounterReadings, CounterSet};
 /// Counter-based RNG shared by CPU sampling oracles and GPU kernels.
 pub use internal::philox::{philox_u32, philox4x32_10, reservoir_sample};
-/// Portable predicate and slot geometry shared by host and device seqlock
+/// Feature-slot geometry, version rule and row stamp shared by host and device
 /// readers.
 pub use internal::seqlock::{
-    FEATURE_SLOT_HEAD_BYTES, FEATURE_SLOT_STRIDE_ALIGN, cpu_seqlock_accept, feature_slot_size,
-    feature_slot_stride, feature_slot_tail_offset,
+    FEATURE_SLOT_HEAD_BYTES, FEATURE_SLOT_STRIDE_ALIGN, feature_payload_sum,
+    feature_slot_published, feature_slot_size, feature_slot_stride, feature_slot_tail_offset,
+    feature_stamp, feature_stamp_word,
 };
 #[cfg(all(target_os = "linux", feature = "shm"))]
 pub use internal::shm::{SharedRegion, recv_fd, send_fd, socket_pair};
+/// The states of a [`SharedRegion`], to name one in a signature or a field.
+#[cfg(all(target_os = "linux", feature = "shm"))]
+pub mod region_state {
+    pub use crate::internal::shm::{Live, Sealed, Writable};
+}
 // Vectorized bf16 → f32 conversion with runtime SIMD dispatch (AVX2, scalar
 // fallback). The f16 path is reached through `FeatureDtype::row_decoder`,
 // which resolves its dispatch once per batch rather than per call.

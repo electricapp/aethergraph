@@ -55,8 +55,10 @@ impl GraphFileView {
         file.read_exact_at(&mut offsets_bytes, HEADER_SIZE)
             .expect("read offsets");
         let offsets: Vec<u64> = offsets_bytes
-            .chunks_exact(OFFSET_BYTES)
-            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<OFFSET_BYTES>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
             .collect();
         let edges_start = HEADER_SIZE + offsets_size as u64;
 
@@ -218,8 +220,10 @@ fn bench_sync_pread(c: &mut Criterion) {
                 let mut buf = vec![0u8; len];
                 view.file.read_exact_at(&mut buf, off).expect("pread");
                 let neigh: Vec<NodeId> = buf
-                    .chunks_exact(NODE_ID_BYTES)
-                    .map(|c| NodeId::from_le_bytes(c.try_into().unwrap()))
+                    .as_chunks::<NODE_ID_BYTES>()
+                    .0
+                    .iter()
+                    .map(|c| NodeId::from_le_bytes(*c))
                     .collect();
                 results.push(neigh);
             }
@@ -251,8 +255,10 @@ fn bench_sync_pread_rayon(c: &mut Criterion) {
                     };
                     let mut buf = vec![0u8; len];
                     file.read_exact_at(&mut buf, off).expect("pread");
-                    buf.chunks_exact(NODE_ID_BYTES)
-                        .map(|c| NodeId::from_le_bytes(c.try_into().unwrap()))
+                    buf.as_chunks::<NODE_ID_BYTES>()
+                        .0
+                        .iter()
+                        .map(|c| NodeId::from_le_bytes(*c))
                         .collect()
                 })
                 .collect();

@@ -1,31 +1,57 @@
 //! High-level RDMA feature gather client.
 //!
 //! Ties together: RdmaContext → QP → GpuGatherBuffer → SeqlockValidator
-//! into a single `gather(node_ids)` call that returns a device pointer
-//! to a contiguous `[batch_size, feature_dim]` f32 tensor in VRAM.
+//! into a single `gather(node_ids)` call that returns a contiguous
+//! `[batch_size, feature_dim]` f32 tensor in VRAM.
 
 use crate::gpu::buffer::GpuGatherBuffer;
-use crate::gpu::kernel::SeqlockValidator;
+use crate::gpu::driver::check;
+use crate::gpu::kernels::SeqlockValidator;
 use crate::rdma::context::{RdmaContext, closest_device_to_pci};
 use crate::rdma::control;
-use crate::rdma::ffi::{IBV_WC_SUCCESS, IbvWc};
-use crate::rdma::layout::RemoteTable;
-use crate::rdma::qp::{DEFAULT_QP_CAP, RdmaQp, RdmaRead, next_wr_generation, required_cq_depth};
-use cudarc::driver::{CudaContext, sys};
+use crate::rdma::layout::{RemoteTable, RowState};
+use crate::rdma::qp::{RESPONDER_QP_CAP, RdmaQp, RdmaRead, required_cq_depth};
+use crate::rdma::retry::Backoff;
+use cudarc::driver::{CudaContext, CudaSlice, DevicePtrMut, sys};
 use std::io;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-/// Maximum retries for torn reads before giving up.
-const MAX_RETRIES: usize = 8;
+/// How the NIC's writes to VRAM become visible to device work launched
+/// after their completion is polled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteVisibility {
+    /// The device orders them itself.
+    Native,
+    /// The host must flush first.
+    HostFlush,
+}
 
-/// Wall-clock deadline for one window's signaled completion. A healthy
-/// RDMA READ of a feature batch completes in microseconds, and RC retries
-/// give up and flush the QP well inside this; only a hung device reaches it.
-const POLL_DEADLINE: Duration = Duration::from_secs(10);
+impl WriteVisibility {
+    /// Read `ctx`'s device once. A device that neither orders remote writes
+    /// nor lets the host flush them is refused: staging is reused, so a
+    /// gather there could accept the previous batch's rows.
+    fn of(ctx: &CudaContext) -> Result<Self, Box<dyn std::error::Error>> {
+        use sys::CUdevice_attribute as A;
+        let ordering = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WRITES_ORDERING)?;
+        let options = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_FLUSH_WRITES_OPTIONS)?;
+        Self::from_attributes(ordering, options).ok_or_else(|| {
+            "this GPU neither orders GPUDirect RDMA writes nor supports a host flush".into()
+        })
+    }
 
-/// Bound on draining a stopped QP; see [`RdmaQp::quiesce`].
-const QUIESCE_DEADLINE: Duration = Duration::from_secs(30);
+    fn from_attributes(ordering: i32, options: i32) -> Option<Self> {
+        let native = sys::CUGPUDirectRDMAWritesOrdering::CU_GPU_DIRECT_RDMA_WRITES_ORDERING_OWNER;
+        let host =
+            sys::CUflushGPUDirectRDMAWritesOptions::CU_FLUSH_GPU_DIRECT_RDMA_WRITES_OPTION_HOST;
+        if ordering >= native as i32 {
+            Some(Self::Native)
+        } else if options & host as i32 != 0 {
+            Some(Self::HostFlush)
+        } else {
+            None
+        }
+    }
+}
 
 /// GPUDirect RDMA feature client.
 ///
@@ -44,15 +70,11 @@ pub struct RdmaFeatureClient {
     ctx: RdmaContext,
     table: RemoteTable,
     cuda_ctx: Arc<CudaContext>,
+    visibility: WriteVisibility,
     /// Cumulative torn-slot detections across all gathers — every slot the
-    /// seqlock validator rejected (first pass and retries). Nonzero means
-    /// writer contention actually interleaved with RDMA reads.
+    /// validator rejected (first pass and retries). Nonzero means writer
+    /// contention actually interleaved with RDMA reads.
     torn_slots_detected: u64,
-    /// Tags each window's `wr_id`s so a completion is matched to the window
-    /// that posted it.
-    generation: u32,
-    /// Set once the QP has been stopped after a failure.
-    failed: bool,
 }
 
 /// PCI address (`dddd:bb:dd.0`) of the GPU behind `ctx`, from the driver.
@@ -84,7 +106,7 @@ impl RdmaFeatureClient {
     /// [`crate::rdma::context::enumerate_devices`]); `None` picks the device
     /// sharing the deepest PCIe bridge with the GPU, else device 0.
     ///
-    /// 1. Opens the RDMA device, sized so a flushed QP cannot overrun its CQ
+    /// 1. Opens the RDMA device
     /// 2. Connects to the server's TCP control plane, parses its table, and
     ///    exchanges QP endpoints
     /// 3. Allocates the VRAM staging buffer and registers it with the NIC
@@ -98,13 +120,14 @@ impl RdmaFeatureClient {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let cuda_ctx = CudaContext::new(gpu_id)
             .map_err(|e| io::Error::other(format!("CUDA init failed: {e}")))?;
+        let visibility = WriteVisibility::of(&cuda_ctx)?;
         let device_index = device_index
             .or_else(|| gpu_pci_bus_id(&cuda_ctx).and_then(|bdf| closest_device_to_pci(&bdf)))
             .unwrap_or(0);
 
-        // The client QP is the only one on this context's CQ.
+        // The client's QP brings its own CQ; the context's stays unused.
         let rdma_ctx = RdmaContext::open_on_device(
-            required_cq_depth(&DEFAULT_QP_CAP),
+            required_cq_depth(&RESPONDER_QP_CAP),
             device_index,
             gid_index,
         )?;
@@ -130,167 +153,145 @@ impl RdmaFeatureClient {
             ctx: rdma_ctx,
             table,
             cuda_ctx,
+            visibility,
             torn_slots_detected: 0,
-            generation: 0,
-            failed: false,
         })
     }
 
     /// Cumulative number of torn-slot detections across all gathers on this
     /// client. Observability hook for writer/reader contention: each unit is
-    /// one slot validation the seqlock kernel rejected and the gather loop
+    /// one slot validation the kernel rejected and the gather loop
     /// re-read.
     pub fn torn_slots_detected(&self) -> u64 {
         self.torn_slots_detected
     }
 
-    /// Gather features for a batch of node IDs into VRAM.
+    /// Gather features for a batch of node IDs into a fresh VRAM
+    /// allocation, `node_ids.len() * feature_dim` row-major `f32`.
+    /// See [`Self::gather_into`].
+    pub fn gather(
+        &mut self,
+        node_ids: &[u32],
+    ) -> Result<CudaSlice<f32>, Box<dyn std::error::Error>> {
+        let len = node_ids
+            .len()
+            .checked_mul(self.feature_dim())
+            .ok_or("batch size overflows usize")?;
+        // SAFETY: a gather that succeeds writes every element, and one that
+        // fails drops the allocation unread. A zero-length allocation is an
+        // error to the driver.
+        let mut out = unsafe { self.validator.stream().alloc::<f32>(len.max(1))? };
+        self.gather_into(node_ids, &mut out)?;
+        Ok(out)
+    }
+
+    /// Gather features for a batch of node IDs into `out`, row-major.
     ///
-    /// After this call, the validated output tensor is available via
-    /// `self.validator().output()`, complete (the validator's stream has
-    /// been synchronized).
+    /// The rows are complete when this returns: the validator's stream has
+    /// been synchronized. On an error `out` is undefined.
     ///
-    /// Each row is READ twice, sequentially, into two staging regions; the
-    /// GPU kernel accepts a row only when both snapshots agree on version
-    /// and payload (see the RDMA reader contract in `feature_table.rs`).
-    /// Handles seqlock validation and automatic retry for torn reads. Every
-    /// node id is checked against the table before anything is posted.
-    pub fn gather(&mut self, node_ids: &[u32]) -> Result<(), Box<dyn std::error::Error>> {
-        if self.failed {
-            return Err("RDMA QP failed on an earlier gather; reconnect".into());
-        }
+    /// Each row is READ once into staging VRAM, and the GPU kernel accepts it
+    /// by its stamp (the RDMA reader contract in `feature_table.rs`). Rows a
+    /// writer holds are read again, with backoff, for up to a second; a row
+    /// never written fails the batch at once, naming the node. Every node id is
+    /// checked against the table before anything is posted.
+    pub fn gather_into(
+        &mut self,
+        node_ids: &[u32],
+        out: &mut impl DevicePtrMut<f32>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let remote: Vec<u64> = node_ids
             .iter()
             .map(|&id| self.table.slot_addr(u64::from(id)))
             .collect::<io::Result<_>>()?;
-
-        if node_ids.len() > self.buffer.max_batch_size() {
-            // One amortized re-reg + VRAM realloc — not per tensor, only when
-            // the connect-time ceiling is actually exceeded.
-            let stream = self.validator.stream().clone();
-            self.buffer.ensure_capacity(
-                &self.ctx,
-                &stream,
-                node_ids.len(),
-                self.table.geometry(),
-            )?;
-            self.validator.ensure_capacity(node_ids.len())?;
-        }
-
         let batch_size = node_ids.len();
+        self.reserve_rows(batch_size)?;
 
-        // READ both snapshots for every row, then cross-validate on the GPU.
-        let all_indices: Vec<usize> = (0..batch_size).collect();
-        self.read_snapshots(&remote, &all_indices)?;
-        let retry_count = self
-            .validator
-            .validate(&self.buffer.staging_regions()?, batch_size)?;
-
-        if retry_count == 0 {
-            return Ok(());
-        }
-        self.torn_slots_detected += retry_count as u64;
-
-        // Retry loop for torn reads — both snapshots are re-read for every
-        // failed row.
-        for _ in 0..MAX_RETRIES {
-            let retry_indices = self.validator.retry_indices(batch_size)?;
-            if retry_indices.is_empty() {
-                break;
-            }
-
-            self.read_snapshots(&remote, &retry_indices)?;
-            let remaining = self
-                .validator
-                .validate(&self.buffer.staging_regions()?, batch_size)?;
-            self.torn_slots_detected += remaining as u64;
-            if remaining == 0 {
+        let mut pending: Vec<usize> = (0..batch_size).collect();
+        let mut backoff = Backoff::start();
+        loop {
+            self.read_rows(&remote, &pending)?;
+            let staging = self.buffer.staging_region()?;
+            if self.validator.validate(&staging, batch_size, out)? == 0 {
                 return Ok(());
             }
+            let rejected = self.validator.rejected_rows(batch_size)?;
+            if let Some((row, _)) = rejected.iter().find(|(_, s)| *s == RowState::Unwritten) {
+                return Err(format!(
+                    "node {} has no features: nothing has been written to its row",
+                    node_ids[*row]
+                )
+                .into());
+            }
+            self.torn_slots_detected += rejected.len() as u64;
+            pending = rejected.into_iter().map(|(row, _)| row).collect();
+            if !backoff.wait() {
+                // `out` holds rows no write published; the caller must not see
+                // it as a batch.
+                return Err(format!(
+                    "{} rows still being written, node {} among them",
+                    pending.len(),
+                    node_ids[pending[0]]
+                )
+                .into());
+            }
         }
-
-        // Exhausted MAX_RETRIES with slots still torn. Returning Ok here would
-        // hand the caller a buffer containing inconsistent (partially-written)
-        // feature rows, which the GPU consumes as if valid. Surface the failure
-        // instead so the caller can back off or re-issue.
-        Err(format!("seqlock validation did not converge after {MAX_RETRIES} retries").into())
     }
 
-    /// READ the two sequential snapshots of each row in `indices` into the
-    /// buffer's two staging regions. `remote[i]` is row `i`'s slot address,
-    /// already checked against the table.
-    ///
-    /// A row's snapshot-2 READ is posted only after its snapshot-1
-    /// completion has been observed AND the GPUDirect write flush has run,
-    /// so per-slot visibility in VRAM is monotone between the snapshots —
-    /// the ordering the two-snapshot contract in `feature_table.rs`
-    /// requires. That constraint is per ROW, not per batch: the batch is
-    /// split into windows and window k's snapshot-2 posts in the same
-    /// chain as window k+1's snapshot-1, keeping the NIC busy through the
-    /// protocol's serialization point instead of draining to idle between
-    /// two full-batch rounds.
-    fn read_snapshots(
-        &mut self,
-        remote: &[u64],
-        indices: &[usize],
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        if indices.is_empty() {
+    /// Grow so a batch of `rows` fits both the staging and the validator —
+    /// both, or on an error neither. Re-registering with the NIC is
+    /// amortized: only a batch larger than any before it gets here.
+    fn reserve_rows(&mut self, rows: usize) -> Result<(), Box<dyn std::error::Error>> {
+        if rows <= self.buffer.max_batch_size().min(self.validator.max_rows()) {
             return Ok(());
         }
-        let lkey = self.buffer.lkey();
-        let rkey = self.table.rkey();
-        // Live bytes end at tail_version's last byte; the rest of the slot
-        // stride is padding not worth the PCIe traffic.
-        let read_len = self.table.geometry().live_len();
-
-        let build = |buffer: &GpuGatherBuffer, idx_window: &[usize], snapshot: usize| {
-            idx_window
-                .iter()
-                .map(|&i| RdmaRead {
-                    local_addr: if snapshot == 0 {
-                        buffer.slot_addr(i)
-                    } else {
-                        buffer.slot_addr2(i)
-                    },
-                    local_lkey: lkey,
-                    remote_addr: remote[i],
-                    remote_rkey: rkey,
-                    length: read_len,
-                })
-                .collect::<Vec<_>>()
-        };
-
-        // Window size: combined S2(k) + S1(k+1) chains must fit the send
-        // queue, and even small batches split in two so the pipeline has
-        // an overlap step.
-        let cap = (self.qp.max_send_wr() as usize / 2).max(1);
-        let window = indices.len().div_ceil(2).clamp(1, cap);
-        let windows: Vec<&[usize]> = indices.chunks(window).collect();
-
-        // Prologue: snapshot 1 of the first window.
-        let first_s1 = build(&self.buffer, windows[0], 0);
-        self.post_and_wait(&first_s1)?;
-        self.flush_gpudirect_writes()?;
-
-        for k in 0..windows.len() {
-            // Snapshot 2 of window k (its snapshot 1 completed and was
-            // flushed in the previous iteration / prologue), chained with
-            // snapshot 1 of window k+1.
-            let mut combined = build(&self.buffer, windows[k], 1);
-            if k + 1 < windows.len() {
-                combined.extend(build(&self.buffer, windows[k + 1], 0));
-            }
-            self.post_and_wait(&combined)?;
-            self.flush_gpudirect_writes()?;
-        }
+        let staging = GpuGatherBuffer::new(
+            &self.ctx,
+            &self.cuda_ctx,
+            self.validator.stream(),
+            rows.next_power_of_two(),
+            self.table.geometry(),
+        )?;
+        self.validator.ensure_capacity(rows)?;
+        self.buffer = staging;
         Ok(())
+    }
+
+    /// READ each row in `rows` into its staging slot and make the bytes
+    /// visible to the GPU. `remote[i]` is row `i`'s slot address, already
+    /// checked against the table.
+    fn read_rows(
+        &mut self,
+        remote: &[u64],
+        rows: &[usize],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let geometry = self.table.geometry();
+        let reads: Vec<RdmaRead> = rows
+            .iter()
+            .map(|&i| RdmaRead {
+                local_addr: self.buffer.slot_addr(i),
+                local_lkey: self.buffer.lkey(),
+                remote_addr: remote[i],
+                remote_rkey: self.table.rkey(),
+                // The rest of the stride is padding, not worth the traffic.
+                length: geometry.live_len(),
+            })
+            .collect();
+        self.qp.read_all(&reads, |_| {
+            std::hint::spin_loop();
+            Ok(())
+        })?;
+        self.flush_gpudirect_writes()
     }
 
     /// Make third-party DMA writes (the NIC's RDMA READ completions) visible
     /// to subsequently launched device work. A CPU-observed CQE orders the
-    /// data for the CPU, not for the GPU; this flush closes that gap. Cheap
-    /// no-op on platforms with native GPUDirect write ordering.
+    /// data for the CPU, not for the GPU; this flush closes that gap where
+    /// the device does not close it itself.
     fn flush_gpudirect_writes(&self) -> Result<(), Box<dyn std::error::Error>> {
+        if self.visibility == WriteVisibility::Native {
+            return Ok(());
+        }
         // The flush acts on the calling thread's current context, and a
         // gather may run on any thread: make it ours.
         self.cuda_ctx.bind_to_thread()?;
@@ -302,85 +303,13 @@ impl RdmaFeatureClient {
                 sys::CUflushGPUDirectRDMAWritesScope::CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER,
             )
         };
-        // CUDA_ERROR_NOT_SUPPORTED means the platform does not expose the
-        // flush (CU_FLUSH_GPU_DIRECT_RDMA_WRITES_OPTION_HOST absent) —
-        // remote-write visibility is then governed by the device's native
-        // ordering, so there is nothing to flush.
-        if res != sys::CUresult::CUDA_SUCCESS && res != sys::CUresult::CUDA_ERROR_NOT_SUPPORTED {
-            return Err(format!("cuFlushGPUDirectRDMAWrites failed: {res:?}").into());
-        }
+        check(res, "cuFlushGPUDirectRDMAWrites")?;
         Ok(())
     }
 
-    /// Access the validator (for stream-ordered access to the output tensor).
+    /// Access the validator, whose stream the gathers run on.
     pub fn validator(&self) -> &SeqlockValidator {
         &self.validator
-    }
-
-    /// Post RDMA READs and busy-poll the CQ until every completion arrives.
-    ///
-    /// Batches larger than the QP send-queue depth stream through in
-    /// windows: post one window (one WR per read, only the last signaled),
-    /// drain its signaled completion, post the next. The window is the QP's
-    /// own `max_send_wr`, so any batch size works without over-posting
-    /// `ENOMEM`.
-    fn post_and_wait(&mut self, reads: &[RdmaRead]) -> Result<(), Box<dyn std::error::Error>> {
-        let window_size = self.qp.max_send_wr() as usize;
-        for window in reads.chunks(window_size) {
-            if let Err(e) = self.post_and_wait_window(window) {
-                // Nothing this QP was given may still be in flight when the
-                // error reaches a caller that could reuse the staging.
-                self.qp.quiesce(self.ctx.cq(), QUIESCE_DEADLINE);
-                self.failed = true;
-                return Err(e);
-            }
-        }
-        Ok(())
-    }
-
-    /// Post one send-queue-sized window of READs and wait for its signaled
-    /// completion. RC completes in order, so that completion covers every
-    /// unsignaled READ before it; any error completion ends the wait (the
-    /// caller quiesces the QP, reaping the flushed rest).
-    fn post_and_wait_window(
-        &mut self,
-        reads: &[RdmaRead],
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        if reads.is_empty() {
-            return Ok(());
-        }
-        self.generation = next_wr_generation(self.generation);
-        let base = u64::from(self.generation) << 32;
-        self.qp.post_reads_tagged(reads, reads.len(), base)?;
-        let signaled_wr_id = base + (reads.len() - 1) as u64;
-
-        let mut wc_buf = [IbvWc::default(); 16];
-        let deadline = Instant::now() + POLL_DEADLINE;
-        loop {
-            let n = self.ctx.cq().poll(&mut wc_buf)?;
-            for wc in &wc_buf[..n] {
-                if wc.status != IBV_WC_SUCCESS {
-                    return Err(format!(
-                        "RDMA READ failed: status={}, vendor_err={}, wr_id={:#x}",
-                        wc.status, wc.vendor_err, wc.wr_id
-                    )
-                    .into());
-                }
-                if wc.wr_id == signaled_wr_id {
-                    return Ok(());
-                }
-            }
-            if n == 0 {
-                if Instant::now() >= deadline {
-                    return Err(format!(
-                        "RDMA READ completion timed out after {POLL_DEADLINE:?} \
-                         (signaled wr_id {signaled_wr_id:#x} never landed)"
-                    )
-                    .into());
-                }
-                std::hint::spin_loop();
-            }
-        }
     }
 
     /// Feature dimension.
@@ -396,5 +325,23 @@ impl RdmaFeatureClient {
     /// The CUDA context the gathers land in.
     pub fn cuda_context(&self) -> &Arc<CudaContext> {
         &self.cuda_ctx
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WriteVisibility;
+
+    /// Ordering 0/100/200 is none/owner/all devices; option bit 1 is the
+    /// host flush, bit 2 the stream-memop one, which this client does not use.
+    #[test]
+    fn a_device_that_cannot_show_remote_writes_is_refused() {
+        let of = WriteVisibility::from_attributes;
+        assert_eq!(of(100, 0), Some(WriteVisibility::Native));
+        assert_eq!(of(200, 3), Some(WriteVisibility::Native));
+        assert_eq!(of(0, 1), Some(WriteVisibility::HostFlush));
+        assert_eq!(of(0, 3), Some(WriteVisibility::HostFlush));
+        assert_eq!(of(0, 0), None);
+        assert_eq!(of(0, 2), None);
     }
 }

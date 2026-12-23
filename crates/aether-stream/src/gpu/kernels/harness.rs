@@ -7,6 +7,11 @@ use std::time::Instant;
 /// Open device 0, or `None` when CUDA is unavailable.
 #[must_use]
 pub fn cuda_or_skip() -> Option<(Arc<CudaContext>, Arc<CudaStream>)> {
+    // cudarc panics on its first call when there is no driver library.
+    // SAFETY: only looks for the library; no symbol is called.
+    if !unsafe { cudarc::driver::sys::is_culib_present() } {
+        return None;
+    }
     let ctx = CudaContext::new(0).ok()?;
     let stream = ctx.default_stream();
     Some((ctx, stream))

@@ -50,6 +50,12 @@ impl Epoch {
     pub fn as_u64(self) -> u64 {
         self.0
     }
+
+    /// The epoch right after this one.
+    #[inline]
+    pub fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
 }
 
 impl From<u64> for Epoch {

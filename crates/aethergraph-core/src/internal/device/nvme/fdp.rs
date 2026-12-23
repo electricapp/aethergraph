@@ -1,9 +1,10 @@
 //! K1.2: NVMe directive words for streams and Flexible Data Placement (FDP).
 //!
-//! NVMe encodes Directive Type (DTYPE) in CDW13 bits 7:0 and Directive
-//! Specific (DSPEC) in bits 31:16. Bits 15:8 are reserved and always zero.
+//! A write names its directive in two command dwords: Directive Type (DTYPE)
+//! in CDW12 bits 23:20, and Directive Specific (DSPEC) in CDW13 bits 31:16.
+//! CDW13 bits 7:0 are Dataset Management hints, not part of the directive.
 
-/// Directive type as carried in CDW13.
+/// Directive type as carried in CDW12.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum NvmeDirective {
@@ -20,24 +21,24 @@ pub enum NvmeDirective {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FdpPlacementId(pub u16);
 
-/// Pack a directive type and its 16-bit directive-specific value into CDW13.
-pub const fn pack_directive(dtype: NvmeDirective, dspec: u16) -> u32 {
-    (u32::from_le_bytes([dtype as u8, 0, 0, 0])) | ((dspec as u32) << 16)
+/// CDW12 bits selecting directive `dtype`.
+pub const fn directive_type_bits(dtype: NvmeDirective) -> u32 {
+    (dtype as u32) << 20
 }
 
-/// Return the DTYPE field from CDW13.
-pub const fn directive_type(cdw13: u32) -> u8 {
-    cdw13 as u8
+/// CDW13 bits carrying the directive-specific value.
+pub const fn directive_specific_bits(dspec: u16) -> u32 {
+    (dspec as u32) << 16
+}
+
+/// Return the DTYPE field from CDW12.
+pub const fn directive_type(cdw12: u32) -> u8 {
+    ((cdw12 >> 20) & 0xf) as u8
 }
 
 /// Return the DSPEC field from CDW13.
 pub const fn directive_specific(cdw13: u32) -> u16 {
     (cdw13 >> 16) as u16
-}
-
-/// Pack an FDP placement identifier as the directive-specific field.
-pub const fn pack_fdp_placement(placement: FdpPlacementId) -> u32 {
-    pack_directive(NvmeDirective::FlexibleDataPlacement, placement.0)
 }
 
 /// Hot adjacency vs cold features — conventional placement ids for writers.
@@ -65,19 +66,15 @@ impl FdpReclaimSplit {
 mod tests {
     use super::*;
 
+    /// Linux agrees on the DTYPE position: `NVME_RW_DTYPE_STREAMS` is bit 4
+    /// of the control halfword, which is CDW12's upper half.
     #[test]
-    fn directive_packing_preserves_reserved_gap() {
-        let cdw13 = pack_directive(NvmeDirective::Streams, 0xBEEF);
-        assert_eq!(cdw13, 0xBEEF_0001);
-        assert_eq!(directive_type(cdw13), NvmeDirective::Streams as u8);
+    fn directive_fields_sit_in_their_own_dwords() {
+        assert_eq!(directive_type_bits(NvmeDirective::Streams), (1 << 4) << 16);
+        let cdw12 = directive_type_bits(NvmeDirective::FlexibleDataPlacement) | 0xffff;
+        assert_eq!(directive_type(cdw12), 2);
+        let cdw13 = directive_specific_bits(0xBEEF);
+        assert_eq!(cdw13, 0xBEEF_0000);
         assert_eq!(directive_specific(cdw13), 0xBEEF);
-        assert_eq!(cdw13 & 0x0000_ff00, 0);
-    }
-
-    #[test]
-    fn fdp_placement_is_dspec() {
-        let cdw13 = pack_fdp_placement(FdpPlacementId(0x1234));
-        assert_eq!(cdw13, 0x1234_0002);
-        assert_eq!(directive_specific(cdw13), 0x1234);
     }
 }

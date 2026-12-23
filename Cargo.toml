@@ -21,7 +21,7 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.100"
 authors = ["electricapp"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/electricapp/aethergraph"
@@ -46,7 +46,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 # Performance - HPC-grade optimizations
-parking_lot = "0.12"
+parking_lot = "0.13"
 rand = "0.10"
 rustc-hash = "2.1"  # Faster hashing than std HashMap
 ahash = "0.8"       # Alternative fast hasher

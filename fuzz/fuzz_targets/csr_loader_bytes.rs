@@ -1,6 +1,7 @@
 #![no_main]
-//! Fuzz target: feed arbitrary bytes to the CSR graph loader and assert it
-//! either returns a graph that upholds its invariants or an `Err`. The
+//! Fuzz target: feed arbitrary bytes, behind a valid checksum, to the CSR
+//! graph loader and assert it either returns a graph that upholds its
+//! invariants or an `Err`. The
 //! loader must NEVER panic, and a graph loaded under a weaker validation
 //! mode must stay memory-safe: guarded accessors agree with each other,
 //! and whole-graph rebuilds (`permute`, Rabbit Order) either prove the
@@ -10,19 +11,18 @@
 
 use libfuzzer_sys::fuzz_target;
 
-use aethergraph_core::{GraphValidationMode, NodeId, load_graph_owned, load_graph_with_validation};
+use aethergraph_core::{
+    GraphValidationMode, LoadOptions, NodeId, Storage, graph_info, load_graph_with,
+};
 
 /// Graphs above this size skip the O(V + E) rebuilds, keeping each fuzz
 /// iteration cheap.
 const REBUILD_LIMIT: usize = 1 << 12;
 
 fuzz_target!(|data: &[u8]| {
-    // Write the fuzz input to a temp file (the loader is path-based).
-    // libfuzzer reuses a tmpfs-backed temp dir so this is cheap.
-    let tmp = std::env::temp_dir().join("aether_fuzz_csr.bin");
-    if std::fs::write(&tmp, data).is_err() {
+    let Some(tmp) = aethergraph_fuzz::graph_file("csr", data) else {
         return;
-    }
+    };
 
     // Drive every validation mode — each is a separate code path with its
     // own potential panic sites.
@@ -31,13 +31,21 @@ fuzz_target!(|data: &[u8]| {
         GraphValidationMode::OffsetsOnly,
         GraphValidationMode::Full,
     ] {
-        if let Ok(graph) = load_graph_with_validation(&tmp, mode) {
-            assert!(graph.validated() >= mode);
-            exercise(&graph);
-        }
-        if let Ok(graph) = load_graph_owned(&tmp, mode) {
-            assert_eq!(graph.validated(), GraphValidationMode::Full);
-            exercise(&graph);
+        for storage in [Storage::Auto, Storage::Owned] {
+            let options = LoadOptions {
+                storage,
+                validation: Some(mode),
+            };
+            if let Ok(graph) = load_graph_with(&tmp, options) {
+                assert!(graph.validated() >= mode);
+                if storage == Storage::Owned {
+                    assert_eq!(graph.validated(), GraphValidationMode::Full);
+                }
+                let info = graph_info(&tmp).expect("a loadable file has a valid header");
+                assert_eq!(info.num_nodes, graph.num_nodes());
+                assert_eq!(info.num_edges, graph.num_edges());
+                exercise(&graph);
+            }
         }
     }
 });

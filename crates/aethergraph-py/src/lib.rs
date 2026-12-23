@@ -12,7 +12,6 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-mod arrow_utils;
 mod async_feature_store;
 #[cfg(feature = "gpudirect")]
 mod dlpack;
@@ -27,11 +26,19 @@ mod metrics;
 #[cfg(all(target_os = "linux", feature = "perf"))]
 mod perf;
 mod prefetch;
+#[cfg(all(target_os = "linux", feature = "gpudirect"))]
+mod rdma;
 mod sampler;
 #[cfg(all(target_os = "linux", feature = "shm"))]
 mod shared_store;
 
 use pyo3::prelude::*;
+
+/// Run `f` without the GIL, on worker threads that exist in this process
+/// even when it is a fork. Any work that may reach rayon goes through here.
+fn compute<T: Send>(py: Python<'_>, f: impl FnOnce() -> T + Send) -> T {
+    py.detach(|| aethergraph_core::fork::run(f))
+}
 
 use dynamic_graph::{PyDynamicGraph, PyGraphSnapshot};
 use error::{ArrowConversionError, CacheError, GraphLoadError, SamplingError};
@@ -73,6 +80,8 @@ use sampler::{
 // loader concurrently to keep this claim honest.
 #[pymodule(gil_used = false)]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    aethergraph_core::fork::watch();
+
     let py = m.py();
 
     // Register classes
@@ -139,6 +148,9 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     #[cfg(all(target_os = "linux", feature = "perf"))]
     m.add_class::<perf::PyPerfCounters>()?;
+
+    #[cfg(all(target_os = "linux", feature = "gpudirect"))]
+    m.add_class::<rdma::PyRdmaFeatures>()?;
 
     #[cfg(feature = "gpudirect")]
     m.add_function(wrap_pyfunction!(

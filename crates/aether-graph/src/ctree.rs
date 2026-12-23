@@ -1,42 +1,35 @@
-//! C-tree: scapegoat-balanced tree of sorted chunks for a single vertex's
-//! neighbors.
+//! C-tree: weight-balanced tree of sorted chunks for one vertex's neighbors.
 //!
-//! Functional (immutable) — inserts produce new nodes via path copying.
-//! The old tree remains valid for concurrent readers.
+//! Functional (immutable) — an update builds new nodes along the paths it
+//! touches and shares the rest; the old tree stays valid for concurrent
+//! readers.
 //!
 //! Tree shape:
-//! - Leaf: a single Chunk (64 bytes, ≤15 neighbors)
-//! - Interior: split_key + left/right child offsets + total count
+//! - Leaf: a single [`Chunk`] (64 bytes, ≤15 neighbors)
+//! - Interior: split key + left/right child links + total count
 //!
-//! Balance: scapegoat scheme with α = 2/3. Every insert records its
-//! root-to-leaf path; if the path exceeds the α-height bound
-//! `log_{3/2}(count)`, the highest α-weight-unbalanced node on the path
-//! is rebuilt into a perfectly weight-balanced subtree. Rebuilds are
-//! ordinary path-copied allocations, so persistence is preserved: old
-//! roots keep reading the old nodes. This bounds depth at
-//! O(log count) regardless of insertion order (ascending neighbor IDs
-//! are the common streaming case) and keeps per-insert path-copy cost
-//! logarithmic.
+//! Every insert, of one neighbor or a million, is one [`Update`]:
 //!
-//! Nodes are arena-allocated (offsets, not pointers). A null offset (0xFFFFFFFF)
-//! means "no node." Mutation goes through the arena's [`ArenaWriter`]
-//! handle, whose construction carries the single-writer proof — the write
-//! operations here are safe functions over `&mut ArenaWriter`.
+//! 1. [`plan`](Update::plan) walks the paths the new values fall on without
+//!    writing anything. It finds which values are really new and exactly
+//!    how many slots the new nodes take.
+//! 2. The caller reserves those slots, so everything that can fail (a full
+//!    arena, a log write) happens before a node is built.
+//! 3. [`apply`](Update::apply) builds, and cannot fail.
 //!
-//! Every tagged offset handled in this module refers to a live node of
-//! the arena it is used with: offsets originate from this module's own
-//! allocations and are only ever stored in nodes or published roots. The
-//! read API leans on that crate invariant (see [`node_at`]).
+//! Balance: scapegoat scheme with α = 2/3. A path deeper than
+//! `log_{3/2}(count)` proves that some node on it has a child heavier than
+//! 2/3 of its weight; the update rebuilds the highest such node into a
+//! perfectly balanced subtree. That bounds depth at O(log count) for any
+//! insertion order (ascending neighbor IDs are the common streaming case)
+//! at amortized O(log count) copying. The same rebuild replaces path
+//! copying wherever a batch touches so much of a subtree that a packed
+//! rebuild takes no more space.
 
-use crate::arena::{Arena, ArenaWriter, RegionWriter, RetireLog};
-use crate::chunk::Chunk;
+use crate::arena::{Arena, Reservation, SlotSink};
+use crate::chunk::{CHUNK_CAP, Chunk};
+use crate::node::{ChunkIdx, Interior, InteriorIdx, NodeIdx, NodePtr, Root, Slots};
 use std::mem::MaybeUninit;
-
-// The arena's slot classes are sized for exactly these node types.
-const _: () = assert!(std::mem::size_of::<Chunk>() == crate::arena::CHUNK_SLOT);
-const _: () = assert!(std::mem::align_of::<Chunk>() <= 64);
-const _: () = assert!(std::mem::size_of::<Interior>() == crate::arena::INTERIOR_SLOT);
-const _: () = assert!(std::mem::align_of::<Interior>() <= 16);
 
 /// Hint the CPU to pull the line containing `ptr` toward L1. Prefetch is a
 /// pure hint — any address is architecturally safe — so this wraps the
@@ -62,1037 +55,762 @@ fn prefetch_read<T>(ptr: *const T) {
     let _ = ptr;
 }
 
-/// Sentinel for null/empty tree.
-pub const NULL: u32 = u32::MAX;
-
-/// Tag bit stored in the offset to distinguish leaves from interior nodes.
-/// Bit 31 = 1 means interior node. Bit 31 = 0 means leaf (chunk).
-/// Offsets are *slot indices* into the arena's per-kind regions; the
-/// arena's allocators never hand out an index with bit 31 set, so a real
-/// index can never collide with the tag.
-const INTERIOR_BIT: u32 = 1 << 31;
-
-/// Hard bound on tree depth (interior nodes on a root→leaf path).
-///
-/// The scapegoat invariant keeps depth ≤ log_{3/2}(count) + 1. The arena
-/// holds at most [`Arena::MAX_CAPACITY`] = 32 GiB and each element costs
-/// ≥ 4 bytes, so count < 2^33 and depth < 58. 64 leaves headroom.
+/// Hard bound on interior nodes from a root to a leaf; sizes the readers'
+/// stack. Balance keeps depth within one of log_{3/2}(count), so under 56
+/// for any u32 count. An update that has to skip rebalancing for lack of
+/// space checks the bound instead.
 pub(crate) const MAX_DEPTH: usize = 64;
 
-/// `?`-friendly: turns `Option<u32>` from arena allocation into an
-/// `InsertResult::ArenaFull` early return.
-macro_rules! alloc_or_full {
-    ($expr:expr) => {
-        match $expr {
-            Some(v) => v,
-            None => return InsertResult::ArenaFull,
-        }
-    };
+/// Is `depth` past the α-height bound floor(log_{3/2}(len))?
+#[inline]
+fn too_deep(depth: usize, len: usize) -> bool {
+    /// 1 / log2(3/2)
+    const LEVELS_PER_DOUBLING: f64 = 1.709_511_291_351_454;
+    let len = len.max(2);
+    // The integer test settles nearly every insert without the log.
+    depth > len.ilog2() as usize && depth > ((len as f64).log2() * LEVELS_PER_DOUBLING) as usize
 }
 
-/// Result of inserting into a C-tree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InsertResult {
-    /// Insert succeeded; the new tree root.
-    Inserted(CTree),
-    /// Value was already present; the tree is unchanged.
-    Duplicate,
-    /// Arena is full; the tree is unchanged.
-    ArenaFull,
-}
+// ---------------------------------------------------------------------------
+// Reads
+// ---------------------------------------------------------------------------
 
-/// Interior node of the C-tree. 16 bytes.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Interior {
-    /// Offset to left child (leaf or interior).
-    pub left: u32,
-    /// Offset to right child (leaf or interior).
-    pub right: u32,
-    /// Total neighbor count in this subtree.
-    pub count: u32,
-    /// Split key: all values in left < split_key, all in right >= split_key.
-    pub split_key: u32,
-}
-
-/// Decoded view of one tagged node offset.
-///
-/// The tag bit packs a two-variant union into a u32; this enum is its
-/// typed form. [`node_at`] is the single point where the packed form is
-/// parsed — traversals `match` on the result instead of re-deriving the
-/// class and accessor at each site.
-pub(crate) enum NodeRef<'a> {
-    Leaf(&'a Chunk),
-    Interior(&'a Interior),
-}
-
-/// Decode the node at a tagged offset.
-///
-/// Relies on the module invariant that every tagged offset in circulation
-/// names a live node of `arena`, and on the reader contract of the safe
-/// read API: traverse while holding a [`ReadGuard`](crate::ReadGuard),
-/// the write handle, or a pin via [`Snapshot`](crate::Snapshot).
-#[inline(always)]
-pub(crate) fn node_at(arena: &Arena, tagged: u32) -> NodeRef<'_> {
-    debug_assert_ne!(tagged, NULL, "node_at on NULL offset");
-    if is_leaf(tagged) {
-        // SAFETY: module invariant above — the offset names a live,
-        // initialized chunk slot.
-        NodeRef::Leaf(unsafe { arena.chunk(tagged) })
-    } else {
-        // SAFETY: module invariant above, interior class per the tag.
-        NodeRef::Interior(unsafe { arena.interior(strip_tag(tagged)) })
+/// Elements under `at`.
+#[inline]
+fn size_of_subtree(arena: &Arena, at: NodePtr) -> usize {
+    match at.idx() {
+        NodeIdx::Leaf(i) => arena.chunk(i).len(),
+        NodeIdx::Interior(i) => arena.interior(i).count as usize,
     }
 }
 
-/// [`node_at`] for offsets the caller knows carry the interior tag
-/// (path entries recorded during a descent).
-#[inline(always)]
-fn interior_at(arena: &Arena, tagged: u32) -> &Interior {
-    debug_assert!(!is_leaf(tagged), "interior_at on a leaf offset");
-    // SAFETY: module invariant (see node_at); interior class per the tag.
-    unsafe { arena.interior(strip_tag(tagged)) }
-}
-
-/// A C-tree root is just an offset into an arena.
-/// NULL means empty (no neighbors).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CTree {
-    pub root: u32,
-}
-
-impl CTree {
-    /// Empty tree (no neighbors).
-    #[inline]
-    pub const fn empty() -> Self {
-        Self { root: NULL }
-    }
-
-    /// Is this tree empty?
-    #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.root == NULL
-    }
-
-    /// Total number of neighbors in this tree.
-    #[inline]
-    pub fn count(&self, arena: &Arena) -> usize {
-        if self.root == NULL {
-            return 0;
-        }
-        subtree_size(self.root, arena)
-    }
-
-    /// Iterate all neighbors in sorted order. Calls `f` for each chunk.
-    /// Zero allocations.
-    #[inline]
-    pub fn for_each_chunk<F: FnMut(&Chunk)>(&self, arena: &Arena, mut f: F) {
-        if self.root != NULL {
-            visit_chunks(self.root, arena, &mut f);
+/// The leaf where `val` belongs. Calls `f` for each interior above it.
+#[inline]
+fn descend(arena: &Arena, mut at: NodePtr, val: u32, mut f: impl FnMut(InteriorIdx)) -> ChunkIdx {
+    loop {
+        match at.idx() {
+            NodeIdx::Leaf(i) => return i,
+            NodeIdx::Interior(i) => {
+                let node = arena.interior(i);
+                at = if val < node.split_key {
+                    node.left
+                } else {
+                    node.right
+                };
+                f(i);
+            }
         }
     }
+}
 
-    /// Collect all neighbors into a pre-allocated buffer.
+impl Root {
+    /// Number of neighbors.
     #[inline]
-    pub fn collect_into(&self, arena: &Arena, buf: &mut Vec<u32>) {
+    pub(crate) fn count(self, arena: &Arena) -> usize {
+        self.node().map_or(0, |at| size_of_subtree(arena, at))
+    }
+
+    /// Is `val` a neighbor?
+    #[inline]
+    pub(crate) fn contains(self, arena: &Arena, val: u32) -> bool {
+        self.node()
+            .is_some_and(|at| arena.chunk(descend(arena, at, val, |_| ())).contains(val))
+    }
+
+    /// Append all neighbors to `buf`, in order.
+    #[inline]
+    pub(crate) fn collect_into(self, arena: &Arena, buf: &mut Vec<u32>) {
         buf.reserve(self.count(arena));
-        self.for_each_chunk(arena, |chunk| {
-            buf.extend_from_slice(chunk.as_slice());
-        });
+        self.for_each_chunk(arena, |chunk| buf.extend_from_slice(chunk.as_slice()));
     }
 
-    /// Does this tree contain `val`?
+    /// Visit the chunks in order. Zero allocations.
+    ///
+    /// Iterative: an explicit stack keeps the read path independent of
+    /// thread stack size.
     #[inline]
-    pub fn contains(&self, arena: &Arena, val: u32) -> bool {
-        if self.root == NULL {
-            return false;
+    pub(crate) fn for_each_chunk(self, arena: &Arena, mut f: impl FnMut(&Chunk)) {
+        let Some(mut at) = self.node() else {
+            return;
+        };
+        // Most vertices are one chunk; skip the traversal stack for them.
+        if let NodeIdx::Leaf(i) = at.idx() {
+            return f(arena.chunk(i));
         }
-        let mut cur = self.root;
+        // Uninitialized: zeroing 256 bytes per scan would dwarf the work on
+        // small trees. Entries are pushed before they are popped.
+        let mut stack = [MaybeUninit::<NodePtr>::uninit(); MAX_DEPTH];
+        let mut sp = 0usize;
         loop {
-            match node_at(arena, cur) {
-                NodeRef::Interior(node) => {
-                    cur = if val < node.split_key {
-                        node.left
-                    } else {
-                        node.right
-                    };
-                }
-                NodeRef::Leaf(chunk) => return chunk.contains(val),
-            }
-        }
-    }
-
-    /// Build a balanced tree over a sorted, deduplicated slice.
-    ///
-    /// Used by bulk inserts and graph compaction to rebuild adjacency
-    /// lists with zero garbage. Returns `None` if the arena runs out of
-    /// space.
-    pub(crate) fn from_sorted(aw: &mut ArenaWriter<'_>, vals: &[u32]) -> Option<Self> {
-        if vals.is_empty() {
-            return Some(Self::empty());
-        }
-        let root = build_balanced(aw, vals)?;
-        Some(Self { root })
-    }
-
-    /// Insert `val` into the tree. Returns a new root (path-copied).
-    ///
-    /// Returns [`InsertResult::Duplicate`] if `val` already exists, or
-    /// [`InsertResult::ArenaFull`] if a fresh node could not be allocated.
-    /// All new nodes are allocated through `aw`. The old tree is untouched.
-    ///
-    /// Allocates a fresh scratch buffer and a discarded retire log per
-    /// call. Callers on a hot insert path should use
-    /// `insert_with_scratch` with reused
-    /// buffers instead — that is also what makes superseded nodes
-    /// recyclable rather than garbage.
-    pub fn insert(&self, aw: &mut ArenaWriter<'_>, val: u32) -> InsertResult {
-        let mut scratch = Vec::new();
-        let mut retire = RetireLog::new();
-        self.insert_with_scratch(aw, val, &mut scratch, &mut retire)
-    }
-
-    /// Insert `val`, reusing `scratch` for any scapegoat rebalance instead
-    /// of allocating one. `scratch` is cleared on entry to a rebuild; its
-    /// contents on return are unspecified. Semantics otherwise match
-    /// [`insert`](Self::insert).
-    ///
-    /// Every node this insert supersedes (the replaced leaf, the copied
-    /// interior path, and — on a rebalance — the rebuilt subtree) is
-    /// recorded in `retire`, and only on success: a failed insert leaves
-    /// the old tree fully live, so nothing may be logged for reuse.
-    pub(crate) fn insert_with_scratch(
-        &self,
-        aw: &mut ArenaWriter<'_>,
-        val: u32,
-        scratch: &mut Vec<u32>,
-        retire: &mut RetireLog,
-    ) -> InsertResult {
-        let arena = aw.arena();
-        if self.root == NULL {
-            let chunk = Chunk::from_sorted(&[val]);
-            return match aw.alloc_write_chunk(chunk) {
-                Some(off) => InsertResult::Inserted(Self { root: off }),
-                None => InsertResult::ArenaFull,
-            };
-        }
-
-        // Descend to the target leaf, recording the path of interior nodes.
-        // The scratch arrays are deliberately uninitialized: only the first
-        // `depth` entries are ever written and read, and zeroing all 576
-        // bytes on every insert costs more than the tree work of the
-        // common single-chunk case.
-        let mut path = [MaybeUninit::<u32>::uninit(); MAX_DEPTH];
-        let mut went_left = [MaybeUninit::<bool>::uninit(); MAX_DEPTH];
-        let mut depth = 0usize;
-        let mut cur = self.root;
-        let chunk: &Chunk = loop {
-            match node_at(arena, cur) {
-                NodeRef::Interior(node) => {
-                    // A path this deep only exists when rebalances have
-                    // been failing for lack of arena space (see the
-                    // rebalance-failure note below), so report the root
-                    // cause rather than panic.
-                    if depth >= MAX_DEPTH {
-                        return InsertResult::ArenaFull;
+            let chunk = loop {
+                match at.idx() {
+                    NodeIdx::Interior(i) => {
+                        let node = arena.interior(i);
+                        stack[sp].write(node.right);
+                        sp += 1;
+                        at = node.left;
                     }
-                    path[depth].write(cur);
-                    let left = val < node.split_key;
-                    went_left[depth].write(left);
-                    depth += 1;
-                    cur = if left { node.left } else { node.right };
+                    NodeIdx::Leaf(i) => break arena.chunk(i),
                 }
-                NodeRef::Leaf(chunk) => break chunk,
+            };
+            let Some(top) = sp.checked_sub(1) else {
+                return f(chunk);
+            };
+            // SAFETY: every entry below `sp` was written on the way down.
+            at = unsafe { stack[top].assume_init() };
+            sp = top;
+            // The pending right subtree is the next dependent miss; hint it
+            // while the callback consumes the current chunk.
+            match at.idx() {
+                NodeIdx::Leaf(i) => prefetch_read(arena.chunk_ptr(i)),
+                NodeIdx::Interior(i) => prefetch_read(arena.interior_ptr(i)),
             }
+            f(chunk);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Updates
+// ---------------------------------------------------------------------------
+
+/// What an update costs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Plan {
+    /// Slots for the update with rebalancing.
+    pub(crate) balanced: Slots,
+    /// Slots for path copying alone, for an arena too full to rebalance.
+    /// `None` when that would exceed [`MAX_DEPTH`], or is what `balanced`
+    /// already does.
+    pub(crate) unbalanced: Option<Slots>,
+}
+
+/// Which of a [`Plan`]'s two costs was reserved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Balanced,
+    Unbalanced,
+}
+
+/// One insert of a sorted batch into one tree, with the buffers it reuses.
+#[derive(Default)]
+pub(crate) struct Update {
+    /// The batch's values that were not in the tree.
+    new: Vec<u32>,
+    /// Per interior node on a touched path, in pre-order: rebuild it?
+    /// Nodes under a rebuilt one have no entry; empty means none is.
+    rebuild: Vec<bool>,
+    /// Set by the plan when a lone value needs no rebalancing: its leaf, with
+    /// the interiors above it in `path`, from the root down.
+    leaf: Option<ChunkIdx>,
+    path: Vec<InteriorIdx>,
+    /// Elements of a subtree under reconstruction.
+    elems: Vec<u32>,
+}
+
+/// What planning learned about one subtree.
+#[derive(Clone, Copy)]
+struct Touched {
+    size: usize,
+    added: usize,
+    balanced: Slots,
+    unbalanced: Slots,
+    /// Interiors from the root down to the deepest touched leaf, if every
+    /// path is copied.
+    depth: usize,
+}
+
+impl Update {
+    /// The values the last plan found to be new, ascending.
+    pub(crate) fn new_values(&self) -> &[u32] {
+        &self.new
+    }
+
+    /// Plan adding `vals` (strictly ascending) to the tree at `root`.
+    /// `None` if every one is already there.
+    pub(crate) fn plan(&mut self, arena: &Arena, root: Root, vals: &[u32]) -> Option<Plan> {
+        self.new.clear();
+        self.rebuild.clear();
+        self.leaf = None;
+        let Some(at) = root.node() else {
+            self.new.extend_from_slice(vals);
+            let slots = Slots::for_len(vals.len());
+            return (!vals.is_empty()).then_some(Plan {
+                balanced: slots,
+                unbalanced: Some(slots),
+            });
         };
+        let len = root.count(arena) + vals.len();
+        if let [val] = *vals {
+            // One value touches one path, so there is nothing to recurse
+            // over unless that path has to be rebalanced.
+            self.path.clear();
+            let leaf = descend(arena, at, val, |i| self.path.push(i));
+            let chunk = arena.chunk(leaf);
+            if chunk.contains(val) {
+                return None;
+            }
+            let split = usize::from(chunk.is_full());
+            let depth = self.path.len();
+            if !too_deep(depth + split, len) {
+                self.new.push(val);
+                self.leaf = Some(leaf);
+                let slots = Slots {
+                    chunks: 1 + split,
+                    interiors: depth + split,
+                };
+                return Some(Plan {
+                    balanced: slots,
+                    unbalanced: None,
+                });
+            }
+        }
+        let t = self.plan_node(arena, at, vals, 0, len);
+        (t.added > 0).then_some(Plan {
+            balanced: t.balanced,
+            unbalanced: (t.depth <= MAX_DEPTH).then_some(t.unbalanced),
+        })
+    }
 
-        // The post-insert element count is known before any copying: the
-        // current root's count plus one (duplicates return before this
-        // matters). Deciding the rebalance up front means the path-copy
-        // loop only records `new_path` when a rebuild will actually
-        // consume it, and no re-read of the fresh root is needed.
-        let total = subtree_size(self.root, arena) + 1;
+    /// Plan the subtree at `at`, `above` interiors below the root of a tree
+    /// that will hold up to `len` elements.
+    fn plan_node(
+        &mut self,
+        arena: &Arena,
+        at: NodePtr,
+        vals: &[u32],
+        above: usize,
+        len: usize,
+    ) -> Touched {
+        let node = match at.idx() {
+            NodeIdx::Leaf(i) => {
+                let chunk = arena.chunk(i);
+                let before = self.new.len();
+                self.new
+                    .extend(vals.iter().copied().filter(|&v| !chunk.contains(v)));
+                let added = self.new.len() - before;
+                let slots = if added == 0 {
+                    Slots::default()
+                } else {
+                    Slots::for_len(chunk.len() + added)
+                };
+                return Touched {
+                    size: chunk.len(),
+                    added,
+                    balanced: slots,
+                    unbalanced: slots,
+                    depth: above + slots.chunks.max(1).next_power_of_two().ilog2() as usize,
+                };
+            }
+            NodeIdx::Interior(i) => arena.interior(i),
+        };
+        let mine = self.rebuild.len();
+        self.rebuild.push(false);
+        let (lo, hi) = split(vals, node.split_key);
+        let size = node.count as usize;
+        let mut side = |at, vals: &[u32]| {
+            (!vals.is_empty()).then(|| self.plan_node(arena, at, vals, above + 1, len))
+        };
+        let left = side(node.left, lo);
+        let right = side(node.right, hi);
+        // An unvisited side costs nothing, and its size follows from the
+        // visited one's without reading it.
+        let unvisited =
+            |other: Option<Touched>| Touched::unchanged(size - other.map_or(0, |t| t.size));
+        let l = left.unwrap_or_else(|| unvisited(right));
+        let r = right.unwrap_or_else(|| unvisited(left));
 
-        // Leaf insert (splitting a full chunk adds one level).
-        let mut split_levels = 0usize;
-        let mut new_child = if chunk.is_full() {
-            let (left_c, right_c) = chunk.split();
-            let split_key = right_c.min();
-            let (new_left, new_right) = if val < split_key {
-                match left_c.insert(val) {
-                    Some(l) => (l, right_c),
-                    None => return InsertResult::Duplicate,
-                }
-            } else {
-                match right_c.insert(val) {
-                    Some(r) => (left_c, r),
-                    None => return InsertResult::Duplicate,
-                }
-            };
-            let left_off = alloc_or_full!(aw.alloc_write_chunk(new_left));
-            let right_off = alloc_or_full!(aw.alloc_write_chunk(new_right));
-            let interior = Interior {
-                left: left_off,
-                right: right_off,
-                count: (new_left.len() + new_right.len()) as u32,
-                split_key,
-            };
-            let int_off = alloc_or_full!(aw.alloc_write_interior(interior));
-            split_levels = 1;
-            tag_interior(int_off)
+        let added = l.added + r.added;
+        if added == 0 {
+            self.rebuild.truncate(mine);
+            return Touched::unchanged(size);
+        }
+        let me = Slots {
+            chunks: 0,
+            interiors: 1,
+        };
+        let copied = l.balanced + r.balanced + me;
+        let packed = Slots::for_len(size + added);
+        let depth = l.depth.max(r.depth);
+        let heavier = (l.size + l.added).max(r.size + r.added);
+        // Lone inserts split leaves instead of repacking neighbors: the next
+        // insert would find them full again.
+        let rebuild = if added > 1 && packed.bytes() <= copied.bytes() {
+            true
         } else {
-            let new_chunk = match chunk.insert(val) {
-                Some(c) => c,
-                None => return InsertResult::Duplicate,
-            };
-            alloc_or_full!(aw.alloc_write_chunk(new_chunk))
+            too_deep(depth, len) && 3 * heavier > 2 * (size + added)
         };
+        if rebuild {
+            self.rebuild.truncate(mine + 1);
+            self.rebuild[mine] = true;
+        }
+        Touched {
+            size,
+            added,
+            balanced: if rebuild { packed } else { copied },
+            unbalanced: l.unbalanced + r.unbalanced + me,
+            depth,
+        }
+    }
 
-        // Scapegoat check, decided before the copy loop (see `total`
-        // above). The integer prefilter skips the floating-point log on
-        // the overwhelming majority of inserts: depth_limit(n) is
-        // ~1.71 x log2(n), so any path no deeper than floor(log2(n))
-        // trivially passes the bound.
-        let need_rebalance = {
-            let d = depth + split_levels;
-            d > (total.max(2).ilog2() as usize) && d > depth_limit(total)
+    /// Build the planned tree in `space`, which must hold the plan's cost
+    /// for `mode`, and note there which slots it replaces. The old tree is
+    /// untouched.
+    pub(crate) fn apply(&mut self, space: &mut Reservation<'_>, root: Root, mode: Mode) -> Root {
+        self.elems.clear();
+        let mut build = Build {
+            space,
+            rebuild: match mode {
+                Mode::Balanced => self.rebuild.iter(),
+                Mode::Unbalanced => [].iter(),
+            },
+            elems: &mut self.elems,
         };
+        let new = match (root.node(), self.leaf) {
+            (None, _) => build_tree(build.space, &self.new, Fill::Packed),
+            (Some(_), Some(leaf)) => build.path(&self.path, leaf, self.new[0]),
+            (Some(at), None) => build.node(at, &self.new),
+        };
+        debug_assert!(build.space.is_used_up(), "plan and build disagree");
+        new.into()
+    }
 
-        // Path-copy ancestors bottom-up. `new_path` entries are recorded
-        // only when the rebalance below will read them.
-        let mut new_path = [MaybeUninit::<u32>::uninit(); MAX_DEPTH];
-        for i in (0..depth).rev() {
-            // SAFETY: `i < depth`, and every entry below `depth` was
-            // written during the descent.
-            let path_i = unsafe { path[i].assume_init() };
-            // SAFETY: same bound for the direction array.
-            let went_left_i = unsafe { went_left[i].assume_init() };
-            let old = interior_at(arena, path_i);
-            let (l, r) = if went_left_i {
-                (new_child, old.right)
+    /// Release buffers past `keep` elements, so one huge batch doesn't pin
+    /// them for the graph's lifetime.
+    pub(crate) fn shrink(&mut self, keep: usize) {
+        for v in [&mut self.new, &mut self.elems] {
+            v.clear();
+            v.shrink_to(keep);
+        }
+    }
+}
+
+impl Touched {
+    fn unchanged(size: usize) -> Self {
+        Self {
+            size,
+            added: 0,
+            balanced: Slots::default(),
+            unbalanced: Slots::default(),
+            depth: 0,
+        }
+    }
+}
+
+/// Split ascending `vals` at an interior node's key.
+#[inline]
+fn split(vals: &[u32], key: u32) -> (&[u32], &[u32]) {
+    vals.split_at(vals.partition_point(|&v| v < key))
+}
+
+/// The build half of an update: retraces the plan's walk, which only visits
+/// nodes that gain a value.
+struct Build<'a, 'r> {
+    space: &'a mut Reservation<'r>,
+    rebuild: std::slice::Iter<'a, bool>,
+    elems: &'a mut Vec<u32>,
+}
+
+impl Build<'_, '_> {
+    /// The root of a copy of `path` with `v` added to the leaf below it.
+    fn path(&mut self, path: &[InteriorIdx], leaf: ChunkIdx, v: u32) -> NodePtr {
+        let mut at = self.leaf(leaf, &[v]);
+        for &i in path.iter().rev() {
+            self.space.replaces_interior(i);
+            let mut node = *self.space.arena().interior(i);
+            if v < node.split_key {
+                node.left = at;
             } else {
-                (old.left, new_child)
-            };
-            let copied = Interior {
-                left: l,
-                right: r,
-                count: old.count + 1,
-                split_key: old.split_key,
-            };
-            new_child = tag_interior(alloc_or_full!(aw.alloc_write_interior(copied)));
-            if need_rebalance {
-                new_path[i].write(new_child);
+                node.right = at;
             }
+            node.count += 1;
+            at = self.space.put_interior(node).into();
         }
-        let new_root = new_child;
-
-        // Every fallible allocation has succeeded — the new root will be
-        // returned (rebalance failure still returns it), so the old leaf
-        // and the copied interior path are now superseded. Log them for
-        // recycling; the writer stamps the log after publishing the root.
-        retire.chunks.push(cur);
-        for slot in path.iter().take(depth) {
-            // SAFETY: entries below `depth` were written during the descent.
-            let path_i = unsafe { slot.assume_init() };
-            retire.interiors.push(strip_tag(path_i));
-        }
-
-        // Scapegoat rebalance: if this insert pushed the path past the
-        // α-height bound, rebuild the highest α-weight-unbalanced node on
-        // it. If the rebuild allocation fails we still return the (valid,
-        // temporarily too-deep) new tree — the element is inserted either
-        // way and a later insert retries the rebalance. Repeated failures
-        // can only deepen the tree to MAX_DEPTH: the descent above returns
-        // `ArenaFull` past that, so depth stays bounded.
-        if need_rebalance {
-            // SAFETY: every entry below `depth` in `new_path` was written in
-            // the copy loop just above (under the same `need_rebalance`),
-            // and MaybeUninit<u32> shares u32's layout.
-            let new_path_init =
-                unsafe { &*(&new_path[..depth] as *const [MaybeUninit<u32>] as *const [u32]) };
-            // SAFETY: every entry below `depth` in `went_left` was written
-            // during the descent, and MaybeUninit<bool> shares bool's layout.
-            let went_left_init =
-                unsafe { &*(&went_left[..depth] as *const [MaybeUninit<bool>] as *const [bool]) };
-            match rebalance(aw, new_root, new_path_init, went_left_init, scratch, retire) {
-                Some(balanced_root) => {
-                    return InsertResult::Inserted(Self {
-                        root: balanced_root,
-                    });
-                }
-                None => return InsertResult::Inserted(Self { root: new_root }),
-            }
-        }
-
-        InsertResult::Inserted(Self { root: new_root })
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Tag helpers
-// ---------------------------------------------------------------------------
-
-#[inline(always)]
-fn is_leaf(offset: u32) -> bool {
-    offset & INTERIOR_BIT == 0
-}
-
-#[inline(always)]
-fn tag_interior(offset: u32) -> u32 {
-    offset | INTERIOR_BIT
-}
-
-#[inline(always)]
-fn strip_tag(offset: u32) -> u32 {
-    offset & !INTERIOR_BIT
-}
-
-// ---------------------------------------------------------------------------
-// Balance helpers
-// ---------------------------------------------------------------------------
-
-/// Number of elements under `offset` (leaf or interior).
-#[inline]
-fn subtree_size(offset: u32, arena: &Arena) -> usize {
-    match node_at(arena, offset) {
-        NodeRef::Leaf(chunk) => chunk.len(),
-        NodeRef::Interior(node) => node.count as usize,
-    }
-}
-
-/// α-height bound for a tree of `n` elements: floor(log_{3/2}(n)).
-/// A path deeper than this proves some node on it is α-weight-unbalanced
-/// (α = 2/3), i.e. a scapegoat exists.
-#[inline]
-fn depth_limit(n: usize) -> usize {
-    // log_{3/2}(n) = log2(n) / log2(1.5) = log2(n) * (1 / log2(1.5)).
-    // Multiplying by the precomputed reciprocal keeps this off the
-    // floating-point divide on every insert's write path.
-    const INV_LOG2_1_5: f64 = 1.709511291351454;
-    ((n.max(2) as f64).log2() * INV_LOG2_1_5) as usize
-}
-
-/// Is `3 * child > 2 * parent` for either child — the α = 2/3 weight check.
-fn alpha_unbalanced(node: &Interior, arena: &Arena) -> bool {
-    let total = node.count as usize;
-    let left = subtree_size(node.left, arena);
-    let right = subtree_size(node.right, arena);
-    3 * left > 2 * total || 3 * right > 2 * total
-}
-
-/// Find the highest α-weight-unbalanced interior on the freshly copied
-/// path and rebuild it into a perfectly balanced subtree, then re-copy
-/// the ancestors above it. Falls back to rebuilding the whole tree if no
-/// path node trips the weight check. Returns the new root, or `None` if
-/// the arena filled up mid-rebuild.
-///
-/// `scratch` is reused to gather the scapegoat subtree's elements; it is
-/// cleared before use, so any prior contents are discarded.
-///
-/// On success the entire replaced subtree (which includes this insert's
-/// fresh path copies below the scapegoat) and the superseded first copies
-/// of the ancestors above it are logged in `retire`. On failure nothing
-/// is logged: the un-rebalanced tree remains the live result, and the
-/// partial rebuild's nodes leak until compact.
-fn rebalance(
-    aw: &mut ArenaWriter<'_>,
-    new_root: u32,
-    new_path: &[u32],
-    went_left: &[bool],
-    scratch: &mut Vec<u32>,
-    retire: &mut RetireLog,
-) -> Option<u32> {
-    let arena = aw.arena();
-    let mut scapegoat = 0usize; // rebuild the root unless a deeper node is unbalanced
-    for (i, &off) in new_path.iter().enumerate() {
-        if alpha_unbalanced(interior_at(arena, off), arena) {
-            scapegoat = i;
-            break;
-        }
+        at
     }
 
-    let target = if new_path.is_empty() {
-        new_root
-    } else {
-        new_path[scapegoat]
-    };
+    /// The chunk at `i` with `new` added, split if it overflows.
+    fn leaf(&mut self, i: ChunkIdx, new: &[u32]) -> NodePtr {
+        self.space.replaces_chunk(i);
+        let chunk = self.space.arena().chunk(i);
+        if let [v] = *new
+            && !chunk.is_full()
+        {
+            let chunk = chunk.with(v);
+            return self.space.put_chunk(chunk).into();
+        }
+        self.elems.extend_from_slice(chunk.as_slice());
+        self.rebuilt(new, Fill::Even)
+    }
 
-    // Collect the scapegoat subtree's elements (sorted by construction)
-    // and rebuild it perfectly weight-balanced. The scratch buffer is
-    // reused across inserts to keep the write path allocation-free.
-    scratch.clear();
-    scratch.reserve(subtree_size(target, arena));
-    visit_chunks(target, arena, &mut |chunk: &Chunk| {
-        scratch.extend_from_slice(chunk.as_slice());
-    });
-    let mut child = build_balanced(aw, &scratch[..])?;
-
-    // Re-copy the ancestors above the scapegoat (counts and split keys
-    // are unchanged — only the child pointer moved).
-    for i in (0..scapegoat).rev() {
-        let old = interior_at(arena, new_path[i]);
-        let (l, r) = if went_left[i] {
-            (child, old.right)
-        } else {
-            (old.left, child)
+    /// The node at `at` with `new` (non-empty, none present) added.
+    fn node(&mut self, at: NodePtr, new: &[u32]) -> NodePtr {
+        let i = match at.idx() {
+            NodeIdx::Leaf(i) => return self.leaf(i, new),
+            NodeIdx::Interior(i) => i,
         };
+        if self.rebuild.next() == Some(&true) {
+            self.take_elems(at);
+            return self.rebuilt(new, Fill::Packed);
+        }
+        let old = *self.space.arena().interior(i);
+        self.space.replaces_interior(i);
+        let (lo, hi) = split(new, old.split_key);
+        let mut left = old.left;
+        if !lo.is_empty() {
+            left = self.node(left, lo);
+        }
+        let mut right = old.right;
+        if !hi.is_empty() {
+            right = self.node(right, hi);
+        }
         let copied = Interior {
-            left: l,
-            right: r,
-            count: old.count,
+            left,
+            right,
+            count: old.count + new.len() as u32,
             split_key: old.split_key,
         };
-        child = tag_interior(aw.alloc_write_interior(copied)?);
+        self.space.put_interior(copied).into()
     }
 
-    // Full success: the rebuilt subtree replaced `target` (whose nodes
-    // include this insert's fresh copies below the scapegoat plus the old
-    // off-path descendants), and the re-copy loop replaced the first
-    // copies of the ancestors above it.
-    // SAFETY: `target` and the first path copies are unreachable from the
-    // root being returned; the caller publishes that root before stamping.
-    unsafe { retire_subtree(arena, target, retire) };
-    for &off in &new_path[..scapegoat] {
-        retire.interiors.push(strip_tag(off));
-    }
-    Some(child)
-}
-
-/// Log every node of the subtree under `root` (leaves and interiors) as
-/// superseded. Node fields are read before the node is logged, and logged
-/// nodes are never revisited, so the walk never observes a recycled slot.
-///
-/// # Safety
-/// The subtree must be (or be about to become) unreachable from every
-/// tree the caller keeps live, and none of its slots may be logged twice
-/// — once the log is stamped, the slots are rewritten under any surviving
-/// reference.
-pub(crate) unsafe fn retire_subtree(arena: &Arena, root: u32, retire: &mut RetireLog) {
-    let mut stack = [MaybeUninit::<u32>::uninit(); MAX_DEPTH];
-    let mut sp = 0usize;
-    let mut cur = root;
-    loop {
-        while let NodeRef::Interior(node) = node_at(arena, cur) {
-            debug_assert!(sp < MAX_DEPTH, "C-tree exceeded MAX_DEPTH");
-            stack[sp].write(node.right);
-            sp += 1;
-            retire.interiors.push(strip_tag(cur));
-            cur = node.left;
-        }
-        retire.chunks.push(cur);
-        if sp == 0 {
-            break;
-        }
-        sp -= 1;
-        // SAFETY: the entry was written on the way down.
-        cur = unsafe { stack[sp].assume_init() };
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Balanced builds (shared by bulk insert, rebalance, and compaction)
-// ---------------------------------------------------------------------------
-
-/// Where a balanced build places its nodes: the fallible bump/free-list
-/// allocator during normal writes, or a compaction thread's pre-reserved
-/// (infallible) region. One recursion serves both, so the built shape —
-/// which [`compact_slot_cost`] must predict exactly — exists once.
-pub(crate) trait SlotSink {
-    fn put_chunk(&mut self, c: Chunk) -> Option<u32>;
-    fn put_interior(&mut self, i: Interior) -> Option<u32>;
-}
-
-impl SlotSink for ArenaWriter<'_> {
-    #[inline(always)]
-    fn put_chunk(&mut self, c: Chunk) -> Option<u32> {
-        self.alloc_write_chunk(c)
-    }
-    #[inline(always)]
-    fn put_interior(&mut self, i: Interior) -> Option<u32> {
-        self.alloc_write_interior(i)
-    }
-}
-
-impl SlotSink for RegionWriter<'_> {
-    #[inline(always)]
-    fn put_chunk(&mut self, c: Chunk) -> Option<u32> {
-        Some(self.write_chunk(c))
-    }
-    #[inline(always)]
-    fn put_interior(&mut self, i: Interior) -> Option<u32> {
-        Some(self.write_interior(i))
-    }
-}
-
-/// Build a perfectly weight-balanced subtree over `vals` (sorted, unique,
-/// non-empty). Splits on a chunk-capacity boundary at the leaf-count
-/// midpoint, so every leaf except the last is completely full — an
-/// element-midpoint split would leave every leaf 8-15 of 15 full (~25%
-/// wasted capacity, ~25% extra cache lines per scan, forever). Both sides
-/// get within one leaf of half the leaves, so every interior node stays
-/// α-weight-balanced for α = 2/3.
-fn build_balanced<S: SlotSink>(sink: &mut S, vals: &[u32]) -> Option<u32> {
-    debug_assert!(!vals.is_empty());
-    if vals.len() <= crate::chunk::CHUNK_CAP {
-        return sink.put_chunk(Chunk::from_sorted_unchecked(vals));
-    }
-    let leaves = vals.len().div_ceil(crate::chunk::CHUNK_CAP);
-    let mid = (leaves / 2) * crate::chunk::CHUNK_CAP;
-    let (left_vals, right_vals) = vals.split_at(mid);
-    let left = build_balanced(sink, left_vals)?;
-    let right = build_balanced(sink, right_vals)?;
-    let interior = Interior {
-        left,
-        right,
-        count: vals.len() as u32,
-        split_key: right_vals[0],
-    };
-    Some(tag_interior(sink.put_interior(interior)?))
-}
-
-/// Exact slot cost of a perfectly balanced tree over `deg` elements:
-/// `ceil(deg/CHUNK_CAP)` full-except-last leaves and one fewer interiors.
-/// [`build_balanced`] produces exactly this shape, which is what lets
-/// parallel compaction reserve disjoint regions up front.
-pub(crate) fn compact_slot_cost(deg: usize) -> (usize, usize) {
-    if deg == 0 {
-        return (0, 0);
-    }
-    let leaves = deg.div_ceil(crate::chunk::CHUNK_CAP);
-    (leaves, leaves - 1)
-}
-
-/// [`build_balanced`] into a compaction thread's private slot region. The
-/// region was reserved from [`compact_slot_cost`]'s exact figures, so
-/// allocation cannot fail (overrun is a debug panic).
-pub(crate) fn build_balanced_region(region: &mut RegionWriter<'_>, vals: &[u32]) -> u32 {
-    build_balanced(region, vals).expect("region reservation covers the exact build cost")
-}
-
-// ---------------------------------------------------------------------------
-// Traversal (iterative — depth is bounded by the scapegoat invariant, but
-// an explicit stack keeps the read path independent of thread stack size)
-// ---------------------------------------------------------------------------
-
-fn visit_chunks<F: FnMut(&Chunk)>(root: u32, arena: &Arena, f: &mut F) {
-    // Fast path for the majority shape: a degree-≤15 vertex is one chunk,
-    // and setting up the traversal stack would cost more than the visit.
-    if let NodeRef::Leaf(chunk) = node_at(arena, root) {
-        f(chunk);
-        return;
-    }
-
-    // Uninitialized stack: entries are written before read (push before
-    // pop), and zeroing 256 bytes per scan would dwarf the traversal work
-    // for small trees. The depth bound is structural (see MAX_DEPTH), so
-    // the release-mode check is a debug_assert.
-    let mut stack = [MaybeUninit::<u32>::uninit(); MAX_DEPTH];
-    let mut sp = 0usize;
-    let mut cur = root;
-    loop {
-        let chunk = loop {
-            match node_at(arena, cur) {
-                NodeRef::Interior(node) => {
-                    debug_assert!(sp < MAX_DEPTH, "C-tree exceeded MAX_DEPTH");
-                    stack[sp].write(node.right);
-                    sp += 1;
-                    cur = node.left;
-                }
-                NodeRef::Leaf(chunk) => break chunk,
+    /// Move the subtree at `at` into `elems`, replacing all its nodes.
+    fn take_elems(&mut self, at: NodePtr) {
+        match at.idx() {
+            NodeIdx::Leaf(i) => {
+                self.space.replaces_chunk(i);
+                let chunk = self.space.arena().chunk(i);
+                self.elems.extend_from_slice(chunk.as_slice());
             }
-        };
-        // The pending right subtree is the next dependent miss; hint it
-        // while the callback consumes the current chunk.
-        if sp > 0 {
-            // SAFETY: stack[sp - 1] was written on the way down.
-            let next = unsafe { stack[sp - 1].assume_init() };
-            let p = if is_leaf(next) {
-                // SAFETY: `next` was read from a live interior node, so it
-                // names a live chunk slot.
-                unsafe { arena.chunk_ptr(next) }
-            } else {
-                // SAFETY: as above, for the interior region.
-                unsafe { arena.interior_ptr(strip_tag(next)) }
-            };
-            prefetch_read(p);
+            NodeIdx::Interior(i) => {
+                self.space.replaces_interior(i);
+                let Interior { left, right, .. } = *self.space.arena().interior(i);
+                self.take_elems(left);
+                self.take_elems(right);
+            }
         }
-        f(chunk);
-        if sp == 0 {
-            break;
-        }
-        sp -= 1;
-        // SAFETY: `sp` was decremented from a pushed position; the entry
-        // was written on the way down.
-        cur = unsafe { stack[sp].assume_init() };
     }
+
+    /// Build a subtree over `elems` with `new` merged in, emptying `elems`.
+    fn rebuilt(&mut self, new: &[u32], fill: Fill) -> NodePtr {
+        // Merge from the back, in place, until `new` is used up.
+        let mut from = self.elems.len();
+        self.elems.resize(from + new.len(), 0);
+        let mut rest = new;
+        while let Some((&v, before)) = rest.split_last() {
+            let to = from + rest.len() - 1;
+            if from > 0 && self.elems[from - 1] > v {
+                from -= 1;
+                self.elems[to] = self.elems[from];
+            } else {
+                self.elems[to] = v;
+                rest = before;
+            }
+        }
+        let at = build_tree(self.space, self.elems, fill);
+        self.elems.clear();
+        at
+    }
+}
+
+/// How [`build_tree`] spreads elements over its leaves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fill {
+    /// Every leaf but the last is full: fewest lines per scan, for subtrees
+    /// built whole.
+    Packed,
+    /// Leaves are equally full, for one overflowing leaf that will likely
+    /// be hit again.
+    Even,
+}
+
+/// Build a balanced tree over `vals` (strictly ascending, non-empty) in
+/// exactly [`Slots::for_len`] slots. Both sides of every interior get
+/// within one leaf of half the leaves.
+pub(crate) fn build_tree<S: SlotSink>(sink: &mut S, vals: &[u32], fill: Fill) -> NodePtr {
+    let leaves = vals.len().div_ceil(CHUNK_CAP);
+    if leaves <= 1 {
+        return sink.put_chunk(Chunk::from_sorted_unchecked(vals)).into();
+    }
+    let mid = match fill {
+        Fill::Packed => (leaves / 2) * CHUNK_CAP,
+        Fill::Even => vals.len() * (leaves / 2) / leaves,
+    };
+    let (lo, hi) = vals.split_at(mid);
+    let node = Interior {
+        left: build_tree(sink, lo, fill),
+        right: build_tree(sink, hi, fill),
+        count: vals.len() as u32,
+        split_key: hi[0],
+    };
+    sink.put_interior(node).into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chunk::CHUNK_CAP;
+    use crate::arena::Recycler;
+    use crate::node::RootSlot;
+    use aether_epoch::Epoch;
+    use proptest::prelude::*;
+    use std::collections::BTreeSet;
 
-    fn make_arena() -> Arena {
-        Arena::new(1 << 20)
+    /// One tree over a private arena, keeping every version readable unless
+    /// `recycle` is set.
+    struct Tree {
+        arena: Arena,
+        rec: Recycler,
+        update: Update,
+        slot: RootSlot,
+        recycle: bool,
+        /// Force path copying alone.
+        unbalanced: bool,
     }
 
-    /// The test-local write handle.
-    fn writer(arena: &Arena) -> ArenaWriter<'_> {
-        // SAFETY: each test constructs exactly one handle per arena and
-        // runs single-threaded.
-        unsafe { arena.writer() }
-    }
-
-    fn insert_assert(tree: CTree, aw: &mut ArenaWriter<'_>, val: u32) -> CTree {
-        match tree.insert(aw, val) {
-            InsertResult::Inserted(t) => t,
-            other => panic!("expected Inserted, got {other:?}"),
-        }
-    }
-
-    /// Depth of the deepest leaf (interior nodes on the path).
-    fn max_depth(offset: u32, arena: &Arena) -> usize {
-        if offset == NULL || is_leaf(offset) {
-            return 0;
-        }
-        let node = interior_at(arena, offset);
-        1 + max_depth(node.left, arena).max(max_depth(node.right, arena))
-    }
-
-    #[test]
-    fn empty_tree() {
-        let arena = make_arena();
-        let tree = CTree::empty();
-        assert!(tree.is_empty());
-        assert_eq!(tree.count(&arena), 0);
-        assert!(!tree.contains(&arena, 42));
-    }
-
-    #[test]
-    fn insert_one() {
-        let arena = make_arena();
-        let mut aw = writer(&arena);
-        let tree = insert_assert(CTree::empty(), &mut aw, 42);
-        assert!(!tree.is_empty());
-        assert_eq!(tree.count(&arena), 1);
-        assert!(tree.contains(&arena, 42));
-        assert!(!tree.contains(&arena, 99));
-    }
-
-    #[test]
-    fn insert_sorted_order() {
-        let arena = make_arena();
-        let mut aw = writer(&arena);
-        let mut tree = CTree::empty();
-        for i in 0..10u32 {
-            tree = insert_assert(tree, &mut aw, i * 10);
-        }
-        assert_eq!(tree.count(&arena), 10);
-
-        let mut buf = Vec::new();
-        tree.collect_into(&arena, &mut buf);
-        let expected: Vec<u32> = (0..10).map(|i| i * 10).collect();
-        assert_eq!(buf, expected);
-    }
-
-    #[test]
-    fn insert_reverse_order() {
-        let arena = make_arena();
-        let mut aw = writer(&arena);
-        let mut tree = CTree::empty();
-        for i in (0..10u32).rev() {
-            tree = insert_assert(tree, &mut aw, i * 10);
-        }
-        let mut buf = Vec::new();
-        tree.collect_into(&arena, &mut buf);
-        let expected: Vec<u32> = (0..10).map(|i| i * 10).collect();
-        assert_eq!(buf, expected);
-    }
-
-    #[test]
-    fn insert_random_order() {
-        let arena = make_arena();
-        let mut aw = writer(&arena);
-        let mut tree = CTree::empty();
-        let vals = [50, 20, 80, 10, 30, 70, 90, 5, 15, 25, 35, 60, 75, 85, 95];
-        for &v in &vals {
-            tree = insert_assert(tree, &mut aw, v);
-        }
-        let mut buf = Vec::new();
-        tree.collect_into(&arena, &mut buf);
-        let mut expected = vals.to_vec();
-        expected.sort_unstable();
-        assert_eq!(buf, expected);
-    }
-
-    #[test]
-    fn insert_duplicate_returns_duplicate() {
-        let arena = make_arena();
-        let mut aw = writer(&arena);
-        let tree = insert_assert(CTree::empty(), &mut aw, 42);
-        let result = tree.insert(&mut aw, 42);
-        assert!(matches!(result, InsertResult::Duplicate));
-    }
-
-    #[test]
-    fn arena_full_returns_arena_full() {
-        // Tiny arena: only enough for a single chunk allocation, then split needs more.
-        let arena = Arena::new(64);
-        let mut aw = writer(&arena);
-        let mut tree = CTree::empty();
-        // Fill until ArenaFull.
-        let mut val = 0u32;
-        loop {
-            match tree.insert(&mut aw, val) {
-                InsertResult::Inserted(t) => tree = t,
-                InsertResult::ArenaFull => return,
-                InsertResult::Duplicate => unreachable!("monotonic vals"),
-            }
-            val += 1;
-            assert!(val < 1_000_000, "should hit ArenaFull before 1M iterations");
-        }
-    }
-
-    #[test]
-    fn repeated_failed_rebuilds_return_arena_full_without_panicking() {
-        // A nearly-full arena lets cheap path-copy inserts succeed while
-        // every scapegoat rebuild (which needs O(subtree) fresh space)
-        // fails, deepening the tree past its α-height bound. Inserts must
-        // keep terminating and degrade to ArenaFull — never panic.
-        let arena = Arena::new(8 << 10);
-        let mut aw = writer(&arena);
-        let mut tree = CTree::empty();
-        let mut val = 0u32;
-        loop {
-            match tree.insert(&mut aw, val) {
-                InsertResult::Inserted(t) => tree = t,
-                InsertResult::ArenaFull => break,
-                InsertResult::Duplicate => unreachable!("monotonic vals"),
-            }
-            val += 1;
-            assert!(val < 1_000_000, "should hit ArenaFull before 1M inserts");
-        }
-        // Once full, every further insert keeps returning ArenaFull.
-        for extra in val..val + 100 {
-            let result = tree.insert(&mut aw, extra);
-            assert_eq!(result, InsertResult::ArenaFull);
-        }
-        // The tree is still readable and intact.
-        assert_eq!(tree.count(&arena), val as usize);
-        let mut buf = Vec::new();
-        tree.collect_into(&arena, &mut buf);
-        assert_eq!(buf.len(), val as usize);
-        for w in buf.windows(2) {
-            assert!(w[0] < w[1]);
-        }
-    }
-
-    #[test]
-    fn triggers_chunk_split() {
-        let arena = make_arena();
-        let mut aw = writer(&arena);
-        let mut tree = CTree::empty();
-        for i in 0..=CHUNK_CAP as u32 {
-            tree = insert_assert(tree, &mut aw, i);
-        }
-        assert_eq!(tree.count(&arena), CHUNK_CAP + 1);
-
-        for i in 0..=CHUNK_CAP as u32 {
-            assert!(tree.contains(&arena, i), "missing {i}");
-        }
-
-        let mut buf = Vec::new();
-        tree.collect_into(&arena, &mut buf);
-        let expected: Vec<u32> = (0..=CHUNK_CAP as u32).collect();
-        assert_eq!(buf, expected);
-    }
-
-    #[test]
-    fn large_tree() {
-        let arena = Arena::new(4 << 20);
-        let mut aw = writer(&arena);
-        let mut tree = CTree::empty();
-        let n = 1000u32;
-        for i in 0..n {
-            tree = insert_assert(tree, &mut aw, i * 3);
-        }
-        assert_eq!(tree.count(&arena), n as usize);
-
-        let mut buf = Vec::new();
-        tree.collect_into(&arena, &mut buf);
-        assert_eq!(buf.len(), n as usize);
-        for w in buf.windows(2) {
-            assert!(w[0] < w[1]);
-        }
-        for i in 0..n {
-            assert!(tree.contains(&arena, i * 3));
-        }
-    }
-
-    #[test]
-    fn functional_persistence() {
-        let arena = make_arena();
-        let mut aw = writer(&arena);
-        let tree1 = CTree::empty();
-        let tree2 = insert_assert(tree1, &mut aw, 10);
-        let tree3 = insert_assert(tree2, &mut aw, 20);
-
-        assert_eq!(tree1.count(&arena), 0);
-        assert_eq!(tree2.count(&arena), 1);
-        assert!(tree2.contains(&arena, 10));
-        assert!(!tree2.contains(&arena, 20));
-        assert_eq!(tree3.count(&arena), 2);
-        assert!(tree3.contains(&arena, 10));
-        assert!(tree3.contains(&arena, 20));
-    }
-
-    #[test]
-    fn for_each_chunk_visits_all() {
-        let arena = make_arena();
-        let mut aw = writer(&arena);
-        let mut tree = CTree::empty();
-        for i in 0..50u32 {
-            tree = insert_assert(tree, &mut aw, i);
-        }
-
-        let mut total = 0;
-        tree.for_each_chunk(&arena, |chunk| {
-            total += chunk.len();
-            let s = chunk.as_slice();
-            for w in s.windows(2) {
-                assert!(w[0] < w[1]);
-            }
-        });
-        assert_eq!(total, 50);
-    }
-
-    #[test]
-    fn ascending_inserts_stay_balanced() {
-        // The streaming-ingest worst case: monotonically increasing IDs.
-        // Without rebalancing this builds an O(n/7.5)-deep right spine
-        // (quadratic arena use + stack overflow); the scapegoat invariant
-        // must keep depth logarithmic and arena use linear-ish.
-        let n: u32 = 100_000;
-        let arena = Arena::new(256 << 20);
-        let mut aw = writer(&arena);
-        let mut tree = CTree::empty();
-        for i in 0..n {
-            tree = insert_assert(tree, &mut aw, i);
-        }
-        assert_eq!(tree.count(&arena), n as usize);
-
-        let depth = max_depth(tree.root, &arena);
-        let limit = depth_limit(n as usize);
-        assert!(
-            depth <= limit + 1,
-            "depth {depth} exceeds scapegoat bound {limit}+1 for n={n}"
-        );
-
-        // Arena use must be far below the quadratic blowup (~10GB for
-        // this workload without balancing).
-        assert!(
-            arena.used() < 128 << 20,
-            "arena use {} suggests quadratic path-copying",
-            arena.used()
-        );
-
-        let mut buf = Vec::new();
-        tree.collect_into(&arena, &mut buf);
-        assert_eq!(buf.len(), n as usize);
-        for w in buf.windows(2) {
-            assert!(w[0] < w[1]);
-        }
-        for i in (0..n).step_by(997) {
-            assert!(tree.contains(&arena, i));
-        }
-    }
-
-    #[test]
-    fn descending_inserts_stay_balanced() {
-        let n: u32 = 20_000;
-        let arena = Arena::new(64 << 20);
-        let mut aw = writer(&arena);
-        let mut tree = CTree::empty();
-        for i in (0..n).rev() {
-            tree = insert_assert(tree, &mut aw, i);
-        }
-        assert_eq!(tree.count(&arena), n as usize);
-        let depth = max_depth(tree.root, &arena);
-        let limit = depth_limit(n as usize);
-        assert!(depth <= limit + 1, "depth {depth} > bound {limit}+1");
-    }
-
-    #[test]
-    fn random_inserts_respect_depth_bound() {
-        // xorshift so the test is deterministic without a rand dependency.
-        let mut state = 0x9E37_79B9u32;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state
-        };
-        let arena = Arena::new(64 << 20);
-        let mut aw = writer(&arena);
-        let mut tree = CTree::empty();
-        let mut inserted = 0usize;
-        for _ in 0..30_000 {
-            if let InsertResult::Inserted(t) = tree.insert(&mut aw, next() % 1_000_000) {
-                tree = t;
-                inserted += 1;
+    impl Tree {
+        fn new(capacity: usize) -> Self {
+            Self {
+                arena: Arena::new(capacity),
+                rec: Recycler::new(Epoch::ZERO),
+                update: Update::default(),
+                slot: RootSlot::new(Root::EMPTY),
+                recycle: false,
+                unbalanced: false,
             }
         }
-        assert_eq!(tree.count(&arena), inserted);
-        let depth = max_depth(tree.root, &arena);
-        let limit = depth_limit(inserted);
-        assert!(depth <= limit + 1, "depth {depth} > bound {limit}+1");
-    }
 
-    #[test]
-    fn from_sorted_builds_balanced_tree() {
-        let arena = Arena::new(16 << 20);
-        let mut aw = writer(&arena);
-        let vals: Vec<u32> = (0..50_000u32).map(|i| i * 2).collect();
-        let tree = CTree::from_sorted(&mut aw, &vals).unwrap();
-        assert_eq!(tree.count(&arena), vals.len());
-
-        let mut buf = Vec::new();
-        tree.collect_into(&arena, &mut buf);
-        assert_eq!(buf, vals);
-
-        let depth = max_depth(tree.root, &arena);
-        // Perfectly balanced: depth ≈ log2(n / CHUNK_CAP) + 1.
-        assert!(depth <= 14, "from_sorted produced depth {depth}");
-
-        assert!(tree.contains(&arena, 0));
-        assert!(tree.contains(&arena, 99_998));
-        assert!(!tree.contains(&arena, 1));
-
-        // Empty input → empty tree.
-        let empty = CTree::from_sorted(&mut aw, &[]).unwrap();
-        assert!(empty.is_empty());
-    }
-
-    #[test]
-    fn persistence_survives_rebalance() {
-        // Snapshots taken before a rebuild must keep reading the old nodes.
-        let arena = Arena::new(64 << 20);
-        let mut aw = writer(&arena);
-        let mut tree = CTree::empty();
-        let mut snapshots: Vec<(CTree, usize)> = Vec::new();
-        for i in 0..10_000u32 {
-            if i % 1000 == 0 {
-                snapshots.push((tree, tree.count(&arena)));
-            }
-            tree = insert_assert(tree, &mut aw, i);
+        fn root(&self) -> Root {
+            self.slot.load_own()
         }
-        for (snap, expected_count) in snapshots {
-            assert_eq!(snap.count(&arena), expected_count);
-            let mut buf = Vec::new();
-            snap.collect_into(&arena, &mut buf);
-            assert_eq!(buf.len(), expected_count);
-            for w in buf.windows(2) {
-                assert!(w[0] < w[1]);
+
+        /// Slots written, or `None` if the update was refused.
+        fn add(&mut self, vals: &[u32]) -> Option<Slots> {
+            let root = self.root();
+            let Some(mut plan) = self.update.plan(&self.arena, root, vals) else {
+                return Some(Slots::default());
+            };
+            if self.unbalanced && self.update.leaf.is_none() {
+                plan.balanced = plan.unbalanced?;
+            }
+            let (mode, mut space) = self.rec.reserve(&self.arena, plan)?;
+            let (mode, cost) = match mode {
+                Mode::Balanced if !self.unbalanced => (mode, plan.balanced),
+                Mode::Balanced => (Mode::Unbalanced, plan.balanced),
+                Mode::Unbalanced => (mode, plan.unbalanced?),
+            };
+            let new = self.update.apply(&mut space, root, mode);
+            if self.recycle {
+                space.publish(&self.slot, new);
+            } else {
+                drop(space);
+                self.slot.store(new);
+            }
+            Some(cost)
+        }
+
+        fn elems(&self, root: Root) -> Vec<u32> {
+            let mut out = Vec::new();
+            root.collect_into(&self.arena, &mut out);
+            out
+        }
+
+        /// Check every structural invariant; returns (elements, depth).
+        fn check(&self) -> (usize, usize) {
+            fn walk(arena: &Arena, at: NodePtr) -> (Vec<u32>, usize) {
+                match at.idx() {
+                    NodeIdx::Leaf(i) => (arena.chunk(i).as_slice().to_vec(), 0),
+                    NodeIdx::Interior(i) => {
+                        let node = *arena.interior(i);
+                        let (mut l, dl) = walk(arena, node.left);
+                        let (r, dr) = walk(arena, node.right);
+                        assert!(!l.is_empty() && !r.is_empty());
+                        assert!(*l.last().unwrap() < node.split_key && node.split_key <= r[0]);
+                        assert_eq!(node.count as usize, l.len() + r.len());
+                        l.extend(r);
+                        (l, 1 + dl.max(dr))
+                    }
+                }
+            }
+            let Some(at) = self.root().node() else {
+                return (0, 0);
+            };
+            let (elems, depth) = walk(&self.arena, at);
+            if !self.unbalanced {
+                // A rebuild may leave a path one past the bound.
+                assert!(!too_deep(depth.saturating_sub(1), elems.len()), "{depth}");
+            }
+            assert!(elems.is_sorted_by(|a, b| a < b));
+            assert_eq!(elems, self.elems(self.root()));
+            assert_eq!(elems.len(), self.root().count(&self.arena));
+            assert!(depth <= MAX_DEPTH);
+            (elems.len(), depth)
+        }
+    }
+
+    fn chunks(tree: &Tree) -> usize {
+        let mut n = 0;
+        tree.root().for_each_chunk(&tree.arena, |_| n += 1);
+        n
+    }
+
+    #[test]
+    fn single_inserts_in_any_order_stay_balanced() {
+        const N: u32 = 20_000;
+        // 7919 is coprime to N, so this visits every value once.
+        let orders: [fn(u32) -> u32; 3] = [|i| i, |i| N - 1 - i, |i| i * 7919 % N];
+        for order in orders {
+            let mut t = Tree::new(64 << 20);
+            t.recycle = true;
+            for i in 0..N {
+                t.add(&[order(i)]).unwrap();
+            }
+            let (len, depth) = t.check();
+            assert_eq!(len, N as usize);
+            // log_{3/2}(20_000) = 24.4
+            assert!(depth <= 25, "depth {depth}");
+            assert!(chunks(&t) <= N as usize / 7, "leaves are half full");
+            assert!((0..N).all(|v| t.root().contains(&t.arena, v)));
+            assert!(!t.root().contains(&t.arena, N));
+        }
+    }
+
+    #[test]
+    fn a_duplicate_costs_nothing() {
+        let mut t = Tree::new(1 << 20);
+        t.add(&(0..100).collect::<Vec<_>>()).unwrap();
+        let before = t.arena.used();
+        assert_eq!(t.add(&[0, 50, 99]), Some(Slots::default()));
+        assert_eq!(t.arena.used(), before);
+    }
+
+    #[test]
+    fn a_whole_build_is_packed() {
+        let mut t = Tree::new(16 << 20);
+        let vals: Vec<u32> = (0..50_000).map(|i| i * 2).collect();
+        assert_eq!(t.add(&vals), Some(Slots::for_len(vals.len())));
+        let (len, depth) = t.check();
+        assert_eq!(len, vals.len());
+        assert_eq!(chunks(&t), vals.len().div_ceil(CHUNK_CAP));
+        assert!(depth <= 13, "depth {depth}");
+    }
+
+    #[test]
+    fn a_small_batch_copies_paths_and_a_large_one_rebuilds() {
+        let mut t = Tree::new(16 << 20);
+        let vals: Vec<u32> = (0..30_000).map(|i| i * 4).collect();
+        t.add(&vals).unwrap();
+        // Three neighbors sharing one leaf: one path.
+        let cost = t.add(&[1, 2, 3]).unwrap();
+        assert!(cost.chunks == 2 && cost.interiors <= 14, "{cost:?}");
+        t.check();
+        let more: Vec<u32> = (0..30_000).map(|i| i * 4 + 2).collect();
+        let cost = t.add(&more).unwrap();
+        // 2 is already in.
+        assert_eq!(cost, Slots::for_len(30_000 + 2 + 30_000));
+        t.check();
+    }
+
+    #[test]
+    fn a_full_arena_refuses_without_side_effects() {
+        let mut t = Tree::new(2 << 10);
+        let mut n = 0;
+        while t.add(&[n]).is_some() {
+            n += 1;
+        }
+        let used = t.arena.used();
+        for v in n..n + 100 {
+            assert_eq!(t.add(&[v]), None);
+        }
+        assert_eq!(t.arena.used(), used);
+        assert_eq!(t.check().0, n as usize);
+    }
+
+    #[test]
+    fn path_copying_alone_stops_at_the_depth_bound() {
+        let mut t = Tree::new(64 << 20);
+        t.recycle = true;
+        t.unbalanced = true;
+        let mut n = 0;
+        while t.add(&[n]).is_some() {
+            n += 1;
+        }
+        let (len, depth) = t.check();
+        assert_eq!((len, depth), (n as usize, MAX_DEPTH));
+        // Another path still has room, and with rebalancing so does this one.
+        t.unbalanced = false;
+        t.add(&[n]).unwrap();
+        assert!(t.check().1 < MAX_DEPTH);
+    }
+
+    /// Batches of ascending, clustered or scattered values.
+    fn batches() -> impl Strategy<Value = Vec<BTreeSet<u32>>> {
+        let vals = prop_oneof![0..200u32, 0..5_000u32, any::<u32>()];
+        let batch = prop::collection::btree_set(vals, 1..60);
+        prop::collection::vec(batch, 1..40)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn updates_match_a_set_and_keep_old_versions(batches in batches()) {
+            let mut t = Tree::new(32 << 20);
+            let mut model = BTreeSet::new();
+            let mut versions = vec![(t.root(), model.clone())];
+            for batch in &batches {
+                let vals: Vec<u32> = batch.iter().copied().collect();
+                let used = t.arena.used();
+                let cost = t.add(&vals).unwrap();
+                // Nothing is recycled here, so the plan's cost is visible.
+                prop_assert_eq!(t.arena.used() - used, cost.bytes());
+                let new = batch.difference(&model).copied();
+                prop_assert!(new.eq(t.update.new_values().iter().copied()));
+                model.extend(batch);
+                t.check();
+                versions.push((t.root(), model.clone()));
+            }
+            for (root, want) in versions {
+                prop_assert!(t.elems(root).iter().eq(want.iter()));
+            }
+        }
+
+        #[test]
+        fn unbalanced_updates_match_a_set(batches in batches()) {
+            let mut t = Tree::new(32 << 20);
+            t.recycle = true;
+            t.unbalanced = true;
+            let mut model = BTreeSet::new();
+            for batch in &batches {
+                let vals: Vec<u32> = batch.iter().copied().collect();
+                if t.add(&vals).is_some() {
+                    model.extend(batch);
+                }
+                t.check();
+            }
+            prop_assert!(t.elems(t.root()).iter().eq(model.iter()));
+        }
+    }
+
+    #[test]
+    fn even_and_packed_builds_cost_the_same() {
+        for len in 1..400u32 {
+            for fill in [Fill::Even, Fill::Packed] {
+                let arena = Arena::new(1 << 16);
+                let mut rec = Recycler::new(Epoch::ZERO);
+                let plan = Plan {
+                    balanced: Slots::for_len(len as usize),
+                    unbalanced: None,
+                };
+                let (_, mut space) = rec.reserve(&arena, plan).unwrap();
+                let vals: Vec<u32> = (0..len).collect();
+                let root = Root::from(build_tree(&mut space, &vals, fill));
+                assert!(space.is_used_up(), "{len} elements");
+                let mut leaves = Vec::new();
+                root.for_each_chunk(&arena, |c| leaves.push(c.len()));
+                assert_eq!(leaves.iter().sum::<usize>(), len as usize);
+                if fill == Fill::Even {
+                    let (min, max) = (leaves.iter().min(), leaves.iter().max());
+                    assert!(max.unwrap() - min.unwrap() <= 1, "{leaves:?}");
+                }
             }
         }
     }

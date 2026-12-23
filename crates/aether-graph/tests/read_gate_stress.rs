@@ -8,9 +8,10 @@
 //! for another hub, or threaded onto a free list) sees ids outside its hub's
 //! range, an unsorted chunk, or a missing edge.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use aether_graph::DynamicGraph;
 
@@ -32,13 +33,17 @@ fn many_readers_and_nested_guards_never_observe_recycled_slots() {
     // which hold reclamation back without being a correctness concern.
     let g = Arc::new(DynamicGraph::new(num_vertices, 64 << 20));
     let done = Arc::new(AtomicBool::new(false));
+    // The writer starts once every reader is reading.
+    let reading = Arc::new(Barrier::new(READERS + 1));
 
     let readers: Vec<_> = (0..READERS)
         .map(|r| {
             let g = Arc::clone(&g);
             let done = Arc::clone(&done);
+            let reading = Arc::clone(&reading);
             thread::spawn(move || {
                 let mut v = r as u32 % HUBS;
+                reading.wait();
                 while !done.load(Ordering::Acquire) {
                     let range = range_of(v);
                     let mut prev: Option<u32> = None;
@@ -67,6 +72,7 @@ fn many_readers_and_nested_guards_never_observe_recycled_slots() {
     // commits so the writer retires and reclaims constantly.
     let mut state = 0x2545_F491_u32;
     let mut recycled = 0usize;
+    reading.wait();
     for _ in 0..8 {
         for step in 0..SPAN / 8 {
             let mut w = g.writer().unwrap();
@@ -81,7 +87,15 @@ fn many_readers_and_nested_guards_never_observe_recycled_slots() {
             recycled = recycled.max(stats.free_chunks + stats.free_interiors);
         }
     }
-    assert!(recycled > 0, "the churn never recycled a slot");
+    // Readers outnumber the cores, so the gate may not have emptied yet. Every
+    // commit gives the garbage still pending another chance.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while recycled == 0 {
+        assert!(Instant::now() < deadline, "no slot was ever recycled");
+        thread::yield_now();
+        let stats = g.writer().unwrap().recycle_stats();
+        recycled = stats.free_chunks + stats.free_interiors;
+    }
 
     done.store(true, Ordering::Release);
     for r in readers {

@@ -2,102 +2,79 @@
 //!
 //! Single-writer, multi-reader via functional C-trees. Edge inserts
 //! path-copy the affected C-tree; the old version stays intact for any
-//! reader holding a [`ReadGuard`](crate::ReadGuard), which is what defers
-//! recycling of the slots the writer retired. The vertex array uses atomic
-//! stores for the root pointer swap.
+//! reader still in it. The vertex array uses atomic stores for the root
+//! pointer swap.
 //!
 //! Read path (sampling): zero allocations, lock-free.
-//! Write path (edge insert): arena bump-alloc only, no locks.
-//!
-//! The single-writer invariant is enforced at runtime by [`Writer`] —
-//! `DynamicGraph::writer()` returns `None` if a writer already exists.
+//! Write path (edge insert): slots from a preallocated arena, one lock per
+//! writer guard.
 
 use crate::arena::Arena;
 use crate::chunk::Chunk;
-use crate::ctree::CTree;
 use crate::dirty::DirtyBitmap;
+use crate::latest::Latest;
+use crate::node::{Root, RootSlot};
 use crate::pad::CachePadded;
-use crate::snapshot::Snapshot;
-#[cfg(feature = "wal")]
-use crate::writer::Writer;
-use crate::writer::{InsertError, WriterScratch};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use crate::snapshot::{Commit, Snapshot};
+use crate::writer::{InsertError, WriterState};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use aether_epoch::{Epoch, EpochClock};
 
 #[cfg(feature = "wal")]
-use crate::wal::{WalError, WalWriter};
+use crate::wal::{EdgeRecord, WalError, WalWriter};
+#[cfg(feature = "wal")]
+use crate::writer::Writer;
 #[cfg(feature = "wal")]
 use std::path::Path;
+
+/// Records replayed per batch insert (8 MiB of edges). Batching by source
+/// builds each tree once per batch instead of once per edge.
+#[cfg(feature = "wal")]
+const REPLAY_BATCH: usize = 1 << 20;
 
 /// Lock-free dynamic graph with O(log degree) edge insert and O(degree)
 /// neighbor access.
 ///
 /// Each vertex's neighbor list is a C-tree (balanced tree of sorted chunks)
-/// stored in a bump-allocating arena. Edge inserts create new tree nodes
-/// via path copying; the superseded tree stays intact for any reader holding
-/// a [`ReadGuard`](crate::ReadGuard), which is what defers slot recycling.
+/// stored in a preallocated arena. Edge inserts create new tree nodes via
+/// path copying; the superseded nodes are recycled once no reader can still
+/// be in them.
 pub struct DynamicGraph {
-    /// Per-vertex C-tree root offsets. Atomic for lock-free root swaps.
-    /// NULL (u32::MAX) means no neighbors.
-    pub(crate) roots: Vec<AtomicU32>,
+    /// Per-vertex C-tree roots, swapped atomically.
+    pub(crate) roots: Vec<RootSlot>,
     /// Arena for all C-tree nodes (chunks + interior nodes).
     pub(crate) arena: Arena,
-    /// Number of vertices (fixed at construction).
-    pub(crate) num_vertices: usize,
-    /// Total edge count (informational, not used for correctness).
-    /// Updated once per committed writer guard, not per edge; padded so
-    /// the update doesn't share a line with fields readers poll.
+    /// Edge count as of the last commit; padded so the update doesn't share
+    /// a line with fields readers poll.
     pub(crate) num_edges: CachePadded<AtomicU64>,
     /// Dirty-node bitmap for historical embedding tracking.
-    /// Set on writer commit, cleared at epoch boundary.
     pub(crate) dirty: DirtyBitmap,
-    /// Single-writer guard. `true` while a `Writer` exists.
-    pub(crate) writer_locked: AtomicBool,
-    /// Poison flag — set when a `Writer` is dropped during unwinding (a
-    /// panic mid-insert) or when a WAL append/fsync failed during the
-    /// guard's lifetime. Once poisoned, bookkeeping (num_edges counter,
-    /// dirty bitmap, WAL contents) may be out of step with the published
-    /// roots, so no further writes are allowed: new `writer()` calls
-    /// return [`crate::WriterError::Poisoned`]. Every published root points at a
-    /// fully-built tree — roots are stored only after their nodes are
-    /// written and WAL-appended — so reads (`degree`, `neighbors_into`,
-    /// `has_edge`) keep working at their last consistent state.
-    pub(crate) poisoned: AtomicBool,
-    /// Shared monotonic version clock. Advanced once per successful writer
-    /// drop (skipped on panic-poisoned drops). Readers pin the current
-    /// epoch to coordinate consistent multi-source reads with subsystems
-    /// like the feature store; today it's an opaque counter, but the same
-    /// `Arc<EpochClock>` is the join point for future MVCC.
+    /// Set when a guard could not commit; see
+    /// [`WriterError::Poisoned`](crate::WriterError::Poisoned).
+    pub(crate) failed: AtomicBool,
+    /// Shared monotonic version clock, advanced once per commit.
     pub(crate) epoch: Arc<EpochClock>,
-    /// Latest committed snapshot, replaced at each writer-guard commit.
-    /// Always live, so its epoch is always pinned — any snapshot
-    /// [`acquire`](Self::acquire) hands out is protected from publication
-    /// onward.
-    pub(crate) latest: Mutex<Snapshot>,
-    /// Writer buffers parked between guards; the live guard holds them.
-    pub(crate) writer_scratch: Mutex<WriterScratch>,
-    /// Optional write-ahead log. When present, every successful
-    /// `Writer::insert_edge` appends a record; `Writer::drop` fsyncs.
-    /// The `Mutex` is uncontended in practice (the surrounding `Writer`
-    /// guard already enforces single-writer), but we still need interior
-    /// mutability since the inserts go through `&self`.
-    #[cfg(feature = "wal")]
-    pub(crate) wal: Option<Mutex<WalWriter>>,
+    /// Latest committed state, replaced by each commit.
+    pub(crate) latest: Latest<Commit>,
+    /// The writer's private state. Its lock is the single-writer guard.
+    pub(crate) state: Mutex<WriterState>,
 }
 
 impl DynamicGraph {
+    /// Largest arena a graph can have: 32 GiB.
+    pub const MAX_ARENA_BYTES: usize = Arena::MAX_CAPACITY;
+
     /// Create a graph with `num_vertices` vertices and no edges.
     ///
-    /// `arena_bytes` controls the arena capacity, at most
-    /// [`Arena::MAX_CAPACITY`] (32 GiB — offsets are u32 slot indices
-    /// with a tag bit). Each insert path-copies its tree path, but the
-    /// superseded nodes are recycled once no concurrent reader can still
+    /// `arena_bytes` is the arena capacity, at most
+    /// [`MAX_ARENA_BYTES`](Self::MAX_ARENA_BYTES). The OS commits memory as
+    /// the arena fills, not here. Each insert path-copies its tree path, but
+    /// the superseded nodes are recycled once no concurrent reader can still
     /// observe them, so steady-state consumption tracks live edges plus a
-    /// bounded recycling lag rather than total inserts. [`compact`]
-    /// remains the escape hatch that repacks everything perfectly
-    /// (~6–10 bytes per live edge) and clears any leaked slots.
+    /// bounded recycling lag rather than total inserts. [`compact`] repacks
+    /// the trees and can change the capacity.
     ///
     /// [`compact`]: Self::compact
     ///
@@ -110,44 +87,39 @@ impl DynamicGraph {
     }
 
     /// Create a graph that shares the given [`EpochClock`] with other
-    /// subsystems. Each successful writer-guard drop advances the clock.
+    /// subsystems. Each commit advances the clock.
     pub fn new_with_epoch(num_vertices: usize, arena_bytes: usize, epoch: Arc<EpochClock>) -> Self {
         // Vertex IDs are u32 throughout the API.
         assert!(
             num_vertices <= u32::MAX as usize,
             "num_vertices {num_vertices} exceeds u32::MAX"
         );
-        let mut roots = Vec::with_capacity(num_vertices);
-        for _ in 0..num_vertices {
-            roots.push(AtomicU32::new(crate::ctree::NULL));
-        }
-        let arena = Arena::new(arena_bytes);
-        let latest = Mutex::new(crate::snapshot::empty_snapshot(
-            num_vertices,
-            arena.pins(),
-            epoch.current().as_u64(),
-        ));
+        let now = epoch.current();
         Self {
-            roots,
-            arena,
-            num_vertices,
+            roots: std::iter::repeat_with(|| RootSlot::new(Root::EMPTY))
+                .take(num_vertices)
+                .collect(),
+            arena: Arena::new(arena_bytes),
             num_edges: CachePadded(AtomicU64::new(0)),
             dirty: DirtyBitmap::new(num_vertices),
-            writer_locked: AtomicBool::new(false),
-            poisoned: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             epoch,
-            latest,
-            writer_scratch: Mutex::new(WriterScratch::new()),
-            #[cfg(feature = "wal")]
-            wal: None,
+            latest: Latest::new(Commit::empty(num_vertices, now)),
+            state: Mutex::new(WriterState::new(num_vertices, now)),
         }
+    }
+
+    /// The writer's state, without its lock.
+    pub(crate) fn state_mut(&mut self) -> &mut WriterState {
+        self.state.get_mut().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Open a graph backed by an append-only write-ahead log. If the WAL
     /// at `path` already contains records (a previous run's edges), they
-    /// are replayed into the in-memory state before this returns; if the
-    /// WAL ends in a torn record (mid-write crash), the file is
-    /// truncated to the last clean record.
+    /// are replayed into the in-memory state before this returns. If a crash
+    /// left an unfinished commit at the end, the file is cut back to its
+    /// last intact record; damage to records that were already durable is
+    /// [`WalError::Corrupt`] and changes nothing.
     ///
     /// Replay runs under one writer guard, so `current_epoch()` advances
     /// exactly once for the whole recovery — treat the post-recovery
@@ -173,51 +145,42 @@ impl DynamicGraph {
         arena_bytes: usize,
         epoch: Arc<EpochClock>,
     ) -> Result<Self, WalError> {
-        let path = path.as_ref();
-
-        // Build a fresh in-memory graph, then replay records into it
-        // before attaching the WalWriter that will accept new appends. We
-        // deliberately leave `graph.wal = None` during replay — we do
-        // NOT want to re-log records we're reading from the log.
-        //
-        // One writer guard spans the whole replay: recovery is one
-        // logical commit, so it costs one acquire/release/epoch-advance
-        // total instead of five atomics per record across a
-        // potentially-multi-GB log.
-        let mut graph = Self::new_with_epoch(num_vertices, arena_bytes, Arc::clone(&epoch));
-
-        // The WAL does not record the graph dimensions it was written
-        // against, so a mismatched `num_vertices` or an undersized arena
-        // surfaces here, record by record. Both must abort recovery: a
-        // silently partial replay would present itself as a smaller but
-        // valid graph.
-        //
-        // The log is locked before a byte is read, and a torn tail is
-        // truncated through the locked handle: a second opener fails with
-        // `Locked` instead of cutting records a live writer is appending.
-        let (wal, _outcome) = {
-            // Lazy guard: an empty WAL applies no records and must not
-            // advance the epoch (the guard's drop commits once).
-            let mut writer: Option<Writer<'_>> = None;
-            WalWriter::open_replaying(path, |rec| {
-                let w = writer.get_or_insert_with(|| graph.writer_or_panic());
-                match w.insert_edge(rec.src, rec.dst) {
-                    Ok(_) => Ok(()),
-                    Err(InsertError::VertexOutOfRange { src, dst }) => {
-                        Err(WalError::RecordOutOfRange {
-                            src,
-                            dst,
-                            num_vertices: num_vertices as u64,
-                        })
-                    }
-                    Err(InsertError::ArenaFull) => Err(WalError::ReplayArenaFull),
-                    // `graph.wal` is None during replay, so no append happens.
-                    Err(InsertError::WalAppend) => unreachable!("no WAL attached during replay"),
-                }
-            })?
+        // The WAL is attached only after replay, so replayed records are
+        // not logged again. It does not record the graph dimensions it was
+        // written against: a mismatched `num_vertices` or an undersized
+        // arena surfaces as an insert error and must abort recovery, or a
+        // partial replay would present itself as a smaller but valid graph.
+        let mut graph = Self::new_with_epoch(num_vertices, arena_bytes, epoch);
+        let mut batch: Vec<(u32, u32)> = Vec::new();
+        // Opened with the first batch: an empty WAL applies no records and
+        // must not advance the epoch.
+        let mut writer: Option<Writer<'_>> = None;
+        let mut insert = |batch: &mut Vec<(u32, u32)>| {
+            let w = writer.get_or_insert_with(|| graph.writer_or_panic());
+            let done = w.insert_edges(batch).map_err(|e| match e {
+                InsertError::VertexOutOfRange { src, dst } => WalError::RecordOutOfRange {
+                    src,
+                    dst,
+                    num_vertices: num_vertices as u64,
+                },
+                InsertError::ArenaFull => WalError::ReplayArenaFull,
+                InsertError::WalAppend => unreachable!("no WAL attached during replay"),
+            });
+            batch.clear();
+            done.map(drop)
         };
-
-        graph.wal = Some(Mutex::new(wal));
+        let (wal, _) = WalWriter::open_replaying(path, |EdgeRecord { src, dst }| {
+            batch.push((src, dst));
+            if batch.len() < REPLAY_BATCH {
+                return Ok(());
+            }
+            insert(&mut batch)
+        })?;
+        if !batch.is_empty() {
+            insert(&mut batch)?;
+        }
+        drop(writer);
+        graph.state_mut().wal = Some(wal);
         Ok(graph)
     }
 
@@ -236,62 +199,56 @@ impl DynamicGraph {
         &self.epoch
     }
 
-    /// Has this graph been poisoned by a panicking writer?
+    /// Has a writer guard failed to commit? See
+    /// [`WriterError::Poisoned`](crate::WriterError::Poisoned).
     #[inline]
     pub fn is_poisoned(&self) -> bool {
-        self.poisoned.load(Ordering::Acquire)
+        self.failed.load(Ordering::Acquire) || self.state.is_poisoned()
     }
 
     /// Number of vertices.
     #[inline(always)]
     pub fn num_vertices(&self) -> usize {
-        self.num_vertices
+        self.roots.len()
     }
 
     /// Total edge count. Reflects committed writer guards: a live guard's
-    /// inserts are folded in when it drops.
+    /// inserts are folded in when it commits.
     #[inline(always)]
     pub fn num_edges(&self) -> u64 {
         self.num_edges.0.load(Ordering::Relaxed)
     }
 
-    /// Get the C-tree root for a vertex. Out-of-range vertices read as
-    /// empty rather than panicking — the sampler's inner loops shouldn't
-    /// carry a panic edge for a bounds condition the caller can't hit
-    /// with valid IDs.
-    ///
-    /// Call with a [`ReadGuard`](crate::ReadGuard) live. SeqCst (a plain
-    /// load on x86, `ldar` on ARMv8) completes the reader gate's pairing
-    /// with the writer's fence; Acquire alone would not order it after the
-    /// gate entry.
+    /// The live root of a vertex; call with a gate guard held. Out-of-range
+    /// vertices read as empty rather than panicking — the sampler's inner
+    /// loops shouldn't carry a panic edge for a bounds condition the caller
+    /// can't hit with valid IDs.
     #[inline(always)]
-    fn tree_for(&self, vertex: u32) -> CTree {
-        let root = match self.roots.get(vertex as usize) {
-            Some(r) => r.load(Ordering::SeqCst),
-            None => crate::ctree::NULL,
-        };
-        CTree { root }
+    fn live_root(&self, vertex: u32) -> Root {
+        self.roots
+            .get(vertex as usize)
+            .map_or(Root::EMPTY, RootSlot::load_gated)
     }
 
     /// Degree of a vertex.
     #[inline]
     pub fn degree(&self, vertex: u32) -> usize {
         let _gate = self.arena.read_guard();
-        self.tree_for(vertex).count(&self.arena)
+        self.live_root(vertex).count(&self.arena)
     }
 
     /// Iterate a vertex's neighbors in sorted order. Calls `f` for each chunk.
     ///
     /// Zero allocations. The chunks are read directly from the arena.
     /// Safe to call concurrently with edge inserts — readers see a
-    /// consistent snapshot (the tree that was current when they read the
-    /// root), and the traversal holds the arena's reader gate so recycled
+    /// consistent neighbor list (the tree that was current when they read
+    /// the root), and the traversal holds the reader gate so recycled
     /// slots can never be rewritten underneath it. Keep the callback
     /// short: gate time delays slot reuse for the writer.
     #[inline]
     pub fn for_each_chunk(&self, vertex: u32, f: impl FnMut(&Chunk)) {
         let _gate = self.arena.read_guard();
-        self.tree_for(vertex).for_each_chunk(&self.arena, f);
+        self.live_root(vertex).for_each_chunk(&self.arena, f);
     }
 
     /// Collect all neighbors of `vertex` into `buf` (sorted).
@@ -302,14 +259,14 @@ impl DynamicGraph {
     pub fn neighbors_into(&self, vertex: u32, buf: &mut Vec<u32>) {
         buf.clear();
         let _gate = self.arena.read_guard();
-        self.tree_for(vertex).collect_into(&self.arena, buf);
+        self.live_root(vertex).collect_into(&self.arena, buf);
     }
 
     /// Check if edge (src → dst) exists.
     #[inline]
     pub fn has_edge(&self, src: u32, dst: u32) -> bool {
         let _gate = self.arena.read_guard();
-        self.tree_for(src).contains(&self.arena, dst)
+        self.live_root(src).contains(&self.arena, dst)
     }
 
     /// Arena usage stats.
@@ -321,47 +278,22 @@ impl DynamicGraph {
         self.arena.capacity()
     }
 
-    /// Snapshot the dynamic graph into raw CSR arrays.
+    /// Drain all dirty node IDs, ascending, and clear the bitmap.
     ///
-    /// Returns `(offsets, edges)` where `offsets[v]` is the start of vertex
-    /// `v`'s neighbors in `edges`. `offsets` has length `num_vertices + 1`.
-    ///
-    /// This is O(V + E) time and allocates fresh vectors for the CSR data.
-    /// Call once per epoch, not per batch — the returned arrays can be used
-    /// to construct a static `Graph` in the PyO3 layer.
-    ///
-    /// # Concurrency
-    ///
-    /// Safe to call concurrently with edge inserts. Each vertex's neighbor
-    /// list is read from the C-tree root that was current at read time, so
-    /// the snapshot is a consistent (though not globally atomic) view.
-    pub fn snapshot_csr(&self) -> (Vec<u64>, Vec<u32>) {
-        let mut offsets = Vec::with_capacity(self.num_vertices + 1);
-        let mut edges = Vec::with_capacity(self.num_edges() as usize);
-
-        offsets.push(0);
-        // Iterate via usize to avoid u32 truncation when num_vertices is large.
-        // Each vertex's neighbors are appended straight onto `edges`; the
-        // running length after each append is the next CSR offset. The
-        // reader gate is entered per vertex, not for the whole O(V + E)
-        // snapshot, so the writer's slot recycling keeps making progress
-        // while the snapshot runs.
-        for v in 0..self.num_vertices {
-            let _gate = self.arena.read_guard();
-            self.tree_for(v as u32)
-                .collect_into(&self.arena, &mut edges);
-            offsets.push(edges.len() as u64);
-        }
-
-        (offsets, edges)
+    /// Returns the vertices that committed edges have touched since the last
+    /// drain or clear. To recompute anything from the result, read a
+    /// snapshot acquired *after* the drain, or use
+    /// [`drain_dirty_and_acquire`](Self::drain_dirty_and_acquire): an
+    /// earlier snapshot may lack the edges behind the marks just cleared.
+    pub fn drain_dirty(&self) -> Vec<u32> {
+        self.dirty.marking().drain()
     }
 
-    /// Drain all dirty node IDs and atomically clear the bitmap.
-    ///
-    /// Returns the set of vertices that had edges inserted since the last
-    /// drain or clear. Order is ascending by vertex ID within each word.
-    pub fn drain_dirty(&self) -> Vec<u32> {
-        self.dirty.drain_dirty()
+    /// Drain the dirty vertices together with a snapshot that contains every
+    /// edge behind them.
+    pub fn drain_dirty_and_acquire(&self) -> (Vec<u32>, Snapshot<&Self>) {
+        let dirty = self.drain_dirty();
+        (dirty, self.acquire())
     }
 
     /// Number of vertices currently marked dirty.
@@ -369,7 +301,8 @@ impl DynamicGraph {
         self.dirty.count_dirty()
     }
 
-    /// Check if a vertex is dirty (received new edges since last clear/drain).
+    /// Check if a vertex is dirty (gained committed edges since the last
+    /// clear/drain).
     #[inline]
     pub fn is_dirty(&self, vertex: u32) -> bool {
         self.dirty.is_dirty(vertex)
@@ -377,7 +310,7 @@ impl DynamicGraph {
 
     /// Clear all dirty bits without collecting them.
     pub fn clear_dirty(&self) {
-        self.dirty.clear_all();
+        self.dirty.marking().clear();
     }
 
     /// Build from edges in any order, duplicates allowed, through the
@@ -398,26 +331,15 @@ impl DynamicGraph {
     ///
     /// Convenience for trusted input: duplicate edges are skipped and
     /// edges referencing vertices ≥ `num_vertices` are dropped. Use
-    /// [`Writer::insert_edge`] directly when those need to be surfaced,
-    /// or compare `num_edges()` against the input length afterwards.
-    /// Panics if the arena fills up.
+    /// [`try_from_edges`](Self::try_from_edges) when those need to be
+    /// surfaced. Panics if the arena fills up.
     pub fn from_edges(num_vertices: usize, edges: &[(u32, u32)], arena_bytes: usize) -> Self {
-        let graph = Self::new(num_vertices, arena_bytes);
-        {
-            let mut writer = graph.writer_or_panic();
-            for &(src, dst) in edges {
-                match writer.insert_edge(src, dst) {
-                    Ok(_) | Err(InsertError::VertexOutOfRange { .. }) => {}
-                    Err(InsertError::ArenaFull) => {
-                        panic!("DynamicGraph::from_edges: arena full ({arena_bytes} bytes)")
-                    }
-                    // A graph built by `Self::new` carries no WAL.
-                    #[cfg(feature = "wal")]
-                    Err(InsertError::WalAppend) => unreachable!("no WAL attached"),
-                }
-            }
+        let in_range = |&(s, d): &(u32, u32)| (s.max(d) as usize) < num_vertices;
+        let mut edges: Vec<_> = edges.iter().copied().filter(in_range).collect();
+        match Self::try_from_edges(num_vertices, &mut edges, arena_bytes) {
+            Ok(graph) => graph,
+            Err(e) => panic!("DynamicGraph::from_edges: {e} ({arena_bytes} bytes)"),
         }
-        graph
     }
 }
 
@@ -425,6 +347,7 @@ impl DynamicGraph {
 mod tests {
     use super::*;
     use crate::{CompactError, SortedDsts, WriterError};
+    use std::collections::BTreeSet;
 
     #[test]
     fn empty_graph() {
@@ -555,7 +478,6 @@ mod tests {
 
     #[test]
     fn batch_inserts_match_a_set_model_under_both_strategies() {
-        use std::collections::BTreeSet;
         const NV: u32 = 2_000;
         let g = DynamicGraph::new(NV as usize, 64 << 20);
         let mut model = vec![BTreeSet::new(); 8];
@@ -731,6 +653,87 @@ mod tests {
         g.clear_dirty();
         assert_eq!(g.dirty_count(), 0);
         assert!(!g.is_dirty(0));
+    }
+
+    #[test]
+    fn dirty_marks_appear_with_the_commit() {
+        let g = DynamicGraph::new(100_000, 16 << 20);
+        let mut w = g.writer_or_panic();
+        // Enough marks to overflow the guard's buffer.
+        for i in 0..10_000 {
+            w.insert_edge(i, i + 1).unwrap();
+        }
+        assert_eq!(g.dirty_count(), 0);
+        w.commit().unwrap();
+        let (dirty, snapshot) = g.drain_dirty_and_acquire();
+        assert!(dirty.into_iter().eq(0..=10_000));
+        assert_eq!(snapshot.num_edges(), 10_000);
+        assert_eq!(g.dirty_count(), 0);
+        // The next guard starts without them.
+        g.writer_or_panic().insert_edge(50_000, 1).unwrap();
+        assert_eq!(g.drain_dirty(), [1, 50_000]);
+    }
+
+    #[test]
+    fn commit_returns_the_epoch_it_published() {
+        let g = DynamicGraph::new(10, 1 << 20);
+        let mut w = g.writer_or_panic();
+        w.insert_edge(0, 1).unwrap();
+        let epoch = w.commit().unwrap();
+        assert_eq!(epoch, g.current_epoch());
+        assert_eq!(g.acquire().epoch(), epoch);
+    }
+
+    #[test]
+    fn waiting_for_the_writer_serializes_guards() {
+        let g = DynamicGraph::new(100, 1 << 20);
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let g = &g;
+                s.spawn(move || {
+                    for d in 0..25 {
+                        let mut w = g.wait_writer().unwrap();
+                        w.insert_edge(t, d).unwrap();
+                        w.commit().unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(g.num_edges(), 100);
+        assert_eq!(g.current_epoch().as_u64(), 100);
+    }
+
+    #[test]
+    fn a_large_export_matches_the_per_vertex_reads() {
+        // Past the size where the export runs on several threads, with a hub
+        // that holds a large share of the edges.
+        const NV: u32 = 1 << 16;
+        let mut edges: Vec<(u32, u32)> = (0..NV).map(|d| (17, d)).collect();
+        // Multiplying by an odd number permutes u32, so these are distinct.
+        edges.extend((0..1_100_000u32).map(|i| {
+            let i = i.wrapping_mul(2_654_435_761);
+            (i % NV, i / NV)
+        }));
+        let g = DynamicGraph::try_from_edges(NV as usize, &mut edges, 64 << 20).unwrap();
+        let (offsets, flat) = g.snapshot_csr();
+        assert!(flat.len() > 1 << 20, "too small to split: {}", flat.len());
+        assert_eq!(flat.len() as u64, g.num_edges());
+        let mut buf = Vec::new();
+        for v in 0..NV {
+            g.neighbors_into(v, &mut buf);
+            let range = offsets[v as usize] as usize..offsets[v as usize + 1] as usize;
+            assert_eq!(flat[range], buf, "vertex {v}");
+        }
+        // Compaction splits the same way.
+        let mut g = g;
+        let mut before = Vec::new();
+        g.compact().unwrap();
+        for v in (0..NV).step_by(97).chain([17]) {
+            g.neighbors_into(v, &mut before);
+            let range = offsets[v as usize] as usize..offsets[v as usize + 1] as usize;
+            assert_eq!(flat[range], before, "vertex {v} after compact");
+        }
+        assert_eq!(g.snapshot_csr(), (offsets, flat));
     }
 
     #[test]

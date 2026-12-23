@@ -4,7 +4,7 @@
 //! draw_group)` with `(seed_lo, seed_hi)` as the key.  The constants are from
 //! Random123: `M0=0xD2511F53`, `M1=0xCD9E8D57`, `W0=0x9E3779B9`, `W1=0xBB67AE85`.
 
-/// Philox4x32-10 with draw_group 0 (legacy sampler keying).
+/// Philox4x32-10 with draw_group 0.
 #[must_use]
 pub fn philox4x32_10(seed: u64, layer: u32, node: u64) -> [u32; 4] {
     philox4x32_10_draw(seed, layer, node, 0)
@@ -71,8 +71,14 @@ pub fn reservoir_sample(
         return neighbors.to_vec();
     }
     let mut reservoir: Vec<u32> = neighbors[..fanout].to_vec();
+    // Draw `t` is `philox_u32(.., t)`; one block holds four of them.
+    let mut block = philox4x32_10_draw(seed, layer, node, fanout as u32 >> 2);
     for (t, &candidate) in neighbors.iter().enumerate().skip(fanout) {
-        let r = philox_u32(seed, layer, node, t as u32);
+        let draw = t as u32;
+        if draw & 3 == 0 {
+            block = philox4x32_10_draw(seed, layer, node, draw >> 2);
+        }
+        let r = block[draw as usize & 3];
         let j = (r as usize) % (t + 1);
         if j < fanout {
             reservoir[j] = candidate;
@@ -111,6 +117,29 @@ mod tests {
         assert_eq!(a.len(), 5);
         for &n in &a {
             assert!(neighbors.contains(&n));
+        }
+    }
+
+    /// The device evaluates one `philox_u32` per neighbor; the oracle must
+    /// consume the same draws wherever in a block the first one falls.
+    #[test]
+    fn reservoir_consumes_one_indexed_draw_per_neighbor() {
+        for fanout in 1..=9usize {
+            for degree in [fanout + 1, fanout + 2, 40, 257] {
+                let neighbors: Vec<u32> = (100..100 + degree as u32).collect();
+                let mut want = neighbors[..fanout].to_vec();
+                for (t, &neighbor) in neighbors.iter().enumerate().skip(fanout) {
+                    let j = philox_u32(7, 1, 3, t as u32) as usize % (t + 1);
+                    if j < fanout {
+                        want[j] = neighbor;
+                    }
+                }
+                assert_eq!(
+                    reservoir_sample(&neighbors, fanout, 7, 1, 3),
+                    want,
+                    "fanout {fanout}, degree {degree}"
+                );
+            }
         }
     }
 

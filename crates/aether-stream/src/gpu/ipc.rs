@@ -14,21 +14,27 @@
 //! Compile-gated behind `cuda`; validated on hardware.
 
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::io::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, sys};
 
+use super::driver::{bind, check};
+
 /// Export `handle` (a physical allocation from `cuMemCreate` requesting a
 /// POSIX-fd handle type) to an OS file descriptor for passing to a peer.
 ///
-/// The returned fd is owned by the caller and should be sent over a
-/// `SCM_RIGHTS` control message, then closed once sent.
-pub fn export_handle_to_fd(handle: sys::CUmemGenericAllocationHandle) -> io::Result<RawFd> {
+/// Send the fd over a `SCM_RIGHTS` control message; the receiver gets its
+/// own copy, so this one can drop once sent.
+///
+/// # Safety
+/// `handle` must be a live allocation created with the POSIX-fd handle type.
+pub unsafe fn export_handle_to_fd(
+    handle: sys::CUmemGenericAllocationHandle,
+) -> io::Result<OwnedFd> {
     let mut fd: RawFd = -1;
-    // SAFETY: `&mut fd` receives the exported descriptor; the handle type
-    // matches the POSIX-fd type the allocation was created with.
+    // SAFETY: `&mut fd` receives the exported descriptor; the caller
+    // vouches for the handle and its type.
     let res = unsafe {
         sys::cuMemExportToShareableHandle(
             &mut fd as *mut RawFd as *mut std::ffi::c_void,
@@ -37,11 +43,12 @@ pub fn export_handle_to_fd(handle: sys::CUmemGenericAllocationHandle) -> io::Res
             0,
         )
     };
-    cuda_ok(res, "cuMemExportToShareableHandle")?;
+    check(res, "cuMemExportToShareableHandle")?;
     if fd < 0 {
         return Err(io::Error::other("export produced an invalid fd"));
     }
-    Ok(fd)
+    // SAFETY: the driver just opened `fd` for us and nothing else holds it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// A device-side cache imported from a peer's exported fd and mapped into
@@ -53,12 +60,6 @@ pub struct ImportedVram {
     size: usize,
     handle: sys::CUmemGenericAllocationHandle,
 }
-
-// SAFETY: the imported handle and reservation are owned for the struct's
-// lifetime; the CUDA context is thread-safe after creation.
-unsafe impl Send for ImportedVram {}
-// SAFETY: see the Send impl above.
-unsafe impl Sync for ImportedVram {}
 
 impl ImportedVram {
     /// Import the physical allocation referenced by `fd` (received over
@@ -92,13 +93,13 @@ impl ImportedVram {
                 sys::CUmemAllocationHandleType::CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
             )
         };
-        cuda_ok(res, "cuMemImportFromShareableHandle")?;
+        check(res, "cuMemImportFromShareableHandle")?;
 
         // Reserve a range and map the imported handle into it.
         let mut base: sys::CUdeviceptr = 0;
         // SAFETY: reserve `size` bytes of VA for the mapping.
         let res = unsafe { sys::cuMemAddressReserve(&mut base, size, 0, 0, 0) };
-        if let Err(e) = cuda_ok(res, "cuMemAddressReserve") {
+        if let Err(e) = check(res, "cuMemAddressReserve") {
             // SAFETY: `handle` was just imported and not yet mapped.
             unsafe { sys::cuMemRelease(handle) };
             return Err(e);
@@ -106,7 +107,7 @@ impl ImportedVram {
         // SAFETY: `[base, base+size)` is the fresh reservation; `handle`
         // is the imported physical allocation of `size`.
         let res = unsafe { sys::cuMemMap(base, size, 0, handle, 0) };
-        if let Err(e) = cuda_ok(res, "cuMemMap") {
+        if let Err(e) = check(res, "cuMemMap") {
             // SAFETY: `base`/`size` is the reservation just made, never
             // mapped on this path; freed once.
             unsafe { sys::cuMemAddressFree(base, size) };
@@ -125,7 +126,7 @@ impl ImportedVram {
         };
         // SAFETY: the range was just mapped; one valid access descriptor.
         let res = unsafe { sys::cuMemSetAccess(base, size, &desc, 1) };
-        if let Err(e) = cuda_ok(res, "cuMemSetAccess") {
+        if let Err(e) = check(res, "cuMemSetAccess") {
             // Nothing owns the mapping yet — `Self` is not constructed, so
             // `Drop` never runs — and every earlier failure path unwinds
             // its own work. Do the same here rather than strand a mapped
@@ -182,24 +183,9 @@ impl Drop for ImportedVram {
             ("cuMemAddressFree", free),
             ("cuMemRelease", release),
         ] {
-            if let Err(e) = cuda_ok(res, what) {
+            if let Err(e) = check(res, what) {
                 tracing::warn!(error = %e, "imported VRAM teardown");
             }
         }
-    }
-}
-
-/// Make `ctx` current on the calling thread. Raw driver calls act on the
-/// current context, and a call from Python can arrive on any thread.
-fn bind(ctx: &CudaContext) -> io::Result<()> {
-    ctx.bind_to_thread()
-        .map_err(|e| io::Error::other(format!("cuCtxSetCurrent failed: {e:?}")))
-}
-
-fn cuda_ok(res: sys::CUresult, what: &str) -> io::Result<()> {
-    if res == sys::CUresult::CUDA_SUCCESS {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!("{what} failed: {res:?}")))
     }
 }

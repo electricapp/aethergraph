@@ -19,7 +19,7 @@ dataset = create_sampling_dataset(
     batch_size=1024,
 )
 
-for batch in dataset.iter_batches(batch_format="pyarrow"):
+for batch in dataset.iter_batches(batch_size=1):
     data = collate_to_pyg(batch)  # Zero-copy to PyG Data
     out = model(data.x, data.edge_index)
 ```
@@ -66,7 +66,7 @@ Zero-copy conversion from Ray Arrow batch to PyG Data:
 ```python
 from aethergraph.ray import collate_to_pyg
 
-for batch in dataset.iter_batches(batch_format="pyarrow"):
+for batch in dataset.iter_batches(batch_size=1):
     data = collate_to_pyg(batch)
     # data.x, data.edge_index, data.n_id, data.e_id ready for GPU
 ```
@@ -100,7 +100,7 @@ def train_fn():
     model = DDP(MyGNN())
     dataset = create_sampling_dataset("graph.bin", [25, 10])
 
-    for batch in dataset.iter_batches(batch_format="pyarrow"):
+    for batch in dataset.iter_batches(batch_size=1):
         data = collate_to_pyg(batch)
         loss = model(data.x, data.edge_index)
         loss.backward()  # DDP syncs gradients here

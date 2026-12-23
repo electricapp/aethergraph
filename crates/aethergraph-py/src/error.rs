@@ -1,4 +1,8 @@
-use pyo3::exceptions::PyException;
+use aethergraph_core::{NodeId, Seeds};
+use numpy::{
+    Element, PyArray1, PyArrayMethods, PyReadonlyArray1, PyUntypedArray, PyUntypedArrayMethods,
+};
+use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
 use std::fmt;
 
@@ -77,84 +81,159 @@ macro_rules! py_err {
     };
 }
 
-/// Copy a contiguous NumPy 1-d array into an owned `Vec`.
+/// Copy a NumPy 1-d array of any stride into an owned `Vec`.
 ///
 /// Callers that release the GIL / detach under `gil_used = false` must not
 /// borrow the ndarray buffer across the detach — another free-threaded
 /// Python thread can resize or free it. Own the bytes first; the copy is the
 /// price of soundness on the free-threaded build (and is cheap relative to
 /// the O(E)/gather work that follows).
-pub fn copy_array1<T>(arr: numpy::PyReadonlyArray1<'_, T>) -> PyResult<Vec<T>>
+pub fn copy_array1<T>(arr: PyReadonlyArray1<'_, T>) -> PyResult<Vec<T>>
 where
-    T: Copy + numpy::Element,
+    T: Copy + Element,
 {
-    Ok(arr.as_slice()?.to_vec())
+    if let Ok(values) = arr.as_slice() {
+        return Ok(values.to_vec());
+    }
+    // Strided or misaligned; numpy's copy is neither.
+    let packed = arr.call_method0("copy")?.cast_into::<PyArray1<T>>()?;
+    let packed = packed.try_readonly()?;
+    Ok(packed.as_slice()?.to_vec())
 }
 
-/// Parse an int64 NumPy ID array into owned [`NodeId`]s in one pass.
+/// Node IDs parsed at the FFI edge, owned so they survive `py.detach`.
 ///
-/// Owns the result before any `py.detach`, and avoids a temporary `Vec<i64>`
-/// plus a second conversion inside the core gather.
-pub fn copy_node_ids_i64(
-    arr: numpy::PyReadonlyArray1<'_, i64>,
-) -> PyResult<Vec<aethergraph_core::NodeId>> {
-    use aethergraph_core::NodeId;
-    arr.as_slice()?
+/// Takes a 1-D integer array of any width and stride, or whatever
+/// `numpy.asarray` makes one of (a list, a CPU tensor). Every ID fits u32.
+/// Floats are refused rather than truncated, and bools because a mask is not
+/// a list of IDs.
+pub struct NodeIds(Vec<NodeId>);
+
+impl NodeIds {
+    pub fn into_vec(self) -> Vec<NodeId> {
+        self.0
+    }
+}
+
+/// Why an argument is not a [`NodeIds`]. `ValueError` unless the caller has
+/// its own exception for bad IDs.
+#[derive(Debug)]
+pub enum NodeIdError {
+    OutOfRange(i128),
+    NotIntegers(String),
+    NotOneDimensional(usize),
+    Python(PyErr),
+}
+
+impl fmt::Display for NodeIdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutOfRange(id) => write!(f, "node id {id} out of u32 range [0, {}]", u32::MAX),
+            Self::NotIntegers(dtype) => write!(f, "node ids must be integers, got dtype {dtype}"),
+            Self::NotOneDimensional(ndim) => {
+                write!(f, "node ids must be one-dimensional, got {ndim} dimensions")
+            }
+            Self::Python(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<PyErr> for NodeIdError {
+    fn from(e: PyErr) -> Self {
+        Self::Python(e)
+    }
+}
+
+impl From<NodeIdError> for PyErr {
+    fn from(e: NodeIdError) -> Self {
+        match e {
+            NodeIdError::Python(e) => e,
+            other => PyValueError::new_err(other.to_string()),
+        }
+    }
+}
+
+impl<'py> FromPyObject<'_, 'py> for NodeIds {
+    type Error = NodeIdError;
+
+    fn extract(obj: Borrowed<'_, 'py, PyAny>) -> Result<Self, NodeIdError> {
+        let array = match obj.cast::<PyUntypedArray>() {
+            Ok(array) => array.to_owned(),
+            Err(_) => obj
+                .py()
+                .import("numpy")?
+                .call_method1("asarray", (obj,))?
+                .cast_into::<PyUntypedArray>()
+                .map_err(PyErr::from)?,
+        };
+        if array.ndim() != 1 {
+            return Err(NodeIdError::NotOneDimensional(array.ndim()));
+        }
+        if array.len() == 0 {
+            // An empty list has no integers to give the array its dtype.
+            return Ok(Self(Vec::new()));
+        }
+        macro_rules! any_width {
+            ($($int:ty),*) => {
+                $(if let Ok(ids) = array.cast::<PyArray1<$int>>() {
+                    return own_ids(ids);
+                })*
+            };
+        }
+        any_width!(u32, i64, i32, u64, i16, u16, i8, u8);
+        Err(NodeIdError::NotIntegers(array.dtype().to_string()))
+    }
+}
+
+fn own_ids<T>(array: &Bound<'_, PyArray1<T>>) -> Result<NodeIds, NodeIdError>
+where
+    T: Element + Copy + Into<i128>,
+    NodeId: TryFrom<T>,
+{
+    if let Ok(ids) = array.readonly().as_slice() {
+        return narrow_ids(ids);
+    }
+    // Strided or misaligned; numpy's copy is neither.
+    let packed = array
+        .call_method0("copy")?
+        .cast_into::<PyArray1<T>>()
+        .map_err(PyErr::from)?;
+    let packed = packed.readonly();
+    narrow_ids(packed.as_slice().map_err(PyErr::from)?)
+}
+
+/// One pass with an exact allocation; the offending ID is looked up only on
+/// failure, so the loop has no early exit.
+fn narrow_ids<T>(ids: &[T]) -> Result<NodeIds, NodeIdError>
+where
+    T: Copy + Into<i128>,
+    NodeId: TryFrom<T>,
+{
+    let mut in_range = true;
+    let narrowed = ids
         .iter()
-        .map(|&x| {
-            NodeId::try_from(x).map_err(|_| {
-                pyo3::exceptions::PyValueError::new_err(format!(
-                    "node id {x} out of u32 range [0, {}]",
-                    u32::MAX
-                ))
-            })
+        .map(|&id| {
+            let id = NodeId::try_from(id);
+            in_range &= id.is_ok();
+            id.unwrap_or_default()
         })
-        .collect()
-}
-
-/// Coerce a Python seed argument into `Vec<u32>`.
-///
-/// Accepts (in order): `numpy.ndarray[uint32]` (copied), `numpy.ndarray[int64]`
-/// (range-checked), or any `Sequence[int]` extractable as `Vec<u32>`. Returns a
-/// [`SamplingError`] on out-of-range i64 values so the caller never silently
-/// truncates negatives or values > u32::MAX.
-pub fn extract_seeds(seeds: &pyo3::Bound<'_, pyo3::PyAny>) -> PyResult<Vec<u32>> {
-    use numpy::PyReadonlyArray1;
-    if let Ok(arr) = seeds.extract::<PyReadonlyArray1<u32>>() {
-        return copy_array1(arr);
+        .collect();
+    if !in_range && let Some(&bad) = ids.iter().find(|&&id| NodeId::try_from(id).is_err()) {
+        return Err(NodeIdError::OutOfRange(bad.into()));
     }
-    if let Ok(arr) = seeds.extract::<PyReadonlyArray1<i64>>() {
-        return arr
-            .as_slice()?
-            .iter()
-            .map(|&x| {
-                u32::try_from(x).map_err(|_| {
-                    sampling_error(format!("seed node {x} out of u32 range [0, {}]", u32::MAX))
-                })
-            })
-            .collect();
-    }
-    seeds.extract::<Vec<u32>>()
+    Ok(NodeIds(narrowed))
 }
 
-/// Coerce a Python seed argument (see [`extract_seeds`]) and check every ID
-/// against `num_nodes` — the graph's node count, or the seed node type's.
+/// Parse seeds (see [`NodeIds`]) and check every ID against `num_nodes` — the
+/// graph's node count, or the seed node type's.
 ///
-/// The returned [`aethergraph_core::Seeds`] is the proof the samplers take;
-/// an out-of-range ID raises [`SamplingError`] here instead of panicking the
-/// sampler's node-indexed tables.
-pub fn extract_seed_batch(
-    seeds: &pyo3::Bound<'_, pyo3::PyAny>,
-    num_nodes: usize,
-) -> PyResult<aethergraph_core::Seeds> {
-    aethergraph_core::Seeds::new(extract_seeds(seeds)?, num_nodes)
-        .map_err(|e| sampling_error(e.to_string()))
+/// The returned [`Seeds`] is the proof the samplers take; an out-of-range ID
+/// raises [`SamplingError`] here instead of panicking the sampler's
+/// node-indexed tables.
+pub fn extract_seed_batch(seeds: &Bound<'_, PyAny>, num_nodes: usize) -> PyResult<Seeds> {
+    let ids = seeds.extract::<NodeIds>().map_err(|e| match e {
+        NodeIdError::OutOfRange(_) => sampling_error(e.to_string()),
+        other => other.into(),
+    })?;
+    Seeds::new(ids.into_vec(), num_nodes).map_err(|e| sampling_error(e.to_string()))
 }
-
-// Integration-level tests for `extract_seeds` live in
-// `python/tests/test_extract_seeds.py` (or equivalent) — they need a live
-// Python interpreter to construct numpy / list inputs, which the cdylib
-// build profile cannot provide from a `cargo test` binary without an
-// `auto-initialize`-enabled pyo3 build. The pure-Rust path (i64 → u32
-// range check) is covered transitively through every NeighborSampler test
-// in `aethergraph_core::loader::sampler::tests`.

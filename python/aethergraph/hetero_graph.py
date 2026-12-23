@@ -8,11 +8,9 @@ from __future__ import annotations
 
 from typing import Any
 
-import numpy as np
 import numpy.typing as npt
 
 from aethergraph._core import HeteroCsrGraph
-from aethergraph._ids import _to_uint32_ids
 
 __all__ = ["HeteroGraph"]
 
@@ -30,6 +28,11 @@ class HeteroGraph:
        three positional args, which is less Pythonic.
     3. ``@property`` accessors for ``node_types`` / ``edge_types`` /
        ``total_nodes`` / ``total_edges`` — the Rust calls are methods.
+
+    Sampling follows PyG: a seed of type ``dst`` expands to the ``src`` of
+    every ``(src, rel, dst)`` edge into it. The homogeneous
+    :class:`aethergraph.Graph` expands the same ``(src, dst)`` pair the other
+    way, from ``src`` to ``dst``.
 
     Features (per-type ``x`` arrays) are NOT held on this class; pass them
     to :class:`HeteroNeighborLoader` directly via its ``features=`` kwarg,
@@ -71,7 +74,7 @@ class HeteroGraph:
             node_types: Dict mapping node type name to node count.
                 Example: {"user": 1000, "post": 5000}
             edge_types: List of (src_type, relation, dst_type, src_array, dst_array)
-                tuples. Arrays are range-checked and converted to uint32.
+                tuples of integer arrays.
                 Example: [("user", "votes", "post", src_ids, dst_ids)]
 
         Returns:
@@ -89,18 +92,7 @@ class HeteroGraph:
             ...     edge_types=[("user", "votes", "post", src, dst)],
             ... )
         """
-        converted: list[tuple[str, str, str, npt.NDArray[np.uint32], npt.NDArray[np.uint32]]] = []
-        for src_type, rel, dst_type, src_arr, dst_arr in edge_types:
-            src_np = _to_uint32_ids(
-                src_arr, f"src ids of edge type ({src_type}, {rel}, {dst_type})"
-            )
-            dst_np = _to_uint32_ids(
-                dst_arr, f"dst ids of edge type ({src_type}, {rel}, {dst_type})"
-            )
-            converted.append((src_type, rel, dst_type, src_np, dst_np))
-
-        inner = HeteroCsrGraph.from_edge_arrays(node_types, converted)
-        return cls(inner)
+        return cls(HeteroCsrGraph.from_edge_arrays(node_types, edge_types))
 
     @classmethod
     def from_pyg(cls, data: Any) -> HeteroGraph:
@@ -149,10 +141,6 @@ class HeteroGraph:
                     f"Set data['{nt}'].num_nodes or provide data['{nt}'].x"
                 )
 
-        # Extract edge types. Keep the native int64 edge index here; range
-        # validation and the narrowing to uint32 happen once in
-        # ``from_edge_arrays`` so out-of-range or negative IDs raise rather
-        # than silently wrapping.
         edge_list: list[tuple[str, str, str, npt.NDArray[Any], npt.NDArray[Any]]] = []
         for et in data.edge_types:
             src_type, rel, dst_type = et

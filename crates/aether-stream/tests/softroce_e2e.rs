@@ -6,7 +6,7 @@
 //!   - `RdmaQp::create` + `connect` — RESET → INIT → RTR → RTS transitions
 //!   - `serve_control_plane_with_qp` / `connect_with_qp` — TCP advertisement + QP exchange
 //!   - `RdmaQp::post_reads` — chained RDMA READ batch
-//!   - `RdmaQp::poll_cq` — completion polling, byte-for-byte verification
+//!   - `RegisteredCq::poll` — completion polling, byte-for-byte verification
 //!   - Error path: dereg MR → post → error CQE drained → reregister → success
 //!
 //! Prerequisites: a loaded RDMA device (e.g. `rdma link add rxe0 type rxe netdev ens5`).
@@ -16,13 +16,19 @@
 #![cfg(all(target_os = "linux", feature = "rdma"))]
 
 use aether_stream::feature_table::FeatureTable;
-use aether_stream::rdma::context::RdmaContext;
+use aether_stream::rdma::context::{
+    FeatureMrKind, FeatureMrPolicy, RdmaContext, RegisteredCq, enumerate_devices,
+};
 use aether_stream::rdma::control::{
     RdmaAdvertisement, connect_with_qp, serve_control_plane_with_qp,
 };
 use aether_stream::rdma::event::CompletionChannel;
 use aether_stream::rdma::ffi::*;
-use aether_stream::rdma::qp::{DEFAULT_QP_ACCESS, DEFAULT_QP_CAP, RdmaQp, RdmaRead, RdmaWrite};
+use aether_stream::rdma::layout::{RowState, SlotGeometry};
+use aether_stream::rdma::qp::{
+    DEFAULT_QP_ACCESS, DEFAULT_QP_CAP, RESPONDER_QP_CAP, RdmaQp, RdmaRead, RdmaWrite,
+    required_cq_depth,
+};
 use aether_stream::rdma::srq::Srq;
 use std::net::TcpListener;
 use std::thread;
@@ -57,21 +63,15 @@ fn pick_free_port() -> u16 {
     port
 }
 
-/// Poll the CQ until at least one completion lands or deadline expires.
+/// Take one completion off `cq`, leaving any others for the next call.
 /// Uses `spin_loop` (PAUSE on x86, YIELD on aarch64) to match the production
 /// `RdmaFeatureClient::post_and_wait` hot path — `thread::yield_now` is ~1µs
 /// of pure overhead which would dominate any RDMA latency we're measuring.
-fn drain_one_completion(
-    qp: &RdmaQp,
-    ctx: &RdmaContext,
-    deadline: Duration,
-) -> Result<IbvWc, String> {
+fn drain_one_completion(cq: &RegisteredCq, deadline: Duration) -> Result<IbvWc, String> {
     let start = Instant::now();
-    let mut wcs = [IbvWc::default(); 32];
+    let mut wcs = [IbvWc::default(); 1];
     loop {
-        let n = qp
-            .poll_cq(ctx, &mut wcs)
-            .map_err(|e| format!("poll_cq: {e}"))?;
+        let n = cq.poll(&mut wcs).map_err(|e| format!("poll: {e}"))?;
         if n > 0 {
             return Ok(wcs[0]);
         }
@@ -104,10 +104,10 @@ fn t1_3_context_open_and_qp_handshake() {
     assert_ne!(server_ep.qpn, client_ep.qpn, "QPNs must differ");
 
     // Cross-connect.
-    server_qp
+    let _server_qp = server_qp
         .connect(&server_ctx, &client_ep)
         .expect("server connect");
-    client_qp
+    let _client_qp = client_qp
         .connect(&client_ctx, &server_ep)
         .expect("client connect");
     // If we got here both QPs reached RTS without ibv_modify_qp errors.
@@ -165,8 +165,8 @@ fn t1_4_rdma_read_feature_table_bytes_match() {
 
     let server_ep = server_qp.endpoint(&server_ctx);
     let client_ep = client_qp.endpoint(&client_ctx);
-    server_qp.connect(&server_ctx, &client_ep).unwrap();
-    client_qp.connect(&client_ctx, &server_ep).unwrap();
+    let _server_qp = server_qp.connect(&server_ctx, &client_ep).unwrap();
+    let client_qp = client_qp.connect(&client_ctx, &server_ep).unwrap();
 
     // Client buffer: one slot per node we'll read, back-to-back.
     let client_len = NODES_READ * schema.slot_size;
@@ -193,8 +193,7 @@ fn t1_4_rdma_read_feature_table_bytes_match() {
     client_qp.post_reads(&reads).expect("post_reads");
 
     // Wait for the single signaled completion (last WR).
-    let wc =
-        drain_one_completion(&client_qp, &client_ctx, Duration::from_secs(5)).expect("CQ drain");
+    let wc = drain_one_completion(client_qp.send_cq(), Duration::from_secs(5)).expect("CQ drain");
     assert_eq!(
         wc.status, IBV_WC_SUCCESS,
         "WC status must be SUCCESS, got {}",
@@ -206,28 +205,23 @@ fn t1_4_rdma_read_feature_table_bytes_match() {
         "wr_id must be the last WR id"
     );
 
-    // Byte-for-byte verification: parse each slot, assert head==tail==2 and
-    // features match what the server wrote.
+    // Byte-for-byte verification: each slot is the server's first write, and
+    // its features match what the server wrote.
+    let geometry = SlotGeometry::from_schema(&schema).expect("schema");
     for (i, expected_feats) in expected.iter().enumerate() {
         let slot = &client_buf[i * schema.slot_size..(i + 1) * schema.slot_size];
 
         let head = u64::from_le_bytes(slot[0..8].try_into().unwrap());
-        let tail = u64::from_le_bytes(
-            slot[schema.tail_offset_in_slot..schema.tail_offset_in_slot + 8]
-                .try_into()
-                .unwrap(),
-        );
-        assert_eq!(
-            head, tail,
-            "node {i}: torn read — head {head} != tail {tail}"
-        );
+        assert_eq!(geometry.classify(slot), RowState::Stable, "node {i}");
         assert_eq!(head, 2, "node {i}: head must be 2 after one write");
 
         let feat_bytes =
             &slot[schema.feature_offset_in_slot..schema.feature_offset_in_slot + FEATURE_DIM * 4];
         let got: Vec<f32> = feat_bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         assert_eq!(got, *expected_feats, "node {i}: features mismatch");
     }
@@ -343,10 +337,10 @@ fn t1_6_cq_error_recovery() {
 
     let server_qp = RdmaQp::create(&server_ctx, &DEFAULT_QP_CAP).unwrap();
     let client_qp = RdmaQp::create(&client_ctx, &DEFAULT_QP_CAP).unwrap();
-    server_qp
+    let server_qp = server_qp
         .connect(&server_ctx, &client_qp.endpoint(&client_ctx))
         .unwrap();
-    client_qp
+    let client_qp = client_qp
         .connect(&client_ctx, &server_qp.endpoint(&server_ctx))
         .unwrap();
 
@@ -378,7 +372,7 @@ fn t1_6_cq_error_recovery() {
     client_qp.post_reads(&bad_read).expect("post_reads (stale)");
 
     // Step 3: CQ must drain with a non-SUCCESS status (typically REM_ACCESS_ERR).
-    let wc = drain_one_completion(&client_qp, &client_ctx, Duration::from_secs(5))
+    let wc = drain_one_completion(client_qp.send_cq(), Duration::from_secs(5))
         .expect("CQ must drain even on failure");
     assert_ne!(
         wc.status, IBV_WC_SUCCESS,
@@ -390,7 +384,7 @@ fn t1_6_cq_error_recovery() {
     // observed and drained (no stale CQEs linger) by polling a few more times.
     let mut wcs = [IbvWc::default(); 32];
     for _ in 0..5 {
-        let n = client_qp.poll_cq(&client_ctx, &mut wcs).unwrap();
+        let n = client_qp.send_cq().poll(&mut wcs).unwrap();
         assert_eq!(n, 0, "no stale CQEs should linger after drain");
     }
 
@@ -409,10 +403,10 @@ fn t1_6_cq_error_recovery() {
 
     let server_qp2 = RdmaQp::create(&server_ctx, &DEFAULT_QP_CAP).unwrap();
     let client_qp2 = RdmaQp::create(&client_ctx, &DEFAULT_QP_CAP).unwrap();
-    server_qp2
+    let server_qp2 = server_qp2
         .connect(&server_ctx, &client_qp2.endpoint(&client_ctx))
         .unwrap();
-    client_qp2
+    let client_qp2 = client_qp2
         .connect(&client_ctx, &server_qp2.endpoint(&server_ctx))
         .unwrap();
 
@@ -426,8 +420,8 @@ fn t1_6_cq_error_recovery() {
     client_qp2
         .post_reads(&good_read)
         .expect("post_reads (fresh)");
-    let wc_ok = drain_one_completion(&client_qp2, &client_ctx, Duration::from_secs(5))
-        .expect("fresh CQ drain");
+    let wc_ok =
+        drain_one_completion(client_qp2.send_cq(), Duration::from_secs(5)).expect("fresh CQ drain");
     assert_eq!(
         wc_ok.status, IBV_WC_SUCCESS,
         "fresh READ must succeed after re-register"
@@ -435,17 +429,15 @@ fn t1_6_cq_error_recovery() {
 
     // Verify the read produced the right features.
     let head = u64::from_le_bytes(client_buf[0..8].try_into().unwrap());
-    let tail = u64::from_le_bytes(
-        client_buf[schema.tail_offset_in_slot..schema.tail_offset_in_slot + 8]
-            .try_into()
-            .unwrap(),
-    );
-    assert_eq!(head, tail);
+    let geometry = SlotGeometry::from_schema(&schema).expect("schema");
+    assert_eq!(geometry.classify(&client_buf), RowState::Stable);
     assert_eq!(head, 2);
     let got: Vec<f32> = client_buf
         [schema.feature_offset_in_slot..schema.feature_offset_in_slot + FEATURE_DIM * 4]
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect();
     assert_eq!(got, feats);
 
@@ -493,10 +485,10 @@ fn bench_rdma_read_latency() {
     let client_ctx = RdmaContext::open(1024, ROCE_V2_GID_INDEX).expect("client open");
     let server_qp = RdmaQp::create(&server_ctx, &DEFAULT_QP_CAP).unwrap();
     let client_qp = RdmaQp::create(&client_ctx, &DEFAULT_QP_CAP).unwrap();
-    server_qp
+    let server_qp = server_qp
         .connect(&server_ctx, &client_qp.endpoint(&client_ctx))
         .unwrap();
-    client_qp
+    let client_qp = client_qp
         .connect(&client_ctx, &server_qp.endpoint(&server_ctx))
         .unwrap();
 
@@ -534,13 +526,13 @@ fn bench_rdma_read_latency() {
         // Warm-up
         for _ in 0..16 {
             client_qp.post_reads(&reads).unwrap();
-            drain_one_completion(&client_qp, &client_ctx, Duration::from_secs(2)).unwrap();
+            drain_one_completion(client_qp.send_cq(), Duration::from_secs(2)).unwrap();
         }
 
         let start = Instant::now();
         for _ in 0..ITERS {
             client_qp.post_reads(&reads).unwrap();
-            drain_one_completion(&client_qp, &client_ctx, Duration::from_secs(2)).unwrap();
+            drain_one_completion(client_qp.send_cq(), Duration::from_secs(2)).unwrap();
         }
         let elapsed = start.elapsed();
 
@@ -609,10 +601,10 @@ fn atomic_fetch_add_and_compare_swap_loopback() {
     let server_qp = RdmaQp::create(&server_ctx, &DEFAULT_QP_CAP).expect("server qp");
     let client_qp = RdmaQp::create(&client_ctx, &DEFAULT_QP_CAP).expect("client qp");
     let atomic_access = DEFAULT_QP_ACCESS | IBV_ACCESS_REMOTE_ATOMIC as u32;
-    server_qp
+    let server_qp = server_qp
         .connect_with_access(&server_ctx, &client_qp.endpoint(&client_ctx), atomic_access)
         .unwrap();
-    client_qp
+    let client_qp = client_qp
         .connect(&client_ctx, &server_qp.endpoint(&server_ctx))
         .unwrap();
 
@@ -621,7 +613,7 @@ fn atomic_fetch_add_and_compare_swap_loopback() {
         client_qp
             .post_fetch_add(100 + i as u64, local, remote, *add)
             .expect("post_fetch_add");
-        let wc = drain_one_completion(&client_qp, &client_ctx, Duration::from_secs(2)).unwrap();
+        let wc = drain_one_completion(client_qp.send_cq(), Duration::from_secs(2)).unwrap();
         assert_eq!(wc.status, 0, "FETCH_ADD completion status");
         assert_eq!(wc.opcode, IBV_WC_FETCH_ADD, "completion opcode");
         assert_eq!(*landing, *expect_original, "returned original (op {i})");
@@ -632,7 +624,7 @@ fn atomic_fetch_add_and_compare_swap_loopback() {
     client_qp
         .post_compare_swap(200, local, remote, 12, 13)
         .expect("post_compare_swap");
-    let wc = drain_one_completion(&client_qp, &client_ctx, Duration::from_secs(2)).unwrap();
+    let wc = drain_one_completion(client_qp.send_cq(), Duration::from_secs(2)).unwrap();
     assert_eq!(wc.status, 0);
     assert_eq!(wc.opcode, IBV_WC_COMP_SWAP);
     assert_eq!(*landing, 12, "winning CAS returns the matched value");
@@ -642,7 +634,7 @@ fn atomic_fetch_add_and_compare_swap_loopback() {
     client_qp
         .post_compare_swap(201, local, remote, 12, 99)
         .expect("post_compare_swap (losing)");
-    let wc = drain_one_completion(&client_qp, &client_ctx, Duration::from_secs(2)).unwrap();
+    let wc = drain_one_completion(client_qp.send_cq(), Duration::from_secs(2)).unwrap();
     assert_eq!(wc.status, 0);
     assert_eq!(*landing, 13, "losing CAS returns the actual value");
     assert_eq!(*cursor, 13, "losing CAS must leave the target untouched");
@@ -692,10 +684,10 @@ fn write_with_imm_push_publication_loopback() {
     let server_qp = RdmaQp::create(&server_ctx, &recv_cap).expect("server qp");
     let client_qp = RdmaQp::create(&client_ctx, &DEFAULT_QP_CAP).expect("client qp");
     let write_access = DEFAULT_QP_ACCESS | IBV_ACCESS_REMOTE_WRITE as u32;
-    server_qp
+    let server_qp = server_qp
         .connect_with_access(&server_ctx, &client_qp.endpoint(&client_ctx), write_access)
         .unwrap();
-    client_qp
+    let client_qp = client_qp
         .connect(&client_ctx, &server_qp.endpoint(&server_ctx))
         .unwrap();
 
@@ -723,11 +715,11 @@ fn write_with_imm_push_publication_loopback() {
     client_qp.post_writes(&writes).expect("post_writes");
 
     // Sender side: one signaled completion for the chain.
-    let wc = drain_one_completion(&client_qp, &client_ctx, Duration::from_secs(2)).unwrap();
+    let wc = drain_one_completion(client_qp.send_cq(), Duration::from_secs(2)).unwrap();
     assert_eq!(wc.status, 0, "sender completion status");
 
     // Receiver side: the imm arrives on the recv CQ with the slot index.
-    let wc = drain_one_completion(&server_qp, &server_ctx, Duration::from_secs(2)).unwrap();
+    let wc = drain_one_completion(server_qp.recv_cq(), Duration::from_secs(2)).unwrap();
     assert_eq!(wc.status, 0, "receiver completion status");
     assert_eq!(wc.opcode, IBV_WC_RECV_RDMA_WITH_IMM, "receiver opcode");
     assert_eq!(wc.imm_data, 1, "immediate carries the published slot index");
@@ -743,6 +735,10 @@ fn write_with_imm_push_publication_loopback() {
 // ---------------------------------------------------------------------------
 // SRQ: one shared sentinel pool feeding two QPs
 // ---------------------------------------------------------------------------
+
+fn server_ctx_cq(ctx: &RdmaContext, depth: i32) -> RegisteredCq {
+    aether_stream::rdma::context::create_cq(ctx, depth).expect("cq")
+}
 
 #[test]
 fn srq_shared_sentinel_pool_across_qps() {
@@ -763,11 +759,17 @@ fn srq_shared_sentinel_pool_across_qps() {
     .expect("server reg_mr");
 
     let srq = Srq::create(&server_ctx, 32, 1).expect("srq create");
+    // A CQ the SRQ's own depth could overrun is refused up front.
+    let shallow = server_ctx_cq(&server_ctx, 16);
+    assert!(
+        RdmaQp::create_with_cqs_srq(&server_ctx, &RESPONDER_QP_CAP, &shallow, &shallow, &srq)
+            .is_err()
+    );
     srq.post_recv_sentinels(5000, 8).expect("srq sentinels");
 
     let server_qp_a = RdmaQp::create_with_cqs_srq(
         &server_ctx,
-        &DEFAULT_QP_CAP,
+        &RESPONDER_QP_CAP,
         server_ctx.cq(),
         server_ctx.cq(),
         &srq,
@@ -775,7 +777,7 @@ fn srq_shared_sentinel_pool_across_qps() {
     .expect("server qp a");
     let server_qp_b = RdmaQp::create_with_cqs_srq(
         &server_ctx,
-        &DEFAULT_QP_CAP,
+        &RESPONDER_QP_CAP,
         server_ctx.cq(),
         server_ctx.cq(),
         &srq,
@@ -799,24 +801,24 @@ fn srq_shared_sentinel_pool_across_qps() {
     let client_qp_b = RdmaQp::create(&client_ctx, &DEFAULT_QP_CAP).expect("client qp b");
 
     let write_access = DEFAULT_QP_ACCESS | IBV_ACCESS_REMOTE_WRITE as u32;
-    server_qp_a
+    let server_qp_a = server_qp_a
         .connect_with_access(
             &server_ctx,
             &client_qp_a.endpoint(&client_ctx),
             write_access,
         )
         .unwrap();
-    client_qp_a
+    let client_qp_a = client_qp_a
         .connect(&client_ctx, &server_qp_a.endpoint(&server_ctx))
         .unwrap();
-    server_qp_b
+    let server_qp_b = server_qp_b
         .connect_with_access(
             &server_ctx,
             &client_qp_b.endpoint(&client_ctx),
             write_access,
         )
         .unwrap();
-    client_qp_b
+    let client_qp_b = client_qp_b
         .connect(&client_ctx, &server_qp_b.endpoint(&server_ctx))
         .unwrap();
 
@@ -834,7 +836,7 @@ fn srq_shared_sentinel_pool_across_qps() {
             imm: Some(imm),
         };
         client_qp.post_writes(std::slice::from_ref(&write)).unwrap();
-        let wc = drain_one_completion(client_qp, &client_ctx, Duration::from_secs(2)).unwrap();
+        let wc = drain_one_completion(client_qp.send_cq(), Duration::from_secs(2)).unwrap();
         assert_eq!(wc.status, 0, "sender completion (slot {slot})");
     }
 
@@ -843,7 +845,7 @@ fn srq_shared_sentinel_pool_across_qps() {
     let mut imms = Vec::new();
     let mut wr_ids = Vec::new();
     for _ in 0..2 {
-        let wc = drain_one_completion(&server_qp_a, &server_ctx, Duration::from_secs(2)).unwrap();
+        let wc = drain_one_completion(server_qp_a.recv_cq(), Duration::from_secs(2)).unwrap();
         assert_eq!(wc.status, 0, "receiver completion");
         assert_eq!(wc.opcode, IBV_WC_RECV_RDMA_WITH_IMM);
         assert!(
@@ -889,8 +891,10 @@ fn cq_event_channel_wakeup() {
     .expect("server reg_mr");
 
     let client_ctx = RdmaContext::open(64, ROCE_V2_GID_INDEX).expect("client open");
-    let channel = CompletionChannel::create(&client_ctx).expect("channel");
-    let ev_cq = channel.create_cq(&client_ctx, 64).expect("event cq");
+    let mut channel = CompletionChannel::create(&client_ctx).expect("channel");
+    let ev_cq = channel
+        .create_cq(&client_ctx, required_cq_depth(&DEFAULT_QP_CAP))
+        .expect("event cq");
 
     let mut client_buf = vec![0u8; 4096];
     // SAFETY: `client_buf` outlives `client_mr`.
@@ -906,10 +910,10 @@ fn cq_event_channel_wakeup() {
     let server_qp = RdmaQp::create(&server_ctx, &DEFAULT_QP_CAP).expect("server qp");
     let client_qp =
         RdmaQp::create_with_cqs(&client_ctx, &DEFAULT_QP_CAP, &ev_cq, &ev_cq).expect("client qp");
-    server_qp
+    let server_qp = server_qp
         .connect(&server_ctx, &client_qp.endpoint(&client_ctx))
         .unwrap();
-    client_qp
+    let client_qp = client_qp
         .connect(&client_ctx, &server_qp.endpoint(&server_ctx))
         .unwrap();
 
@@ -940,8 +944,7 @@ fn cq_event_channel_wakeup() {
 
     // The completion is sitting in the event CQ.
     let mut wcs = [IbvWc::default(); 4];
-    // SAFETY: `ev_cq` is alive; `wcs` is a valid out-array.
-    let n = unsafe { RdmaQp::poll_cq_on(ev_cq.as_ptr(), &mut wcs) }.expect("poll");
+    let n = ev_cq.poll(&mut wcs).expect("poll");
     assert_eq!(n, 1, "exactly one completion");
     assert_eq!(wcs[0].status, 0);
     assert_eq!(&client_buf[..], &server_buf[..], "read payload verified");
@@ -955,73 +958,154 @@ fn cq_event_channel_wakeup() {
 }
 
 // ---------------------------------------------------------------------------
+// Feature MR policy
+// ---------------------------------------------------------------------------
+
+/// A table that fits the memlock budget is pinned even where the device
+/// offers ODP.
+#[test]
+fn auto_policy_pins_a_table_that_fits() {
+    skip_if_no_rdma!();
+    let ctx = RdmaContext::open(16, ROCE_V2_GID_INDEX).expect("open");
+    let table = FeatureTable::new(4, 4, vec![]).unwrap();
+    // SAFETY: `table` outlives the MR, and nothing is posted against it.
+    let mr = unsafe {
+        ctx.reg_feature_mr(
+            table.base_addr() as *mut u8,
+            table.total_size(),
+            IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ,
+            FeatureMrPolicy::Auto,
+        )
+    }
+    .expect("reg_feature_mr");
+    assert_eq!(mr.kind, FeatureMrKind::Pinned);
+}
+
+// ---------------------------------------------------------------------------
 // ODP: capability probe + on-demand registration
 // ---------------------------------------------------------------------------
 
+/// A device without usable ODP refuses every on-demand registration, naming
+/// the reason, rather than handing back an MR that reads wrong.
+fn on_demand_registration_is_refused(ctx: &RdmaContext, buf: &mut [u8]) {
+    let access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ;
+    let (addr, len) = (buf.as_mut_ptr(), buf.len());
+    // SAFETY: `buf` outlives each attempt, and nothing is posted against one.
+    let direct = unsafe { ctx.reg_mr(addr, len, access | IBV_ACCESS_ON_DEMAND) };
+    // SAFETY: as above.
+    let policy = unsafe { ctx.reg_feature_mr(addr, len, access, FeatureMrPolicy::Odp) };
+    // SAFETY: as above.
+    let implicit = unsafe { ctx.reg_mr_implicit_odp(access) };
+    for (what, refused) in [
+        ("reg_mr", direct.err()),
+        ("FeatureMrPolicy::Odp", policy.err()),
+        ("reg_mr_implicit_odp", implicit.err()),
+    ] {
+        let err = refused.unwrap_or_else(|| panic!("{what} accepted ODP"));
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported, "{what}: {err}");
+        assert!(
+            err.to_string().contains("does not support"),
+            "{what}: {err}"
+        );
+    }
+}
+
+/// On-demand READs, at source and destination offsets inside a page and
+/// lengths spanning several MTUs: a driver that loses the offset, or serves
+/// every packet from the start of its page, passes only aligned short ones.
+/// Where the device has no ODP — rxe among them, whatever it advertises — the
+/// refusal is what is tested.
 #[test]
 fn odp_caps_probe_and_on_demand_read() {
     skip_if_no_rdma!();
+    const PAGE: usize = 4096;
 
     let server_ctx = RdmaContext::open(64, ROCE_V2_GID_INDEX).expect("server open");
     let caps = server_ctx.odp_caps().expect("odp caps query");
+    let device = &enumerate_devices().expect("devices")[0].name;
     eprintln!(
-        "ODP: general_caps={:#x} rc_odp_caps={:#x} (supported={} implicit={} rc_read={})",
-        caps.general_caps,
-        caps.rc_odp_caps,
+        "ODP on {device}: supported={} implicit={} rc_read={}",
         caps.supported(),
         caps.implicit(),
         caps.rc_read()
     );
-    if !caps.supported() || !caps.rc_read() {
+    let mut server_buf = vec![0u8; 8 * PAGE];
+    if device.starts_with("rxe") {
+        assert!(
+            !caps.supported(),
+            "rxe's on-demand READs return wrong bytes"
+        );
+    }
+    if !caps.supported() {
+        on_demand_registration_is_refused(&server_ctx, &mut server_buf);
+        return;
+    }
+    if !caps.rc_read() {
         eprintln!("skipping: device lacks ODP RC READ support");
         return;
     }
 
-    // Register the source buffer on-demand — nothing pinned up front.
-    let mut server_buf: Vec<u8> = (0..4096u32).map(|i| (i % 247) as u8).collect();
-    // SAFETY: `server_buf` outlives `server_mr`.
-    let server_mr = unsafe {
-        server_ctx.reg_mr(
-            server_buf.as_mut_ptr(),
-            server_buf.len(),
-            IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_ON_DEMAND,
-        )
-    }
-    .expect("ODP reg_mr");
-
     let client_ctx = RdmaContext::open(64, ROCE_V2_GID_INDEX).expect("client open");
-    let mut client_buf = vec![0u8; 4096];
-    // SAFETY: `client_buf` outlives `client_mr`.
-    let client_mr = unsafe {
-        client_ctx.reg_mr(
-            client_buf.as_mut_ptr(),
-            client_buf.len(),
-            IBV_ACCESS_LOCAL_WRITE,
-        )
-    }
-    .expect("client reg_mr");
-
+    let mut client_buf = vec![0u8; 8 * PAGE];
     let server_qp = RdmaQp::create(&server_ctx, &DEFAULT_QP_CAP).expect("server qp");
     let client_qp = RdmaQp::create(&client_ctx, &DEFAULT_QP_CAP).expect("client qp");
-    server_qp
+    let server_qp = server_qp
         .connect(&server_ctx, &client_qp.endpoint(&client_ctx))
         .unwrap();
-    client_qp
+    let client_qp = client_qp
         .connect(&client_ctx, &server_qp.endpoint(&server_ctx))
         .unwrap();
 
-    // The READ faults the pages into the MR on first touch.
-    let reads = [RdmaRead {
-        local_addr: client_buf.as_ptr() as u64,
-        local_lkey: client_mr.lkey(),
-        remote_addr: server_buf.as_ptr() as u64,
-        remote_rkey: server_mr.rkey(),
-        length: 4096,
-    }];
-    client_qp.post_reads(&reads).expect("post_reads");
-    let wc = drain_one_completion(&client_qp, &client_ctx, Duration::from_secs(5)).unwrap();
-    assert_eq!(wc.status, 0, "ODP-backed READ completion");
-    assert_eq!(&client_buf[..], &server_buf[..], "bytes through ODP MR");
+    for (src, dst, len) in [
+        (0, 0, 64),
+        (512, 0, 64),
+        (4000, 0, 200),
+        (16, 0, 1024),
+        (0, 0, 4096),
+        (16, 0, 4096),
+        (64, 64, 4096),
+        (2048, 0, 4096),
+        (0, 16, 8192),
+        (48, 80, 3 * PAGE + 24),
+    ] {
+        // Every byte names its own position, so a misplaced one shows.
+        let from = server_buf.as_ptr().align_offset(PAGE) + src;
+        let to = client_buf.as_ptr().align_offset(PAGE) + dst;
+        for (i, b) in server_buf.iter_mut().enumerate() {
+            *b = (i.wrapping_sub(from) % 251) as u8;
+        }
+        client_buf.fill(0xEE);
+        // Nothing is pinned up front: each round faults its pages in anew.
+        // SAFETY: `server_buf` outlives the MR, dropped at the end of the round.
+        let server_mr = unsafe {
+            server_ctx.reg_mr(
+                server_buf[from..].as_mut_ptr(),
+                len,
+                IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_ON_DEMAND,
+            )
+        }
+        .expect("ODP reg_mr");
+        // SAFETY: as above, for `client_buf`; the READ is drained before the
+        // bytes are looked at.
+        let client_mr = unsafe {
+            client_ctx.reg_mr(client_buf[to..].as_mut_ptr(), len, IBV_ACCESS_LOCAL_WRITE)
+        }
+        .expect("client reg_mr");
+        client_qp
+            .post_reads(&[RdmaRead {
+                local_addr: client_buf[to..].as_ptr() as u64,
+                local_lkey: client_mr.lkey(),
+                remote_addr: server_buf[from..].as_ptr() as u64,
+                remote_rkey: server_mr.rkey(),
+                length: len as u32,
+            }])
+            .expect("post_reads");
+        let wc = drain_one_completion(client_qp.send_cq(), Duration::from_secs(5)).unwrap();
+        assert_eq!(wc.status, IBV_WC_SUCCESS, "src {src} dst {dst} len {len}");
+        let (got, want) = (&client_buf[to..to + len], &server_buf[from..from + len]);
+        let wrong = got.iter().zip(want).filter(|(g, w)| g != w).count();
+        assert_eq!(wrong, 0, "src {src} dst {dst} len {len}: bytes through ODP");
+    }
 
     // Implicit ODP where offered: whole-address-space registration.
     if caps.implicit() {
@@ -1032,9 +1116,190 @@ fn odp_caps_probe_and_on_demand_read() {
         }
         .expect("implicit ODP reg_mr");
         assert_ne!(implicit_mr.rkey(), 0);
-        drop(implicit_mr);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming READs and the row stamp
+// ---------------------------------------------------------------------------
+
+/// Two contexts in one process with a table on the server side, a connected
+/// QP pair, and a client buffer of `rows` slots.
+struct TableLoopback {
+    // Drop order: QPs, then MRs, then the memory they cover.
+    client_qp: RdmaQp,
+    _server_qp: RdmaQp,
+    client_mr: aether_stream::rdma::context::RegisteredMr,
+    server_mr: aether_stream::rdma::context::RegisteredMr,
+    rows: Vec<u8>,
+    geometry: SlotGeometry,
+    table: std::sync::Arc<FeatureTable>,
+}
+
+impl TableLoopback {
+    fn new(nodes: usize, dim: usize, rows: usize, cap: IbvQpCap) -> Self {
+        let table = std::sync::Arc::new(FeatureTable::new(nodes, dim, vec![]).expect("table"));
+        let geometry = SlotGeometry::from_schema(&table.schema()).expect("schema");
+        let server_ctx = RdmaContext::open(16, ROCE_V2_GID_INDEX).expect("server open");
+        let client_ctx = RdmaContext::open(16, ROCE_V2_GID_INDEX).expect("client open");
+        // SAFETY: the loopback holds the table past the MR (field order).
+        let server_mr = unsafe {
+            server_ctx.reg_mr(
+                table.base_addr() as *mut u8,
+                table.total_size(),
+                IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ,
+            )
+        }
+        .expect("server mr");
+        let mut buf = vec![0u8; rows * geometry.stride()];
+        // SAFETY: as above; every READ is drained before the bytes are read.
+        let client_mr =
+            unsafe { client_ctx.reg_mr(buf.as_mut_ptr(), buf.len(), IBV_ACCESS_LOCAL_WRITE) }
+                .expect("client mr");
+        let server_qp = RdmaQp::create(&server_ctx, &RESPONDER_QP_CAP).expect("server qp");
+        let client_qp = RdmaQp::create(&client_ctx, &cap).expect("client qp");
+        let server_ep = server_qp.endpoint(&server_ctx);
+        Self {
+            _server_qp: server_qp
+                .connect(&server_ctx, &client_qp.endpoint(&client_ctx))
+                .expect("server connect"),
+            client_qp: client_qp
+                .connect(&client_ctx, &server_ep)
+                .expect("client connect"),
+            client_mr,
+            server_mr,
+            rows: buf,
+            geometry,
+            table,
+        }
     }
 
-    drop(client_mr);
-    drop(server_mr);
+    /// READ each node's slot, row `i` into slot `i`.
+    fn read(&mut self, nodes: impl Iterator<Item = usize>) -> std::io::Result<()> {
+        let stride = self.geometry.stride();
+        let reads: Vec<RdmaRead> = nodes
+            .enumerate()
+            .map(|(i, node)| RdmaRead {
+                local_addr: self.rows.as_ptr() as u64 + (i * stride) as u64,
+                local_lkey: self.client_mr.lkey(),
+                remote_addr: self.table.base_addr() + (node * stride) as u64,
+                remote_rkey: self.server_mr.rkey(),
+                length: self.geometry.live_len(),
+            })
+            .collect();
+        self.client_qp.read_all(&reads, |_| {
+            std::hint::spin_loop();
+            Ok(())
+        })
+    }
+
+    fn slot(&self, row: usize) -> &[u8] {
+        &self.rows[row * self.geometry.stride()..][..self.geometry.stride()]
+    }
+
+    fn lanes(&self, row: usize) -> Vec<f32> {
+        self.slot(row)[self.geometry.feature_offset()..][..self.geometry.feature_dim() * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()
+    }
+}
+
+/// A batch many times the send queue, at depths below, at and above one
+/// doorbell's worth, arrives whole and in place.
+#[test]
+fn read_all_streams_batches_deeper_than_the_queue() {
+    skip_if_no_rdma!();
+    const NODES: usize = 3000;
+    for depth in [1u32, 7, 256, 600] {
+        let cap = IbvQpCap {
+            max_send_wr: depth,
+            ..DEFAULT_QP_CAP
+        };
+        let mut lb = TableLoopback::new(NODES, 6, NODES, cap);
+        for n in 0..NODES {
+            lb.table.write_node(n, &[n as f32; 6]);
+        }
+        for take in [NODES, 257, 1, 0] {
+            lb.rows.fill(0);
+            lb.read((0..NODES).rev().take(take)).expect("read_all");
+            for (row, node) in (0..NODES).rev().take(take).enumerate() {
+                assert_eq!(lb.geometry.classify(lb.slot(row)), RowState::Stable);
+                assert_eq!(lb.lanes(row), [node as f32; 6], "depth {depth} row {row}");
+            }
+        }
+        assert!(!lb.client_qp.is_stopped());
+    }
+}
+
+/// A READ the peer refuses stops the QP before the error comes back, and the
+/// QP refuses further work.
+#[test]
+fn read_all_stops_the_qp_on_failure() {
+    skip_if_no_rdma!();
+    let mut lb = TableLoopback::new(700, 4, 700, DEFAULT_QP_CAP);
+    let past_the_end = 1 << 30;
+    let nodes = (0..699).chain([past_the_end]);
+    lb.read(nodes).expect_err("a READ outside the MR");
+    assert!(lb.client_qp.is_stopped());
+    let err = lb.read(0..1).expect_err("stopped");
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe, "{err}");
+}
+
+/// Rows read under a writer that never rests are either refused or whole:
+/// lane `i` of every write is `base + i`, so a mix of two writes shows.
+#[test]
+fn stamped_rows_are_whole_under_a_live_writer() {
+    skip_if_no_rdma!();
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const NODES: usize = 8;
+    const DIM: usize = 768;
+    let mut lb = TableLoopback::new(NODES, DIM, NODES, DEFAULT_QP_CAP);
+    let row = |generation: usize| -> Vec<f32> {
+        // Every other write restores an earlier one's values.
+        let base = [100.0, 5000.0, 100.0, 9000.0][generation % 4];
+        (0..DIM).map(|i| base + i as f32).collect()
+    };
+    for n in 0..NODES {
+        lb.table.write_node(n, &row(0));
+    }
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (table, stop) = (lb.table.clone(), stop.clone());
+        thread::spawn(move || {
+            let mut generation = 1;
+            while !stop.load(Ordering::Relaxed) {
+                for n in 0..NODES {
+                    table.write_node(n, &row(generation));
+                }
+                generation += 1;
+            }
+        })
+    };
+    let (mut whole, mut refused) = (0, 0);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(3) {
+        lb.read(0..NODES).expect("read_all");
+        for r in 0..NODES {
+            match lb.geometry.classify(lb.slot(r)) {
+                RowState::Stable => {
+                    let lanes = lb.lanes(r);
+                    let base = lanes[0];
+                    assert!(
+                        lanes.iter().enumerate().all(|(i, &v)| v == base + i as f32),
+                        "accepted a torn row starting {base}"
+                    );
+                    whole += 1;
+                }
+                RowState::Contended => refused += 1,
+                RowState::Unwritten => panic!("every row was written"),
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+    eprintln!("live writer: {whole} rows accepted, {refused} refused");
+    assert!(whole > 0, "no row ever accepted");
 }

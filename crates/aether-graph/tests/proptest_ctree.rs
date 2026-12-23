@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use aether_graph::{Arena, ArenaWriter, CTree, Chunk, DynamicGraph, InsertResult};
+use aether_graph::{CTreeSet, Chunk, DynamicGraph, InsertError};
 use proptest::prelude::*;
 use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
@@ -19,17 +19,6 @@ fn is_sorted_strict(s: &[u32]) -> bool {
 
 fn is_sorted_nonstrict(s: &[u32]) -> bool {
     s.windows(2).all(|w| w[0] <= w[1])
-}
-
-/// Insert through the write handle. Returns the updated tree (unchanged
-/// on Duplicate or ArenaFull).
-fn ctree_insert(tree: CTree, aw: &mut ArenaWriter<'_>, val: u32) -> (CTree, InsertResult) {
-    let result = tree.insert(aw, val);
-    let new_tree = match result {
-        InsertResult::Inserted(t) => t,
-        _ => tree,
-    };
-    (new_tree, result)
 }
 
 /// Proptest strategy: a sorted, deduplicated Vec<u32> with length in [0, max_len].
@@ -126,170 +115,60 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(500))]
 
     #[test]
-    fn insert_any_order_same_result(vals in prop::collection::hash_set(0..10_000u32, 1..50)) {
-        let arena1 = Arena::new(1 << 20);
-        // SAFETY: sole write handle for this arena; the test body is single-threaded.
-        let mut aw1 = unsafe { arena1.writer() };
-        let arena2 = Arena::new(1 << 20);
-        // SAFETY: sole write handle for this arena; the test body is single-threaded.
-        let mut aw2 = unsafe { arena2.writer() };
-
+    fn insert_order_does_not_matter(vals in prop::collection::hash_set(any::<u32>(), 1..50)) {
         let order1: Vec<u32> = vals.iter().copied().collect();
-        let mut order2 = order1.clone();
-        order2.reverse();
-
-        let mut tree1 = CTree::empty();
+        let mut sets = [CTreeSet::new(1 << 20), CTreeSet::new(1 << 20)];
         for &v in &order1 {
-            let (t, _) = ctree_insert(tree1, &mut aw1, v);
-            tree1 = t;
+            sets[0].insert(v).unwrap();
         }
-
-        let mut tree2 = CTree::empty();
-        for &v in &order2 {
-            let (t, _) = ctree_insert(tree2, &mut aw2, v);
-            tree2 = t;
+        for &v in order1.iter().rev() {
+            sets[1].insert(v).unwrap();
         }
-
-        let mut buf1 = Vec::new();
-        let mut buf2 = Vec::new();
-        tree1.collect_into(&arena1, &mut buf1);
-        tree2.collect_into(&arena2, &mut buf2);
-
-        prop_assert_eq!(&buf1, &buf2,
-            "different insertion orders produced different neighbor sets");
+        prop_assert_eq!(sets[0].to_vec(), sets[1].to_vec());
     }
 
     #[test]
-    fn insert_then_contains_all(vals in prop::collection::hash_set(0..10_000u32, 0..100)) {
-        let arena = Arena::new(2 << 20);
-        // SAFETY: sole write handle for this arena; the test body is single-threaded.
-        let mut aw = unsafe { arena.writer() };
-        let mut tree = CTree::empty();
-        let vals_vec: Vec<u32> = vals.into_iter().collect();
-
-        for &v in &vals_vec {
-            let (t, _) = ctree_insert(tree, &mut aw, v);
-            tree = t;
-        }
-
-        for &v in &vals_vec {
-            prop_assert!(tree.contains(&arena, v),
-                "value {} not found after insert", v);
-        }
-    }
-
-    #[test]
-    fn insert_never_loses_elements(vals in prop::collection::vec(0..5_000u32, 0..200)) {
-        let arena = Arena::new(4 << 20);
-        // SAFETY: sole write handle for this arena; the test body is single-threaded.
-        let mut aw = unsafe { arena.writer() };
-        let mut tree = CTree::empty();
-        let mut unique = BTreeSet::new();
-
+    fn single_inserts_match_a_btree_set(vals in prop::collection::vec(0..5_000u32, 0..600)) {
+        let mut set = CTreeSet::new(4 << 20);
+        let mut model = BTreeSet::new();
         for &v in &vals {
-            let (t, result) = ctree_insert(tree, &mut aw, v);
-            tree = t;
-            if unique.insert(v) {
-                prop_assert!(matches!(result, InsertResult::Inserted(_)),
-                    "insert of new value {} returned {:?}", v, result);
-            } else {
-                prop_assert!(matches!(result, InsertResult::Duplicate),
-                    "insert of duplicate {} returned {:?}", v, result);
-            }
+            prop_assert_eq!(set.insert(v).unwrap(), model.insert(v), "insert {}", v);
         }
-
-        let got = tree.count(&arena);
-        let want = unique.len();
-        prop_assert_eq!(got, want,
-            "count mismatch: tree={}, expected={}", got, want);
+        prop_assert_eq!(set.len(), model.len());
+        prop_assert!(set.to_vec().iter().eq(model.iter()));
+        for v in 0..5_000 {
+            prop_assert_eq!(set.contains(v), model.contains(&v), "contains {}", v);
+        }
     }
 
+    /// In an arena too small for the input, every refused batch leaves the
+    /// set as it was, and refusals never use up space.
     #[test]
-    fn collect_is_sorted(vals in prop::collection::vec(0..10_000u32, 0..200)) {
-        let arena = Arena::new(4 << 20);
-        // SAFETY: sole write handle for this arena; the test body is single-threaded.
-        let mut aw = unsafe { arena.writer() };
-        let mut tree = CTree::empty();
-
-        for &v in &vals {
-            let (t, _) = ctree_insert(tree, &mut aw, v);
-            tree = t;
-        }
-
-        let mut buf = Vec::new();
-        tree.collect_into(&arena, &mut buf);
-        prop_assert!(is_sorted_strict(&buf),
-            "collected elements not strictly sorted: first unsorted pair at {:?}",
-            buf.windows(2).find(|w| w[0] >= w[1]));
-    }
-
-    #[test]
-    fn functional_persistence(
-        phase1 in prop::collection::hash_set(0..10_000u32, 1..30),
-        phase2 in prop::collection::hash_set(10_000..20_000u32, 1..30),
+    fn batches_in_a_tight_arena_match_a_btree_set(
+        batches in prop::collection::vec(
+            prop::collection::btree_set(0..4_000u32, 1..80), 1..60),
+        kib in 1..24usize,
     ) {
-        let arena = Arena::new(2 << 20);
-        // SAFETY: sole write handle for this arena; the test body is single-threaded.
-        let mut aw = unsafe { arena.writer() };
-
-        let mut tree1 = CTree::empty();
-        for &v in &phase1 {
-            let (t, _) = ctree_insert(tree1, &mut aw, v);
-            tree1 = t;
+        let mut set = CTreeSet::new(kib << 10);
+        let mut model = BTreeSet::new();
+        for batch in &batches {
+            let vals: Vec<u32> = batch.iter().copied().collect();
+            let new = batch.difference(&model).count();
+            match set.extend_sorted(&vals) {
+                Ok(added) => {
+                    prop_assert_eq!(added, new);
+                    model.extend(batch);
+                }
+                Err(e) => {
+                    prop_assert_eq!(e, InsertError::ArenaFull);
+                    // Refused again, for the same reason, with nothing lost.
+                    let before = set.recycle_stats();
+                    prop_assert!(set.extend_sorted(&vals).is_err());
+                    prop_assert_eq!(set.recycle_stats(), before);
+                }
+            }
+            prop_assert!(set.to_vec().iter().eq(model.iter()));
         }
-
-        let mut snap1 = Vec::new();
-        tree1.collect_into(&arena, &mut snap1);
-
-        let mut tree2 = tree1;
-        for &v in &phase2 {
-            let (t, _) = ctree_insert(tree2, &mut aw, v);
-            tree2 = t;
-        }
-
-        let mut snap1_after = Vec::new();
-        tree1.collect_into(&arena, &mut snap1_after);
-        prop_assert_eq!(&snap1, &snap1_after,
-            "tree1 was mutated after inserting into tree2");
-
-        let mut snap2 = Vec::new();
-        tree2.collect_into(&arena, &mut snap2);
-        let snap2_set: BTreeSet<u32> = snap2.into_iter().collect();
-        for &v in &phase1 {
-            prop_assert!(snap2_set.contains(&v),
-                "tree2 missing phase1 value {}", v);
-        }
-        for &v in &phase2 {
-            prop_assert!(snap2_set.contains(&v),
-                "tree2 missing phase2 value {}", v);
-        }
-    }
-
-    #[test]
-    fn stress_insert_1000(vals in prop::collection::vec(0..100_000u32, 1000..=1000)) {
-        let arena = Arena::new(8 << 20);
-        // SAFETY: sole write handle for this arena; the test body is single-threaded.
-        let mut aw = unsafe { arena.writer() };
-        let mut tree = CTree::empty();
-        let mut unique = BTreeSet::new();
-
-        for &v in &vals {
-            unique.insert(v);
-            let (t, _) = ctree_insert(tree, &mut aw, v);
-            tree = t;
-        }
-
-        prop_assert_eq!(tree.count(&arena), unique.len());
-
-        for &v in &unique {
-            prop_assert!(tree.contains(&arena, v),
-                "missing value {}", v);
-        }
-
-        let mut buf = Vec::new();
-        tree.collect_into(&arena, &mut buf);
-        prop_assert!(is_sorted_strict(&buf));
-        prop_assert_eq!(buf.len(), unique.len());
     }
 }
 

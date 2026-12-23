@@ -28,8 +28,8 @@
 
 use aether_stream::feature_table::FeatureTable;
 use aether_stream::ingest::{IngestConfig, ingest_loop};
-use aether_stream::umem::Umem;
-use aether_stream::xdp::socket::XdpSocket;
+use aether_stream::umem::{FrameBatch, Umem};
+use aether_stream::xdp::{BindMode, XdpSocket};
 use aya::Ebpf;
 use aya::maps::XskMap;
 use aya::programs::{Xdp, XdpMode};
@@ -41,7 +41,6 @@ use std::time::{Duration, Instant};
 
 const VETH_TX: &str = "veth-tx";
 const VETH_RX: &str = "veth-rx";
-const XDP_COPY: u16 = 1 << 1;
 
 const NUM_PACKETS: usize = 100;
 const FEATURE_DIM: usize = 16;
@@ -195,27 +194,16 @@ fn udp_packets_flow_through_xdp_into_feature_table() {
             .expect("program is not an XDP program");
         program.load().expect("BPF .load()");
         // SKB mode — veth doesn't support DRV mode.
-        if let Err(e) = program.attach(VETH_RX, XdpMode::Skb) {
+        if let Err(e) = program.attach(rx_ifindex, XdpMode::Skb) {
             eprintln!("skipping: XDP attach to {VETH_RX} failed: {e} (needs CAP_NET_ADMIN)");
             return;
         }
     }
 
     // ── UMEM + AF_XDP socket ─────────────────────────────────────────────────
-    let umem = Arc::new(Umem::new(256, 4096, vec![]).expect("UMEM alloc"));
-    // SAFETY: umem points to a valid mlock'd region of total_size bytes.
-    let mut socket = unsafe {
-        XdpSocket::create(
-            umem.base_addr() as *mut u8,
-            umem.total_size(),
-            umem.frame_size(),
-            64,
-            rx_ifindex,
-            0,
-            XDP_COPY,
-        )
-    }
-    .expect("XdpSocket::create — bind should now succeed thanks to the attached XDP program");
+    let umem = Arc::new(Umem::new(256, vec![]).expect("UMEM alloc"));
+    let mut socket = XdpSocket::create(umem, 64, rx_ifindex, 0, BindMode::Copy)
+        .expect("XdpSocket::create — bind should now succeed thanks to the attached XDP program");
 
     // Insert the socket fd into xsks_map[0] so the XDP program redirects to it.
     {
@@ -229,23 +217,16 @@ fn udp_packets_flow_through_xdp_into_feature_table() {
 
     // ── ingest loop ──────────────────────────────────────────────────────────
     let table = Arc::new(FeatureTable::new(NUM_PACKETS, FEATURE_DIM, vec![]).expect("table alloc"));
-    let (tx, rx_chan) = bounded::<Vec<aether_stream::ingest::InboundFrame>>(NUM_PACKETS * 2);
+    let (tx, rx_chan) = bounded::<FrameBatch>(NUM_PACKETS * 2);
     let stop = Arc::new(AtomicBool::new(false));
 
-    let umem_for_ingest = Arc::clone(&umem);
     let tx_for_ingest = tx.clone();
     let stop_for_ingest = Arc::clone(&stop);
     let ingest = std::thread::spawn(move || {
         let config = IngestConfig::default();
         // Returns once `stop` is raised after the test body, even with the
         // queue idle.
-        ingest_loop(
-            &mut socket,
-            &umem_for_ingest,
-            &tx_for_ingest,
-            &config,
-            &stop_for_ingest,
-        );
+        ingest_loop(&mut socket, &tx_for_ingest, &config, &stop_for_ingest);
     });
     // Let the ingest thread run its initial FILL-ring pass before frames
     // start arriving; anything redirected before that is silently dropped.
@@ -285,15 +266,16 @@ fn udp_packets_flow_through_xdp_into_feature_table() {
     while received < NUM_PACKETS && Instant::now() < deadline {
         match rx_chan.recv_timeout(Duration::from_millis(200)) {
             Ok(batch) => {
-                for frame in &batch {
-                    if let Some((node, feats)) = parse_payload(frame.data, frame.len) {
+                for packet in batch.packets() {
+                    if let Some((node, feats)) = parse_payload(packet.as_ptr(), packet.len() as u32)
+                    {
                         if (node as usize) < NUM_PACKETS {
                             table_for_reader.write_node(node as usize, &feats);
                             received += 1;
                             eprintln!(
                                 "[{:>7.3}s] frame node={node} len={} ({received}/{NUM_PACKETS})",
                                 start.elapsed().as_secs_f64(),
-                                frame.len
+                                packet.len()
                             );
                         }
                     } else {
@@ -301,12 +283,10 @@ fn udp_packets_flow_through_xdp_into_feature_table() {
                         eprintln!(
                             "[{:>7.3}s] parse failure len={} (total {parse_failures})",
                             start.elapsed().as_secs_f64(),
-                            frame.len
+                            packet.len()
                         );
                     }
                 }
-                let indices: Vec<usize> = batch.iter().map(|f| f.umem_idx).collect();
-                umem.release_frames(&indices);
             }
             Err(_) => continue,
         }

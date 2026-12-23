@@ -14,6 +14,7 @@
 
 use anyhow::{Context, Result};
 use std::fs::File;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::os::unix::fs::FileExt;
 
 /// Data type for stored features.
@@ -34,9 +35,13 @@ pub enum FeatureDtype {
 impl FeatureDtype {
     /// Bytes per element.
     pub const fn element_size(self) -> usize {
+        self.element_width().get()
+    }
+
+    const fn element_width(self) -> NonZeroUsize {
         match self {
-            Self::F32 => 4,
-            Self::F16 | Self::BF16 => 2,
+            Self::F32 => const { NonZeroUsize::new(4).unwrap() },
+            Self::F16 | Self::BF16 => const { NonZeroUsize::new(2).unwrap() },
         }
     }
 
@@ -125,17 +130,51 @@ pub const MAX_FEATURE_DIM: u64 = 100_000;
 #[derive(Debug, Clone, Copy)]
 pub struct FeatureHeader {
     pub num_nodes: usize,
-    pub feature_dim: usize,
+    pub feature_dim: NonZeroUsize,
     /// Byte offset into the file where the feature payload starts.
     pub features_start_offset: u64,
     /// `feature_dim * dtype.element_size()` -- bytes per node's feature row.
-    /// Only used by Linux-gated O_DIRECT alignment checks today, but validated
-    /// for overflow on every load.
     pub feature_size: usize,
     /// `num_nodes * feature_size` -- bytes of payload, known to fit the file.
     pub payload_bytes: usize,
     /// Element data type (F32, F16 or BF16).
     pub dtype: FeatureDtype,
+}
+
+impl FeatureHeader {
+    /// [`feature_size`](Self::feature_size), known not to be zero.
+    pub(crate) fn row_bytes(&self) -> NonZeroUsize {
+        self.feature_dim.saturating_mul(self.dtype.element_width())
+    }
+
+    /// End of the payload in the file.
+    pub(crate) fn payload_end(&self) -> usize {
+        // Fits: the parser bounded it by the file's length.
+        self.features_start_offset as usize + self.payload_bytes
+    }
+}
+
+/// Payload offset of newly written files: a multiple of the smallest
+/// O_DIRECT alignment, with byte 32 of the padding holding the dtype tag.
+pub(crate) const PAYLOAD_OFFSET: usize = 512;
+
+/// Everything before the payload of a new file.
+///
+/// Fails for a shape [`parse_feature_header_bytes`] would refuse, so what is
+/// written can be read back.
+pub(crate) fn encode_feature_header(
+    num_nodes: usize,
+    feature_dim: usize,
+    dtype: FeatureDtype,
+) -> Result<[u8; PAYLOAD_OFFSET]> {
+    let mut bytes = [0u8; PAYLOAD_OFFSET];
+    bytes[0..8].copy_from_slice(FEATURE_MAGIC);
+    bytes[8..16].copy_from_slice(&(num_nodes as u64).to_le_bytes());
+    bytes[16..24].copy_from_slice(&(feature_dim as u64).to_le_bytes());
+    bytes[24..32].copy_from_slice(&(PAYLOAD_OFFSET as u64).to_le_bytes());
+    bytes[HEADER_SIZE as usize] = dtype as u8;
+    parse_feature_header_bytes(&bytes[..HEADER_PREFIX_LEN], u64::MAX)?;
+    Ok(bytes)
 }
 
 /// Bytes of file prefix [`parse_feature_header_bytes`] reads: the fixed
@@ -182,6 +221,7 @@ pub(crate) fn parse_feature_header_bytes(prefix: &[u8], file_size: u64) -> Resul
         feature_dim_u64 <= MAX_FEATURE_DIM,
         "feature_dim {feature_dim_u64} exceeds maximum {MAX_FEATURE_DIM}"
     );
+    let feature_dim = NonZeroU64::new(feature_dim_u64).context("feature_dim must be at least 1")?;
 
     let features_start_offset = u64::from_le_bytes(prefix[24..32].try_into()?);
     // The dtype tag lives at byte 32, so the payload must start past it.
@@ -227,7 +267,7 @@ pub(crate) fn parse_feature_header_bytes(prefix: &[u8], file_size: u64) -> Resul
 
     let num_nodes = usize::try_from(num_nodes_u64).context("num_nodes does not fit in usize")?;
     let feature_dim =
-        usize::try_from(feature_dim_u64).context("feature_dim does not fit in usize")?;
+        NonZeroUsize::try_from(feature_dim).context("feature_dim does not fit in usize")?;
     let feature_size =
         usize::try_from(feature_size_u64).context("feature_size does not fit in usize")?;
     let payload_bytes =
@@ -261,11 +301,30 @@ mod tests {
     fn parses_a_well_formed_prefix() {
         let h = parse_feature_header_bytes(&header(10, 4, 512, 1), 512 + 10 * 4 * 2).unwrap();
         assert_eq!(h.num_nodes, 10);
-        assert_eq!(h.feature_dim, 4);
+        assert_eq!(h.feature_dim.get(), 4);
+        assert_eq!(h.row_bytes().get(), h.feature_size);
         assert_eq!(h.dtype, FeatureDtype::F16);
         assert_eq!(h.feature_size, 8);
         assert_eq!(h.payload_bytes, 80);
         assert_eq!(h.features_start_offset, 512);
+    }
+
+    /// The writer accepts exactly the shapes the reader does.
+    #[test]
+    fn encoded_headers_parse_back() {
+        for dtype in [FeatureDtype::F32, FeatureDtype::F16, FeatureDtype::BF16] {
+            let bytes = encode_feature_header(7, 3, dtype).unwrap();
+            let h = parse_feature_header_bytes(&bytes, 1 << 20).unwrap();
+            assert_eq!((h.num_nodes, h.feature_dim.get(), h.dtype), (7, 3, dtype));
+            assert_eq!(h.payload_end(), PAYLOAD_OFFSET + 7 * h.feature_size);
+        }
+        for (nodes, dim) in [
+            (1, 0),
+            (1, MAX_FEATURE_DIM as usize + 1),
+            (MAX_FEATURE_NODES as usize + 1, 1),
+        ] {
+            assert!(encode_feature_header(nodes, dim, FeatureDtype::F32).is_err());
+        }
     }
 
     #[test]
@@ -279,6 +338,7 @@ mod tests {
             (header(10, 4, 512, 0), ok - 1, "truncated"),
             (header(10, 4, 4096, 0), ok, "for file size"),
             (header(u64::MAX, 4, 512, 0), ok, "exceeds maximum"),
+            (header(10, 0, 512, 0), ok, "at least 1"),
         ] {
             let err = parse_feature_header_bytes(&bytes, size as u64).unwrap_err();
             assert!(err.to_string().contains(needle), "{needle}: got {err}");

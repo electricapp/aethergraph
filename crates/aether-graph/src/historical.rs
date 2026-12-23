@@ -6,8 +6,11 @@
 
 use crate::embedding_cache::EmbeddingCache;
 use crate::graph::DynamicGraph;
+use crate::snapshot::Snapshot;
 
-/// A batch prepared for incremental training.
+/// A batch prepared for incremental training. `Default` is an empty one, to
+/// fill with [`HistoricalSampler::prepare_batch_into`].
+#[derive(Debug, Default)]
 pub struct HistoricalBatch {
     /// Nodes that need fresh embedding computation (dirty or never computed).
     pub recompute_nodes: Vec<u32>,
@@ -15,12 +18,18 @@ pub struct HistoricalBatch {
     pub cached_nodes: Vec<u32>,
     /// Cached embeddings for `cached_nodes` (flattened: len = cached_nodes.len() * dim).
     pub cached_embeddings: Vec<f32>,
+    /// Cache generation the batch was prepared at.
+    generation: u32,
 }
 
 /// Incremental training state for one GNN layer.
 ///
 /// Wraps an `EmbeddingCache` and provides the batch interface:
 /// which nodes need recomputation vs cached lookup.
+///
+/// Per epoch: [`advance_epoch`](Self::advance_epoch), then for each batch
+/// prepare, compute, commit. Batches may still be in flight when the next
+/// epoch begins.
 pub struct HistoricalSampler {
     /// Embedding cache for this layer.
     cache: EmbeddingCache,
@@ -51,12 +60,11 @@ impl HistoricalSampler {
     /// Invalidation state lives in the cache, populated by `advance_epoch`;
     /// the graph itself is not consulted, so callers should ensure
     /// `advance_epoch` has been invoked at least once for accurate results.
+    ///
+    /// # Panics
+    /// Panics if a node is not below `num_nodes`.
     pub fn prepare_batch(&self, nodes: &[u32]) -> HistoricalBatch {
-        let mut batch = HistoricalBatch {
-            recompute_nodes: Vec::new(),
-            cached_nodes: Vec::new(),
-            cached_embeddings: Vec::new(),
-        };
+        let mut batch = HistoricalBatch::default();
         self.prepare_batch_into(nodes, &mut batch);
         batch
     }
@@ -67,17 +75,22 @@ impl HistoricalSampler {
     /// (tens of MB per batch at realistic sizes) whose malloc and
     /// first-touch faulting alone are milliseconds of pure overhead.
     pub fn prepare_batch_into(&self, nodes: &[u32], batch: &mut HistoricalBatch) {
-        let dim = self.cache.dim();
+        let num_nodes = self.cache.num_nodes();
+        batch.generation = self.cache.generation();
         batch.recompute_nodes.clear();
         batch.cached_nodes.clear();
         batch.cached_embeddings.clear();
         batch.recompute_nodes.reserve(nodes.len());
         batch.cached_nodes.reserve(nodes.len());
-        batch.cached_embeddings.reserve(nodes.len() * dim);
+        batch
+            .cached_embeddings
+            .reserve(nodes.len() * self.cache.dim());
 
         for &node in nodes {
-            // One hash probe per node: the classify-then-fetch pair paid
-            // two on the hottest per-node loop of the training path.
+            assert!(
+                (node as usize) < num_nodes,
+                "node {node} out of range (num_nodes {num_nodes})"
+            );
             match self.cache.get_if_computed(node) {
                 Some(row) => {
                     batch.cached_nodes.push(node);
@@ -91,40 +104,55 @@ impl HistoricalSampler {
     /// Write computed embeddings back to cache.
     ///
     /// `embeddings` is flattened: `batch.recompute_nodes.len() * dim` floats,
-    /// in the same order as `batch.recompute_nodes`.
+    /// in the same order as `batch.recompute_nodes`. A node that received
+    /// edges after the batch was prepared keeps needing recomputation: what
+    /// the batch computed for it is already out of date.
+    ///
+    /// # Panics
+    /// Panics, writing nothing, if `embeddings` has any other length.
     pub fn commit_batch(&mut self, batch: &HistoricalBatch, embeddings: &[f32]) {
         let dim = self.cache.dim();
-        debug_assert_eq!(embeddings.len(), batch.recompute_nodes.len() * dim);
-
-        for (i, &node) in batch.recompute_nodes.iter().enumerate() {
-            let start = i * dim;
-            self.cache.update(node, &embeddings[start..start + dim]);
+        assert_eq!(
+            embeddings.len(),
+            batch.recompute_nodes.len() * dim,
+            "one {dim}-dimensional embedding per recomputed node"
+        );
+        for (&node, row) in batch
+            .recompute_nodes
+            .iter()
+            .zip(embeddings.chunks_exact(dim))
+        {
+            self.cache.update_from(node, row, batch.generation);
         }
     }
 
-    /// Drain dirty set from graph and advance cache generation.
+    /// Drain the graph's dirty set, invalidate those nodes and advance the
+    /// cache generation. Returns the snapshot to compute this epoch's
+    /// embeddings on: it holds every edge behind the drained marks, which
+    /// one acquired earlier may not.
     ///
     /// Call once per epoch — and only for a **single-sampler** setup.
-    /// `DynamicGraph::drain_dirty` destructively clears the graph's
-    /// bitmap, so with one sampler per GNN layer (the normal
-    /// GNNAutoScale arrangement) the first layer to call this would
-    /// steal every dirty bit and leave the other layers serving stale
+    /// Draining clears the graph's bitmap, so with one sampler per GNN layer
+    /// (the normal GNNAutoScale arrangement) the first layer to call this
+    /// would steal every dirty bit and leave the other layers serving stale
     /// embeddings. Multi-layer training must drain once and fan the
     /// list out via [`advance_epoch_with`](Self::advance_epoch_with):
     ///
-    /// ```ignore
-    /// let dirty = graph.drain_dirty();
+    /// ```
+    /// # use aether_graph::{DynamicGraph, HistoricalSampler};
+    /// # let graph = DynamicGraph::new(8, 1 << 20);
+    /// # let mut samplers = vec![HistoricalSampler::new(8, 4)];
+    /// let (dirty, snapshot) = graph.drain_dirty_and_acquire();
     /// for layer in &mut samplers {
     ///     layer.advance_epoch_with(&dirty);
     /// }
+    /// // sample and compute this epoch on `snapshot`
+    /// # drop(snapshot);
     /// ```
-    ///
-    /// Each drained node's cache entry is invalidated, so it requires
-    /// recomputation — in this epoch or any later one — before its
-    /// cached embedding is served again.
-    pub fn advance_epoch(&mut self, graph: &DynamicGraph) {
-        let dirty = graph.drain_dirty();
+    pub fn advance_epoch<'g>(&mut self, graph: &'g DynamicGraph) -> Snapshot<&'g DynamicGraph> {
+        let (dirty, snapshot) = graph.drain_dirty_and_acquire();
         self.advance_epoch_with(&dirty);
+        snapshot
     }
 
     /// Advance using an externally drained dirty list. Non-destructive:
@@ -132,13 +160,12 @@ impl HistoricalSampler {
     /// correct pattern for multi-layer training (see
     /// [`advance_epoch`](Self::advance_epoch)).
     pub fn advance_epoch_with(&mut self, dirty: &[u32]) {
-        // Invalidate rather than remember: a dirty node not recomputed
-        // this epoch must still recompute in every later epoch until a
-        // commit refreshes it.
+        // The generation moves first, so batches prepared before this point
+        // count as older than the changes.
+        self.cache.advance_epoch();
         for &node in dirty {
             self.cache.invalidate(node);
         }
-        self.cache.advance_epoch();
     }
 
     /// Access the underlying embedding cache.
@@ -178,7 +205,7 @@ mod tests {
 
         let mut sampler = HistoricalSampler::new(100, 4);
 
-        sampler.advance_epoch(&g);
+        let _ = sampler.advance_epoch(&g);
         let batch = sampler.prepare_batch(&[0, 1]);
         assert_eq!(batch.cached_nodes.len(), 0, "first batch: nothing cached");
         let fake_embeddings: Vec<f32> = (0..batch.recompute_nodes.len() * 4)
@@ -186,7 +213,7 @@ mod tests {
             .collect();
         sampler.commit_batch(&batch, &fake_embeddings);
 
-        sampler.advance_epoch(&g);
+        let _ = sampler.advance_epoch(&g);
 
         let batch2 = sampler.prepare_batch(&[0, 1]);
         assert!(!batch2.cached_nodes.is_empty(), "should have cached nodes");
@@ -236,7 +263,7 @@ mod tests {
         fill_graph(&g, &[(0, 1)]);
 
         let mut sampler = HistoricalSampler::new(100, 4);
-        sampler.advance_epoch(&g);
+        let _ = sampler.advance_epoch(&g);
         let batch = sampler.prepare_batch(&[0]);
         let emb = vec![1.0; batch.recompute_nodes.len() * 4];
         sampler.commit_batch(&batch, &emb);
@@ -244,8 +271,8 @@ mod tests {
         // Node 0 receives a new edge, then sits out an entire epoch (no
         // batch samples it) before another epoch begins.
         fill_graph(&g, &[(0, 5)]);
-        sampler.advance_epoch(&g);
-        sampler.advance_epoch(&g);
+        let _ = sampler.advance_epoch(&g);
+        let _ = sampler.advance_epoch(&g);
 
         let batch2 = sampler.prepare_batch(&[0]);
         assert!(
@@ -265,12 +292,55 @@ mod tests {
         sampler.commit_batch(&batch, &fake_emb);
 
         fill_graph(&g, &[(0, 5)]);
-        sampler.advance_epoch(&g);
+        let _ = sampler.advance_epoch(&g);
 
         let batch2 = sampler.prepare_batch(&[0, 1]);
         assert!(
             batch2.recompute_nodes.contains(&0),
             "dirty node should be recomputed"
         );
+    }
+
+    #[test]
+    fn a_batch_in_flight_across_an_epoch_cannot_hide_a_change() {
+        let mut layer = HistoricalSampler::new(16, 4);
+        let batch = layer.prepare_batch(&[3, 4]);
+        layer.advance_epoch_with(&[3]);
+        layer.commit_batch(&batch, &[1.0; 8]);
+        let next = layer.prepare_batch(&[3, 4]);
+        assert_eq!(next.recompute_nodes, [3], "node 3 changed after prepare");
+        assert_eq!(next.cached_nodes, [4]);
+    }
+
+    #[test]
+    fn marks_and_the_edges_behind_them_come_out_together() {
+        const N: u32 = 100_000;
+        let g = DynamicGraph::new(N as usize, 64 << 20);
+        let mut layer = HistoricalSampler::new(N as usize, 1);
+        let mut w = g.writer_or_panic();
+        w.insert_edge(7, 8).unwrap();
+        // Enough marks to fold the guard's buffer several times over.
+        for i in 0..20_000 {
+            w.insert_edge(1000 + i, 50_000 + i).unwrap();
+        }
+        // The epoch turns while the guard is open: its edges are not in the
+        // snapshot, so its marks must not be drained yet.
+        assert_eq!(layer.advance_epoch(&g).degree(7), 0);
+        assert_eq!(g.dirty_count(), 0);
+        let batch = layer.prepare_batch(&[7]);
+        layer.commit_batch(&batch, &[0.0]);
+
+        w.commit().unwrap();
+        assert_eq!(layer.advance_epoch(&g).degree(7), 1);
+        let batch = layer.prepare_batch(&[7]);
+        assert_eq!(batch.recompute_nodes, [7]);
+    }
+
+    #[test]
+    #[should_panic(expected = "one 4-dimensional embedding per recomputed node")]
+    fn commit_checks_the_embedding_count() {
+        let mut layer = HistoricalSampler::new(16, 4);
+        let batch = layer.prepare_batch(&[1, 2]);
+        layer.commit_batch(&batch, &[1.0; 7]);
     }
 }

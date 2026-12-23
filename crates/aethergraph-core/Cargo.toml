@@ -53,17 +53,25 @@ rustc-hash.workspace = true
 crc32fast.workspace = true
 ahash.workspace = true
 tracing.workspace = true
-crossbeam-channel.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 ndarray.workspace = true
 half.workspace = true
 libc = "0.2"
-parquet = { version = "60", optional = true, default-features = false, features = ["arrow"] }
+# Every codec writers choose from; Snappy is the usual default.
+parquet = { version = "60", optional = true, default-features = false, features = [
+    "arrow",
+    "snap",
+    "zstd",
+    "lz4",
+    "brotli",
+    "flate2-zlib-rs",
+] }
 arrow-array = { version = "60", optional = true }
 arrow-schema = { version = "60", optional = true }
 zstd = { version = "0.14", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+crossbeam-channel.workspace = true
 tokio-uring = "0.5"
 io-uring = "0.7"
 

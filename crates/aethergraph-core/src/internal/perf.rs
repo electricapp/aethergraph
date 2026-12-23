@@ -49,10 +49,9 @@ const ATTR_DISABLED: u64 = 1 << 0;
 const ATTR_EXCLUDE_KERNEL: u64 = 1 << 5;
 const ATTR_EXCLUDE_HV: u64 = 1 << 6;
 
-// ioctl request numbers for enable/disable/reset (_IO('$', n)).
+// ioctl request numbers for enable/disable (_IO('$', n)).
 const PERF_EVENT_IOC_ENABLE: libc::c_ulong = 0x2400;
 const PERF_EVENT_IOC_DISABLE: libc::c_ulong = 0x2401;
-const PERF_EVENT_IOC_RESET: libc::c_ulong = 0x2403;
 
 /// `struct perf_event_attr`, trimmed to the head fields we set (the kernel
 /// zero-fills the tail). `size` tells the kernel the real struct size so
@@ -165,7 +164,14 @@ pub struct CounterReadings {
 /// will faithfully report that the caller did almost nothing, which reads
 /// like a fast path and is not one.
 pub struct CounterSet {
-    fds: Vec<(Counter, OwnedFd)>,
+    counters: Vec<OpenCounter>,
+}
+
+struct OpenCounter {
+    kind: Counter,
+    fd: OwnedFd,
+    /// Where the current window began. `None` if it could not be read.
+    begin: Option<Sample>,
 }
 
 impl CounterSet {
@@ -184,21 +190,25 @@ impl CounterSet {
 
     /// Try to open each of `counters`; silently drop any the host refuses.
     pub fn open(counters: &[Counter]) -> Self {
-        let mut fds = Vec::new();
-        for &c in counters {
-            if let Some(fd) = open_counter(c) {
-                fds.push((c, fd));
-            }
-        }
-        Self { fds }
+        let counters = counters
+            .iter()
+            .filter_map(|&kind| {
+                Some(OpenCounter {
+                    kind,
+                    fd: open_counter(kind)?,
+                    begin: Some(Sample::default()),
+                })
+            })
+            .collect();
+        Self { counters }
     }
 
     /// Number of counters actually opened.
     pub fn active(&self) -> usize {
-        self.fds.len()
+        self.counters.len()
     }
 
-    /// Reset, enable, run `f`, disable, and read every counter. The
+    /// Enable, run `f`, disable, and read every counter. The
     /// readings bracket exactly `f`'s work (plus a fixed few syscalls of
     /// enable/disable overhead, identical across calls).
     pub fn measure<R>(&mut self, f: impl FnOnce() -> R) -> (R, CounterReadings) {
@@ -207,39 +217,36 @@ impl CounterSet {
         (out, self.stop())
     }
 
-    /// Zero every counter and begin counting.
+    /// Begin a measurement window on every counter.
     ///
     /// Paired with [`Self::stop`] for callers that can't wrap their work
     /// in a closure — a Python `with` block, or a region spanning an
     /// `await`. [`Self::measure`] is the safer choice where it fits, since
     /// it cannot leave counters running.
     ///
-    /// Takes `&mut self` although nothing on the Rust side is mutated: the
-    /// counters live in the kernel, and a second `start` on a set already
-    /// counting resets it, silently discarding the first region's counts.
-    /// An exclusive borrow makes two overlapping measurement windows on one
-    /// set impossible to write rather than a race to notice.
+    /// A second `start` on a set already counting begins a new window,
+    /// discarding the first one's counts.
     pub fn start(&mut self) {
-        for (_, fd) in &self.fds {
-            ioctl(fd.as_raw_fd(), PERF_EVENT_IOC_RESET);
-            ioctl(fd.as_raw_fd(), PERF_EVENT_IOC_ENABLE);
+        for c in &mut self.counters {
+            // The kernel can zero a count but never the scheduling times that
+            // scale it, so a window is the difference of two samples.
+            c.begin = Sample::read(c.fd.as_raw_fd());
+            ioctl(c.fd.as_raw_fd(), PERF_EVENT_IOC_ENABLE);
         }
     }
 
-    /// Stop counting and read every counter.
-    ///
-    /// Reading without a preceding [`Self::start`] yields whatever the
-    /// counters hold — zero for a freshly opened set.
+    /// Stop counting and read every counter over the window since
+    /// [`Self::start`].
     pub fn stop(&mut self) -> CounterReadings {
         let mut readings = CounterReadings::default();
-        for (c, fd) in &self.fds {
-            ioctl(fd.as_raw_fd(), PERF_EVENT_IOC_DISABLE);
-            let read = read_counter(fd.as_raw_fd());
-            if let Some((_, true)) = read {
-                readings.multiplexed = true;
-            }
-            let value = read.map(|(v, _)| v);
-            match c {
+        for c in &self.counters {
+            ioctl(c.fd.as_raw_fd(), PERF_EVENT_IOC_DISABLE);
+            let window = Sample::read(c.fd.as_raw_fd())
+                .zip(c.begin)
+                .and_then(|(end, begin)| end.since(begin));
+            readings.multiplexed |= window.is_some_and(|(_, scaled)| scaled);
+            let value = window.map(|(count, _)| count);
+            match c.kind {
                 Counter::Cycles => readings.cycles = value,
                 Counter::Instructions => readings.instructions = value,
                 Counter::LlcMisses => readings.llc_misses = value,
@@ -341,45 +348,55 @@ fn open_counter(counter: Counter) -> Option<OwnedFd> {
     Some(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
-/// One counter's value, scaled for PMU multiplexing.
-///
-/// Returns `None` when the read fails or the event never got scheduled at
-/// all (`time_running == 0`), which is not the same as a genuine zero.
-/// `scaled` reports whether the event shared the PMU, meaning the value is
-/// an extrapolation rather than an exact count.
-fn read_counter(fd: RawFd) -> Option<(u64, bool)> {
-    // Layout for read_format = TOTAL_TIME_ENABLED | TOTAL_TIME_RUNNING:
-    // { u64 value; u64 time_enabled; u64 time_running; }
-    let mut buf = [0u8; 24];
-    // SAFETY: reading 24 bytes into a local buffer from a perf event fd
-    // opened with both time fields in its read format.
-    let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-    if n != buf.len() as isize {
-        return None;
+/// One read of a counter: its count, and how long the event has been enabled
+/// and actually on the PMU. All three only ever grow.
+#[derive(Clone, Copy, Default)]
+struct Sample {
+    count: u64,
+    enabled: u64,
+    running: u64,
+}
+
+impl Sample {
+    fn read(fd: RawFd) -> Option<Self> {
+        // Layout for read_format = TOTAL_TIME_ENABLED | TOTAL_TIME_RUNNING:
+        // { u64 value; u64 time_enabled; u64 time_running; }
+        let mut buf = [0u64; 3];
+        // SAFETY: `buf` is 24 writable bytes, the size of a read from a perf
+        // event fd opened with both time fields in its read format.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), size_of_val(&buf)) };
+        let [count, enabled, running] = buf;
+        (n == size_of_val(&buf) as isize).then_some(Self {
+            count,
+            enabled,
+            running,
+        })
     }
-    let field = |i: usize| {
-        let mut b = [0u8; 8];
-        b.copy_from_slice(&buf[i * 8..(i + 1) * 8]);
-        u64::from_ne_bytes(b)
-    };
-    let (value, enabled, running) = (field(0), field(1), field(2));
-    if running == 0 {
-        // Enabled but never scheduled — reporting 0 would read as "this
-        // never happened" rather than "this was not measured".
-        return None;
+
+    /// The count from `begin` to `self`, and whether it was extrapolated
+    /// because the event shared the PMU.
+    ///
+    /// `None` when the event was never scheduled in between, which is not
+    /// the same as a genuine zero.
+    fn since(self, begin: Self) -> Option<(u64, bool)> {
+        let count = self.count.saturating_sub(begin.count);
+        let enabled = self.enabled.saturating_sub(begin.enabled);
+        let running = self.running.saturating_sub(begin.running);
+        if running == 0 {
+            return None;
+        }
+        if running >= enabled {
+            return Some((count, false));
+        }
+        // In u128 so a long measurement cannot overflow the product.
+        let scaled = u128::from(count) * u128::from(enabled) / u128::from(running);
+        Some((u64::try_from(scaled).unwrap_or(u64::MAX), true))
     }
-    if running >= enabled {
-        return Some((value, false));
-    }
-    // Extrapolate to the full window: value * enabled / running, in u128 so
-    // a long measurement cannot overflow the intermediate product.
-    let scaled = (value as u128 * enabled as u128 / running as u128).min(u64::MAX as u128) as u64;
-    Some((scaled, true))
 }
 
 fn ioctl(fd: RawFd, request: libc::c_ulong) {
     // SAFETY: `fd` is an open perf event fd; the request is a no-argument
-    // enable/disable/reset control code.
+    // enable/disable control code.
     unsafe {
         libc::ioctl(fd, request, 0);
     }
@@ -439,6 +456,41 @@ mod tests {
         assert!(exact.merge(scaled).multiplexed);
         assert!(scaled.merge(exact).multiplexed);
         assert!(!exact.merge(exact).multiplexed);
+    }
+
+    /// Each window is scaled by its own time on the PMU, whatever earlier
+    /// windows on the same counter went through.
+    #[test]
+    fn windows_scale_independently() {
+        let at = |count, enabled, running| Sample {
+            count,
+            enabled,
+            running,
+        };
+        let opened = Sample::default();
+        let first = at(500, 100, 50);
+        assert_eq!(first.since(opened), Some((1000, true)), "half the window");
+        let second = at(1500, 110, 60);
+        assert_eq!(second.since(first), Some((1000, false)), "all of it");
+        let third = at(1500, 120, 60);
+        assert_eq!(third.since(second), None, "never scheduled");
+        let fourth = at(1500, 130, 70);
+        assert_eq!(fourth.since(third), Some((0, false)), "a real zero");
+    }
+
+    /// Reusing a set starts from zero every time.
+    #[test]
+    fn a_reused_set_reports_only_the_latest_window() {
+        let mut set = CounterSet::open(&[Counter::TaskClockNs]);
+        if set.active() == 0 {
+            eprintln!("perf_event_open unavailable (paranoid setting?); skipping");
+            return;
+        }
+        let spin = |n: u64| (0..n).fold(0u64, |a, i| std::hint::black_box(a ^ i));
+        let (_, long) = set.measure(|| spin(20_000_000));
+        let (_, short) = set.measure(|| spin(1_000));
+        let (long, short) = (long.task_clock_ns.unwrap(), short.task_clock_ns.unwrap());
+        assert!(short < long / 2, "short window {short} ns after {long} ns");
     }
 
     #[test]

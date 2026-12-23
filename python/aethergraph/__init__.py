@@ -20,12 +20,20 @@ Example:
 """
 
 from aethergraph._core import (
+    HAS_PERF_COUNTERS,
+    HAS_SHARED_STORE,
     ArrowConversionError,
+    AsyncFeatureStore,
     CacheError,
+    FeatureCache,
+    FeatureCacheConfig,
+    FeatureData,
+    FeatureStore,
     GraphLoadError,
     GraphSnapshot,
     MetricsSnapshot,
     SamplingError,
+    SamplingTelemetry,
     __version__,
     save_features,
 )
@@ -42,8 +50,13 @@ from aethergraph.sampler import (
 
 __all__ = [
     "ArrowConversionError",
+    "AsyncFeatureStore",
     "CacheError",
     "DynamicGraph",
+    "FeatureCache",
+    "FeatureCacheConfig",
+    "FeatureData",
+    "FeatureStore",
     "Graph",
     "GraphLoadError",
     "GraphSnapshot",
@@ -55,6 +68,17 @@ __all__ = [
     "Sampler",
     "SamplingConfig",
     "SamplingError",
+    "SamplingTelemetry",
     "__version__",
     "save_features",
 ]
+
+# Linux-only classes, exported where the build has them.
+if HAS_SHARED_STORE:
+    from aethergraph._core import SharedFeatureStore as SharedFeatureStore
+
+    __all__ += ["SharedFeatureStore"]
+if HAS_PERF_COUNTERS:
+    from aethergraph._core import PerfCounters as PerfCounters
+
+    __all__ += ["PerfCounters"]

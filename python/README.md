@@ -33,17 +33,18 @@ from aethergraph import Graph
 from aethergraph.pytorch import NeighborLoader
 
 graph = Graph.load("graph.bin")
-graph.load_features("features.bin")
 
 loader = NeighborLoader(
     graph,
     num_neighbors=[25, 10],
     batch_size=1024,
+    feature_path="features.bin",
 )
 
 for data in loader:
     out = model(data.x, data.edge_index)
-    loss = F.cross_entropy(out, data.y)
+    seeds = data.seed_index
+    loss = F.cross_entropy(out[seeds], labels[data.n_id[seeds]])
 ```
 
 ## Ray Distributed Training
@@ -73,7 +74,7 @@ dataset = create_sampling_dataset(
     batch_size=1024,
 )
 
-for batch in dataset.iter_batches(batch_format="pyarrow"):
+for batch in dataset.iter_batches(batch_size=1):
     data = collate_to_pyg(batch)
     out = model(data.x, data.edge_index)
 ```
@@ -92,7 +93,7 @@ def train_fn():
     model = DDP(MyGNN())
     dataset = create_sampling_dataset("graph.bin", [25, 10])
 
-    for batch in dataset.iter_batches(batch_format="pyarrow"):
+    for batch in dataset.iter_batches(batch_size=1):
         data = collate_to_pyg(batch)
         loss = model(data.x, data.edge_index)
         loss.backward()  # DDP syncs gradients here
@@ -120,8 +121,10 @@ Options:
 - `-i, --input`: Input edge list file (TSV/CSV, auto-detected)
 - `-o, --output`: Output binary graph file
 - `-n, --num-nodes`: Number of nodes in the graph
-- `-d, --delimiter`: Delimiter (auto-detect if not set)
+- `-d, --delimiter`: `tab`, `comma`, `space` or a single character (auto-detect
+  if not set)
 - `--skip-lines`: Skip first N lines (for headers)
+- `--compressed`: Write the succinct-coded format instead of flat arrays
 - `-v, --verbose`: Verbose output (-v, -vv for more detail)
 - `-q, --quiet`: Suppress non-error output
 

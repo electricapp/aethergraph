@@ -5,12 +5,12 @@
 //!   - Query EFA device caps (confirms `RDMA_READ` is supported)
 //!   - Create an SRD QP via `efadv_create_qp_ex`
 //!   - Drive the builder-API RDMA READ post through the C shim
-//!   - Drain one extended completion at a time through the C shim
+//!   - Drain extended completions in bulk through the C shim
 //!
 //! Links against `libibverbs` and `libefa` (the EFA provider).
 //!
-//! Struct sizes + offsets verified against rdma-core / efa-installer on
-//! Ubuntu 24.04 arm64, kernel 6.17, libefa 1.4.61 (c7g.16xlarge, 2026-04-14).
+//! The build checks every layout and constant here against the installed
+//! headers (`csrc/abi_assert.c`, `build.rs`).
 
 #![allow(non_camel_case_types)]
 
@@ -40,7 +40,7 @@ pub struct IbvAh {
 }
 
 // ---------------------------------------------------------------------------
-// Extended QP init attributes (136 bytes total, verified).
+// Extended QP init attributes.
 // ---------------------------------------------------------------------------
 
 /// `struct ibv_qp_init_attr_ex` — full layout required because the driver
@@ -69,7 +69,12 @@ pub struct IbvQpInitAttrEx {
     pub send_ops_flags: u64,
 }
 
-const _: [(); 136] = [(); std::mem::size_of::<IbvQpInitAttrEx>()];
+#[rustfmt::skip]
+pin_layout!(
+    IbvQpInitAttrEx, 136,
+    send_cq = 8, recv_cq = 16, cap = 32, qp_type = 52, comp_mask = 60, pd = 64,
+    send_ops_flags = 128,
+);
 
 impl IbvQpInitAttrEx {
     /// Zeroed-out instance — safe because every field is POD (`*mut T` pointers
@@ -96,7 +101,7 @@ pub struct IbvCqInitAttrEx {
     pub parent_domain: *mut libc::c_void,
 }
 
-const _: [(); 56] = [(); std::mem::size_of::<IbvCqInitAttrEx>()];
+pin_layout!(IbvCqInitAttrEx, 56, cqe = 0, wc_flags = 32);
 
 impl IbvCqInitAttrEx {
     #[inline]
@@ -121,7 +126,7 @@ pub struct EfadvQpInitAttr {
     pub reserved: u8,
 }
 
-const _: [(); 16] = [(); std::mem::size_of::<EfadvQpInitAttr>()];
+pin_layout!(EfadvQpInitAttr, 16, driver_qp_type = 8);
 
 /// `struct efadv_device_attr` — 32 bytes. `max_rdma_size` is the largest
 /// payload a single RDMA READ can carry on SRD (EFA caps it below RC's
@@ -140,7 +145,7 @@ pub struct EfadvDeviceAttr {
     pub max_rdma_size: u32,
 }
 
-const _: [(); 32] = [(); std::mem::size_of::<EfadvDeviceAttr>()];
+pin_layout!(EfadvDeviceAttr, 32, max_sq_wr = 8, device_caps = 24);
 
 /// `struct efadv_ah_attr` — 16 bytes. `ahn` (Address Handle Number) is the
 /// 16-bit identifier the peer must include in its post to address us.
@@ -152,7 +157,7 @@ pub struct EfadvAhAttr {
     pub reserved: [u8; 6],
 }
 
-const _: [(); 16] = [(); std::mem::size_of::<EfadvAhAttr>()];
+pin_layout!(EfadvAhAttr, 16, ahn = 8);
 
 /// Snapshot of one CQE produced by the C shim, so Rust never touches the
 /// extended-CQ start/end_poll state directly.
@@ -165,6 +170,9 @@ pub struct AetherCqeSnapshot {
     pub byte_len: u32,
     pub vendor_err: u32,
 }
+
+#[rustfmt::skip]
+pin_layout!(AetherCqeSnapshot, 24, status = 0, opcode = 4, wr_id = 8, byte_len = 16, vendor_err = 20);
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -232,32 +240,11 @@ unsafe extern "C" {
     pub fn aether_ibv_cq_ex_to_cq(cqx: *mut IbvCqEx) -> *mut IbvCq;
     pub fn aether_ibv_qp_to_qp_ex(qp: *mut IbvQp) -> *mut IbvQpEx;
 
-    /// One-shot RDMA READ on an SRD QP: wraps the
-    /// `wr_start`/`wr_rdma_read`/`wr_set_ud_addr`/`wr_set_sge`/`wr_complete`
-    /// sequence so Rust doesn't need to chase the builder's function
-    /// pointers itself. Returns 0 on success, errno-style non-zero on failure.
-    pub fn aether_ibv_post_rdma_read_srd(
-        qpx: *mut IbvQpEx,
-        wr_id: u64,
-        wr_flags: u32,
-        remote_rkey: u32,
-        remote_addr: u64,
-        ah: *mut IbvAh,
-        remote_qpn: u32,
-        remote_qkey: u32,
-        local_lkey: u32,
-        local_addr: u64,
-        length: u32,
-    ) -> i32;
-
-    /// Post N RDMA READs in one FFI call, each in its own builder-API
-    /// transaction (SRD rejects more than one per `wr_start`). All reads
-    /// share the same AH + (remote_qpn, remote_qkey, remote_rkey,
-    /// local_lkey); per-read offset + length come from `reads`; WR `i`
-    /// carries `wr_id = base_wr_id + i`. Every WR is signaled, so each one
-    /// posted yields one CQE. Returns 0, or the errno of the first WR the
-    /// provider refused; `*posted` receives how many were accepted before
-    /// it either way, and those must be drained.
+    /// Post N RDMA READs as one builder transaction (one doorbell). All reads
+    /// share the AH, `remote_qpn`, `remote_qkey`, `remote_rkey` and
+    /// `local_lkey`; WR `i` carries `wr_id = base_wr_id + i` and is signaled,
+    /// so each yields one CQE. Returns 0, or the errno of a refused
+    /// transaction, which left none of the N in flight.
     pub fn aether_ibv_post_rdma_reads_srd_batch(
         qpx: *mut IbvQpEx,
         ah: *mut IbvAh,
@@ -268,14 +255,7 @@ unsafe extern "C" {
         base_wr_id: u64,
         reads: *const AetherSrdRead,
         n: u32,
-        posted: *mut u32,
     ) -> i32;
-
-    /// Drain at most one CQE into the snapshot. Returns:
-    ///   0 on success (out populated)
-    ///   ENOENT (2) when CQ is empty
-    ///   other errno on hard error.
-    pub fn aether_ibv_poll_cq_ex_one(cqx: *mut IbvCqEx, out: *mut AetherCqeSnapshot) -> i32;
 
     /// Drain up to `max_out` CQEs into the array in a single FFI call.
     /// Returns the number drained (0 if CQ was empty), or a negative errno
@@ -300,7 +280,13 @@ pub struct AetherSrdRead {
     pub _pad: u32,
 }
 
-const _: [(); 24] = [(); std::mem::size_of::<AetherSrdRead>()];
+pin_layout!(
+    AetherSrdRead,
+    24,
+    remote_addr = 0,
+    local_addr = 8,
+    length = 16
+);
 
 // Keep aether_mem's IbvMr reachable for SRD memory registration.
 pub use super::ffi::{IbvAhAttr, IbvGid, IbvQpAttr};

@@ -1,155 +1,91 @@
 //! Cross-process feature store over a sealed `memfd`.
 //!
-//! Training with N worker processes on one host normally means N copies of
-//! the feature matrix — N times the RAM, N times the load time. This is
-//! one copy: the owner publishes the payload into a sealed shared region
+//! The owner copies a feature file into a sealed shared region
 //! ([`internal::shm`](crate::internal::shm)) and serves the memfd over a
 //! Unix socket; every attached worker maps *the same physical pages*
 //! read-only. Attaching is a mmap, not a read, so a worker joins a
 //! multi-gigabyte store in microseconds.
 //!
-//! The seals are what make it safe to hand out: with `F_SEAL_SHRINK |
-//! F_SEAL_GROW` no holder can resize the object out from under a peer's
-//! mapping, and with `F_SEAL_WRITE`, added once the payload is copied in,
-//! no holder — owner included — can change a byte any peer reads. Workers
-//! refuse a descriptor that lacks it.
+//! Processes that [`FeatureStore::load`] one file already share its
+//! page-cache pages. What a sealed copy adds is that memory pressure cannot
+//! drop the pages the way it drops file pages, and that nothing can change
+//! them: with `F_SEAL_SHRINK | F_SEAL_GROW` no holder can resize the object
+//! under a peer's mapping, and with `F_SEAL_WRITE`, added once the file is
+//! copied in, no holder — owner included — can change a byte any peer
+//! reads. Workers refuse a descriptor that lacks it.
 //!
-//! The region carries the payload only; geometry (node count, dimension,
-//! dtype) travels with the fd in the handshake, so an attached worker
-//! parses it once at the socket edge and thereafter indexes rows with the
-//! same arithmetic as a mapped store.
+//! The region holds the file from its header through its payload, so an
+//! attached worker reads it with the parser and the gather every
+//! [`FeatureStore`] uses, and the descriptor is the whole handshake.
 
 #![cfg(all(target_os = "linux", feature = "shm"))]
 
-use std::io::{Read, Write};
+use std::fs::File;
+use std::ops::Deref;
+use std::os::unix::fs::FileExt;
 use std::os::unix::io::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
-use super::header::{FeatureDtype, parse_feature_header};
+use super::FeatureStore;
+use super::header::parse_feature_header;
 use crate::graph::NodeId;
 use crate::internal::shm::{SharedRegion, recv_fd, send_fd};
 
-/// Wire form of the store geometry, sent alongside the memfd.
-///
-/// Fixed 32-byte little-endian layout: `payload_len u64 | num_nodes u64 |
-/// feature_dim u64 | dtype u8 | 7 bytes padding`.
-const HANDSHAKE_LEN: usize = 32;
-
-#[derive(Debug, Clone, Copy)]
-struct Geometry {
-    payload_len: u64,
-    num_nodes: usize,
-    feature_dim: usize,
-    dtype: FeatureDtype,
-}
-
-impl Geometry {
-    fn to_bytes(self) -> [u8; HANDSHAKE_LEN] {
-        let mut b = [0u8; HANDSHAKE_LEN];
-        b[0..8].copy_from_slice(&self.payload_len.to_le_bytes());
-        b[8..16].copy_from_slice(&(self.num_nodes as u64).to_le_bytes());
-        b[16..24].copy_from_slice(&(self.feature_dim as u64).to_le_bytes());
-        b[24] = self.dtype as u8;
-        b
-    }
-
-    /// Parse and validate the handshake — the one place an attaching
-    /// worker turns bytes off a socket into trusted geometry.
-    fn from_bytes(b: &[u8; HANDSHAKE_LEN]) -> Result<Self> {
-        let payload_len = u64::from_le_bytes(b[0..8].try_into().expect("8"));
-        let num_nodes = usize::try_from(u64::from_le_bytes(b[8..16].try_into().expect("8")))
-            .context("num_nodes does not fit in usize")?;
-        let feature_dim = usize::try_from(u64::from_le_bytes(b[16..24].try_into().expect("8")))
-            .context("feature_dim does not fit in usize")?;
-        let dtype = FeatureDtype::from_u8(b[24])?;
-
-        let row_bytes = feature_dim
-            .checked_mul(dtype.element_size())
-            .context("row size overflows usize")?;
-        let expect = (num_nodes as u64)
-            .checked_mul(row_bytes as u64)
-            .context("payload size overflows u64")?;
-        anyhow::ensure!(
-            expect == payload_len,
-            "handshake geometry inconsistent: {num_nodes} x {row_bytes} != {payload_len} bytes"
-        );
-        anyhow::ensure!(payload_len > 0, "shared store payload must be non-empty");
-
-        Ok(Self {
-            payload_len,
-            num_nodes,
-            feature_dim,
-            dtype,
-        })
-    }
-}
-
-/// A feature store whose payload lives in shared memory.
+/// A [`FeatureStore`] whose bytes live in shared memory.
 ///
 /// The owner builds one with [`SharedFeatureStore::publish`] and serves it
 /// with [`SharedFeatureStore::serve`]; workers get a read-only view from
-/// [`SharedFeatureStore::attach`]. Both sides read rows through the same
-/// [`get_into`](Self::get_into) / [`get_batch`](Self::get_batch).
+/// [`SharedFeatureStore::attach`]. Both read it as the [`FeatureStore`] it
+/// dereferences to.
 pub struct SharedFeatureStore {
+    store: FeatureStore,
     region: Arc<SharedRegion>,
-    num_nodes: usize,
-    feature_dim: usize,
-    dtype: FeatureDtype,
-    row_bytes: usize,
+}
+
+impl Deref for SharedFeatureStore {
+    type Target = FeatureStore;
+    fn deref(&self) -> &FeatureStore {
+        &self.store
+    }
 }
 
 impl SharedFeatureStore {
-    /// Copy the payload of the feature file at `path` into a fresh shared
-    /// region and seal it read-only. This is the one copy the whole host
-    /// pays.
+    /// Copy the feature file at `path` into a fresh shared region and seal
+    /// it read-only. This is the one copy the whole host pays.
     pub fn publish(path: impl AsRef<Path>) -> Result<Self> {
-        use std::os::unix::fs::FileExt;
-
         let path = path.as_ref();
-        let file = std::fs::File::open(path)
+        let file = File::open(path)
             .with_context(|| format!("failed to open feature store {}", path.display()))?;
-        let header = parse_feature_header(&file)?;
-
-        let payload_len = header.payload_bytes;
-        anyhow::ensure!(payload_len > 0, "feature store is empty");
-
-        let mut region = SharedRegion::create(payload_len)?;
-        {
-            let dst = region
-                .as_mut_slice()
-                .expect("a freshly created region is writable");
-            file.read_exact_at(dst, header.features_start_offset)
-                .context("failed to read feature payload")?;
-        }
-        let region = region.seal_read_only()?;
-
+        let mut region = SharedRegion::create(parse_feature_header(&file)?.payload_end())?;
+        file.read_exact_at(region.as_mut_slice(), 0)
+            .context("failed to read feature file")?;
+        let shared = Self::over(region.seal_read_only()?)?;
         debug!(
-            "Published {} nodes x {} dims ({} MiB) to shared memory",
-            header.num_nodes,
-            header.feature_dim,
-            payload_len / (1024 * 1024)
+            "Published {} ({} MiB) to shared memory",
+            path.display(),
+            shared.region.len() >> 20
         );
+        Ok(shared)
+    }
 
+    fn over(region: SharedRegion) -> Result<Self> {
+        let region = Arc::new(region);
         Ok(Self {
-            region: Arc::new(region),
-            num_nodes: header.num_nodes,
-            feature_dim: header.feature_dim,
-            dtype: header.dtype,
-            row_bytes: header.feature_size,
+            store: FeatureStore::from_shared(Arc::clone(&region))?,
+            region,
         })
     }
 
     /// Serve this store to workers connecting on the Unix socket at
-    /// `socket_path`, until `shutdown` is dropped.
+    /// `socket_path`, until the returned handle drops.
     ///
-    /// Each connection receives the geometry followed by the memfd itself.
-    /// Returns a handle whose drop stops the listener and removes the
-    /// socket file.
+    /// Each connection receives the memfd. Dropping the handle stops the
+    /// listener and removes the socket file.
     pub fn serve(&self, socket_path: impl AsRef<Path>) -> Result<ShareHandle> {
         let socket_path = socket_path.as_ref().to_path_buf();
         // A stale socket file from a crashed owner would make bind fail;
@@ -157,17 +93,11 @@ impl SharedFeatureStore {
         let _ = std::fs::remove_file(&socket_path);
         let listener = UnixListener::bind(&socket_path)
             .with_context(|| format!("failed to bind {}", socket_path.display()))?;
+        let socket_id = inode_of(&socket_path)?;
         listener
             .set_nonblocking(true)
             .context("failed to set listener non-blocking")?;
 
-        let geometry = Geometry {
-            payload_len: self.region.len() as u64,
-            num_nodes: self.num_nodes,
-            feature_dim: self.feature_dim,
-            dtype: self.dtype,
-        }
-        .to_bytes();
         let region = Arc::clone(&self.region);
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
@@ -176,19 +106,25 @@ impl SharedFeatureStore {
             .name("aether-shm-serve".into())
             .spawn(move || {
                 use std::sync::atomic::Ordering;
+                let mut accept_failing = false;
                 while !thread_shutdown.load(Ordering::SeqCst) {
                     match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            if let Err(e) = serve_one(&mut stream, &geometry, region.raw_fd()) {
+                        Ok((stream, _)) => {
+                            accept_failing = false;
+                            if let Err(e) = send_fd(stream.as_raw_fd(), region.raw_fd()) {
                                 trace!("shared-store handshake failed: {e}");
                             }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(std::time::Duration::from_millis(5));
                         }
+                        // Descriptor exhaustion and aborted connections
+                        // pass; keep serving, and say so once per episode.
                         Err(e) => {
-                            trace!("shared-store accept failed: {e}");
-                            break;
+                            if !std::mem::replace(&mut accept_failing, true) {
+                                warn!("shared-store accept failing, will keep trying: {e}");
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(100));
                         }
                     }
                 }
@@ -199,6 +135,7 @@ impl SharedFeatureStore {
             shutdown,
             thread: Some(thread),
             socket_path,
+            socket_id,
         })
     }
 
@@ -206,106 +143,31 @@ impl SharedFeatureStore {
     /// read-only into this process.
     pub fn attach(socket_path: impl AsRef<Path>) -> Result<Self> {
         let socket_path = socket_path.as_ref();
-        let mut stream = UnixStream::connect(socket_path)
+        let stream = UnixStream::connect(socket_path)
             .with_context(|| format!("failed to connect to {}", socket_path.display()))?;
-
-        let mut raw = [0u8; HANDSHAKE_LEN];
-        stream
-            .read_exact(&mut raw)
-            .context("failed to read shared-store geometry")?;
-        let geometry = Geometry::from_bytes(&raw)?;
-
-        let fd: OwnedFd = recv_fd(stream.as_raw_fd())?;
-        let payload_len = usize::try_from(geometry.payload_len).context("payload_len")?;
-        // `from_sealed_fd` checks the descriptor's own size and seals against
-        // the geometry the owner just sent, so a peer that misreports either,
-        // or hands over a region someone could still write, is rejected here
-        // rather than at the first faulting or torn read.
-        let region = SharedRegion::from_sealed_fd(fd, payload_len)?;
-
-        debug!(
-            "Attached to shared store: {} nodes x {} dims",
-            geometry.num_nodes, geometry.feature_dim
-        );
-
-        Ok(Self {
-            region: Arc::new(region),
-            num_nodes: geometry.num_nodes,
-            feature_dim: geometry.feature_dim,
-            dtype: geometry.dtype,
-            row_bytes: geometry.feature_dim * geometry.dtype.element_size(),
-        })
+        let object = File::from(recv_fd(stream.as_raw_fd())?);
+        let len = usize::try_from(object.metadata()?.len()).context("shared store length")?;
+        // The size seals make that length final, and the write seal every
+        // byte under it, header included: what is parsed below cannot change
+        // afterwards.
+        Self::over(SharedRegion::from_sealed_fd(OwnedFd::from(object), len)?)
     }
 
-    /// Number of nodes in the store.
-    pub fn num_nodes(&self) -> usize {
-        self.num_nodes
-    }
-
-    /// Feature dimension.
-    pub fn feature_dim(&self) -> usize {
-        self.feature_dim
-    }
-
-    /// Element dtype of the shared payload.
-    pub fn dtype(&self) -> FeatureDtype {
-        self.dtype
-    }
-
-    /// Bytes of shared memory backing this store — one copy per host,
+    /// Bytes of feature payload in shared memory — one copy per host,
     /// however many processes attach.
     pub fn shared_bytes(&self) -> usize {
-        self.region.len()
-    }
-
-    /// Read one node's features into `out`, decoding from the shared
-    /// pages. `out` must be `feature_dim` long.
-    pub fn get_into(&self, node: NodeId, out: &mut [f32]) -> Result<()> {
-        anyhow::ensure!(
-            out.len() == self.feature_dim,
-            "output buffer is {} long, expected {}",
-            out.len(),
-            self.feature_dim
-        );
-        let idx = node as usize;
-        anyhow::ensure!(
-            idx < self.num_nodes,
-            "node {node} out of bounds (num_nodes={})",
-            self.num_nodes
-        );
-        let start = idx * self.row_bytes;
-        self.dtype
-            .decode_row(&self.region.as_slice()[start..start + self.row_bytes], out);
-        Ok(())
-    }
-
-    /// Gather `nodes` into one contiguous `f32` buffer in input order.
-    pub fn get_batch(&self, nodes: &[NodeId]) -> Result<Vec<f32>> {
-        let mut out = vec![0f32; nodes.len() * self.feature_dim];
-        for (i, &node) in nodes.iter().enumerate() {
-            let dst = &mut out[i * self.feature_dim..(i + 1) * self.feature_dim];
-            self.get_into(node, dst)?;
-        }
-        Ok(out)
+        self.store.payload_bytes()
     }
 }
 
 impl super::NodeFeatureSource for SharedFeatureStore {
     fn feature_dim(&self) -> usize {
-        self.feature_dim
+        self.store.feature_dim()
     }
 
     fn read_node(&self, node: NodeId, out: &mut [f32]) -> bool {
-        self.get_into(node, out).is_ok()
+        self.store.read_node(node, out)
     }
-}
-
-/// Write the geometry then the memfd to one connecting worker.
-fn serve_one(stream: &mut UnixStream, geometry: &[u8; HANDSHAKE_LEN], fd: i32) -> Result<()> {
-    stream
-        .write_all(geometry)
-        .context("failed to write geometry")?;
-    send_fd(stream.as_raw_fd(), fd)
 }
 
 /// Keeps a [`SharedFeatureStore::serve`] listener alive. Dropping it stops
@@ -315,6 +177,16 @@ pub struct ShareHandle {
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     socket_path: std::path::PathBuf,
+    /// The socket this listener bound, to tell it from a successor's.
+    socket_id: (u64, u64),
+}
+
+/// Device and inode of whatever `path` names now.
+fn inode_of(path: &Path) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("failed to stat {}", path.display()))?;
+    Ok((meta.dev(), meta.ino()))
 }
 
 impl ShareHandle {
@@ -328,17 +200,21 @@ impl Drop for ShareHandle {
     fn drop(&mut self) {
         self.shutdown
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Another owner may have taken the path over; its socket stays.
+        // Checked while the listener still holds this one's inode number.
+        if inode_of(&self.socket_path).is_ok_and(|id| id == self.socket_id) {
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::save_features;
+    use crate::features::{save_features, save_features_bf16, save_features_f16};
 
     fn fixture(dir: &Path, num_nodes: usize, dim: usize) -> (std::path::PathBuf, Vec<f32>) {
         let path = dir.join("features.bin");
@@ -357,14 +233,17 @@ mod tests {
         assert_eq!(store.feature_dim(), 16);
         assert_eq!(store.shared_bytes(), 500 * 16 * 4);
 
-        let batch = store.get_batch(&[0, 17, 499, 17]).unwrap();
+        let batch = store.get_batch(&[0u32, 17, 499, 17]).unwrap();
         for (i, &n) in [0usize, 17, 499, 17].iter().enumerate() {
             assert_eq!(
                 &batch[i * 16..(i + 1) * 16],
                 &features[n * 16..(n + 1) * 16]
             );
         }
-        assert!(store.get_batch(&[500]).is_err(), "out of range must error");
+        assert!(
+            store.get_batch(&[500u32]).is_err(),
+            "out of range must error"
+        );
     }
 
     /// The point of the whole module: a second holder of the memfd reads
@@ -400,9 +279,27 @@ mod tests {
 
         let second = SharedFeatureStore::attach(handle.socket_path()).unwrap();
         assert_eq!(
-            second.get_batch(&[42]).unwrap(),
-            owner.get_batch(&[42]).unwrap()
+            second.get_batch(&[42u32]).unwrap(),
+            owner.get_batch(&[42u32]).unwrap()
         );
+    }
+
+    /// A new owner may take over a path while the old one is still up; the
+    /// old one's exit must not unlink the new one's socket.
+    #[test]
+    fn an_exiting_owner_leaves_its_successors_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = fixture(dir.path(), 10, 4);
+        let socket = dir.path().join("store.sock");
+        let store = SharedFeatureStore::publish(&path).unwrap();
+
+        let old = store.serve(&socket).unwrap();
+        let new = store.serve(&socket).unwrap();
+        drop(old);
+        let peer = SharedFeatureStore::attach(&socket).expect("the successor still serves");
+        assert_eq!(peer.num_nodes(), 10);
+        drop(new);
+        assert!(!socket.exists(), "the last owner cleans up");
     }
 
     #[test]
@@ -430,23 +327,60 @@ mod tests {
         assert!(SharedFeatureStore::attach(&socket).is_err());
     }
 
+    /// Whatever the file holds, a shared store reads it exactly as a mapped
+    /// one: every dtype, repeats, single rows and slices.
     #[test]
-    fn geometry_round_trips_and_rejects_inconsistency() {
-        let g = Geometry {
-            payload_len: 100 * 8 * 4,
-            num_nodes: 100,
-            feature_dim: 8,
-            dtype: FeatureDtype::F32,
-        };
-        let back = Geometry::from_bytes(&g.to_bytes()).unwrap();
-        assert_eq!(back.num_nodes, 100);
-        assert_eq!(back.feature_dim, 8);
-        assert_eq!(back.payload_len, g.payload_len);
+    fn shared_and_mapped_stores_agree_for_every_dtype() {
+        let dir = tempfile::tempdir().unwrap();
+        let src: Vec<f32> = (0..300 * 7).map(|i| (i % 512) as f32 * 0.25).collect();
+        for (i, save) in [
+            |p: &Path, s: &[f32]| save_features(p, s, 300, 7),
+            |p: &Path, s: &[f32]| save_features_f16(p, s, 300, 7),
+            |p: &Path, s: &[f32]| save_features_bf16(p, s, 300, 7),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.path().join(format!("{i}.bin"));
+            save(&path, &src).unwrap();
+            let handle = SharedFeatureStore::publish(&path)
+                .unwrap()
+                .serve(dir.path().join("store.sock"))
+                .unwrap();
+            let peer = SharedFeatureStore::attach(handle.socket_path()).unwrap();
+            let mapped = FeatureStore::load(&path).unwrap();
+            assert_eq!(peer.dtype(), mapped.dtype());
 
-        // A payload length that disagrees with the geometry is refused at
-        // the edge rather than mapping a wrong-sized region.
-        let mut bad = g.to_bytes();
-        bad[0..8].copy_from_slice(&999u64.to_le_bytes());
-        assert!(Geometry::from_bytes(&bad).is_err());
+            let nodes: Vec<NodeId> = (0..900).map(|n| n * 77 % 300).collect();
+            assert_eq!(
+                peer.get_batch(&nodes).unwrap(),
+                mapped.get_batch(&nodes).unwrap()
+            );
+            let (mut a, mut b) = ([0f32; 7], [0f32; 7]);
+            peer.get_into(299, &mut a).unwrap();
+            mapped.get_into(299, &mut b).unwrap();
+            assert_eq!(a, b);
+            assert_eq!(peer.features().ok(), mapped.features().ok());
+        }
+    }
+
+    /// A sealed memfd that is not a feature file is refused at attach.
+    #[test]
+    fn attach_rejects_a_region_that_is_not_a_feature_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("other.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let region = SharedRegion::create(4096)
+            .unwrap()
+            .seal_read_only()
+            .unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let (stream, _) = listener.accept().unwrap();
+                send_fd(stream.as_raw_fd(), region.raw_fd()).unwrap();
+            });
+            let err = SharedFeatureStore::attach(&socket).err().unwrap();
+            assert!(err.to_string().contains("magic"), "{err}");
+        });
     }
 }

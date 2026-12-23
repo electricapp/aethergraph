@@ -6,14 +6,16 @@
 //! burst. Completions still land on each QP's own recv CQ — only the WR
 //! pool is shared.
 
-use super::context::{Device, RdmaContext};
+use super::context::{Device, RdmaContext, verb_error};
 use super::ffi::*;
+use super::qp::post_sentinels;
 use std::io;
 use std::ptr;
 use std::sync::Arc;
 
 struct SrqInner {
     srq: *mut IbvSrq,
+    max_wr: u32,
     // Released after `Drop::drop` destroys the SRQ.
     _dev: Arc<Device>,
 }
@@ -63,14 +65,21 @@ impl Srq {
         // SAFETY: the context's PD is alive; `init` is a valid in-param.
         let srq = unsafe { ibv_create_srq(ctx.pd_ptr(), &mut init) };
         if srq.is_null() {
-            return Err(io::Error::other("ibv_create_srq failed"));
+            return Err(verb_error("ibv_create_srq"));
         }
         Ok(Self {
             inner: Arc::new(SrqInner {
                 srq,
+                max_wr,
                 _dev: ctx.device().clone(),
             }),
         })
+    }
+
+    /// Receive WRs the queue was created to hold, and so the most
+    /// completions its QPs' receive CQs can be owed at once.
+    pub fn max_wr(&self) -> u32 {
+        self.inner.max_wr
     }
 
     /// Raw pointer. Using it is `unsafe`; it lives as long as any clone.
@@ -83,29 +92,10 @@ impl Srq {
     /// [`super::qp::RdmaQp::post_recv_sentinels`], consumed by
     /// WRITE_WITH_IMM arrivals on any attached QP.
     pub fn post_recv_sentinels(&self, base_wr_id: u64, count: u32) -> io::Result<()> {
-        if count == 0 {
-            return Ok(());
-        }
-        let mut wrs: Vec<IbvRecvWr> = (0..count)
-            .map(|i| IbvRecvWr {
-                wr_id: base_wr_id + u64::from(i),
-                next: ptr::null_mut(),
-                sg_list: ptr::null_mut(),
-                num_sge: 0,
-            })
-            .collect();
-        for i in 0..wrs.len() - 1 {
-            let next_ptr = &mut wrs[i + 1] as *mut IbvRecvWr;
-            wrs[i].next = next_ptr;
-        }
-
-        let mut bad_wr: *mut IbvRecvWr = ptr::null_mut();
-        // SAFETY: the SRQ is alive; `wrs[0]` heads a valid chain and the
-        // zero-SGE WRs reference no memory the kernel could write.
-        let ret = unsafe { ibv_post_srq_recv(self.inner.srq, &mut wrs[0], &mut bad_wr) };
-        if ret != 0 {
-            return Err(io::Error::other(format!("ibv_post_srq_recv failed: {ret}")));
-        }
-        Ok(())
+        post_sentinels(base_wr_id, count, |head, bad| {
+            // SAFETY: the SRQ is alive; `head` is a linked chain of zero-SGE
+            // WRs, which reference no memory the HCA could write.
+            unsafe { ibv_post_srq_recv(self.inner.srq, head, bad) }
+        })
     }
 }

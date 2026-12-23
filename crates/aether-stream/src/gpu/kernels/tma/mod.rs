@@ -52,10 +52,9 @@ impl TmaAggregator {
         ctx: &Arc<CudaContext>,
         stream: &Arc<CudaStream>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let module = ctx.load_module(super::compile_for_device(ctx, KERNEL_SRC)?)?;
         Ok(Self {
             stream: stream.clone(),
-            func: module.load_function(KERNEL_NAME)?,
+            func: super::load_unit(ctx, KERNEL_SRC)?.load_function(KERNEL_NAME)?,
         })
     }
 
@@ -95,9 +94,6 @@ impl TmaAggregator {
         }
         let rows_i = i32::try_from(rows)?;
         let cols_i = i32::try_from(cols)?;
-        // One warp per row; the kernel grid-strides past the cap.
-        let threads = 256u32;
-        let blocks = rows.div_ceil(threads / 32).clamp(1, MAX_TILE_BLOCKS);
         // SAFETY: matches dense_tile_accumulate; every buffer covers the
         // tile (checked above) and dynamic smem holds `cols` floats.
         unsafe {
@@ -109,9 +105,8 @@ impl TmaAggregator {
                 .arg(&rows_i)
                 .arg(&cols_i)
                 .launch(LaunchConfig {
-                    grid_dim: (blocks, 1, 1),
-                    block_dim: (threads, 1, 1),
                     shared_mem_bytes: cols * 4,
+                    ..super::warp_per_row(rows as usize, MAX_TILE_BLOCKS)
                 })?;
         }
         Ok(())

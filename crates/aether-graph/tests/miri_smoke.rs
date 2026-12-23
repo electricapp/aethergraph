@@ -1,44 +1,16 @@
 //! Miri smoke tests for the `unsafe` blocks in aether-graph.
 //!
-//! These tests exercise every `unsafe` call site in `Arena`, `Chunk`, and
-//! `CTree` end-to-end. They are deliberately small so miri can run them in
-//! seconds; the proptest suite in `tests/proptest_ctree.rs` provides the
-//! breadth coverage but is too slow for miri's interpreter. One test runs
+//! These tests exercise every `unsafe` call site behind the arena, C-tree
+//! and embedding cache end-to-end. They are deliberately small so miri can
+//! run them in seconds; the proptest suites provide the breadth coverage
+//! but are too slow for miri's interpreter. One test runs
 //! a real writer/reader race so miri checks the Release/Acquire root
 //! publication, not just the single-threaded paths.
 //!
 //! Run with:
 //!     cargo +nightly miri test -p aether-graph --test miri_smoke
 
-use aether_graph::{Arena, CTree, Chunk, DynamicGraph, InsertResult};
-
-#[test]
-fn arena_alloc_write_read_roundtrip() {
-    let arena = Arena::new(4096);
-    let chunk = Chunk::from_sorted(&[7, 8, 9]);
-    // SAFETY: sole write handle in a single-threaded test.
-    let mut aw = unsafe { arena.writer() };
-    let idx = aw.alloc_write_chunk(chunk).unwrap();
-    // SAFETY: `idx` was just written as a Chunk and cannot have been retired.
-    let read: &Chunk = unsafe { arena.chunk(idx) };
-    assert_eq!(read.as_slice(), &[7, 8, 9]);
-}
-
-#[test]
-fn arena_regions_are_disjoint_and_aligned() {
-    let arena = Arena::new(8192);
-    // SAFETY: sole write handle in a single-threaded test.
-    let mut aw = unsafe { arena.writer() };
-    let c = aw.alloc_chunk().unwrap();
-    let i = aw.alloc_interior().unwrap();
-    // SAFETY: slot `c` was just allocated.
-    let pc = unsafe { arena.chunk_ptr(c) };
-    // SAFETY: slot `i` was just allocated.
-    let pi = unsafe { arena.interior_ptr(i) };
-    assert_eq!(pc.addr() % 64, 0);
-    assert_eq!(pi.addr() % 16, 0);
-    assert!(pc < pi);
-}
+use aether_graph::{CTreeSet, Chunk, DynamicGraph, EmbeddingCache};
 
 #[test]
 fn chunk_insert_split_merge_roundtrip() {
@@ -51,25 +23,41 @@ fn chunk_insert_split_merge_roundtrip() {
 }
 
 #[test]
-fn ctree_insert_and_contains_exercises_all_unsafe_paths() {
-    let arena = Arena::new(1 << 20);
-    // SAFETY: sole write handle in a single-threaded test.
-    let mut aw = unsafe { arena.writer() };
-    let mut tree = CTree::empty();
-    // Trigger leaf path (single insert) AND split path (>15 inserts) AND
-    // interior insert (>30 inserts) — covers every unsafe block in ctree.rs.
-    for v in 0..32u32 {
-        match tree.insert(&mut aw, v) {
-            InsertResult::Inserted(t) => tree = t,
-            other => panic!("unexpected {other:?}"),
+fn ctree_updates_recycling_and_exhaustion_are_clean() {
+    // Small enough that slots are reused and finally run out: covers bump
+    // and free-list allocation, splits, rebuilds and the refused update.
+    let mut set = CTreeSet::new(4 << 10);
+    let mut n = 0;
+    while set.insert(n).is_ok() {
+        n += 1;
+    }
+    assert!(n > 100, "only {n} fit");
+    assert_eq!(set.to_vec(), (0..n).collect::<Vec<_>>());
+    assert!((0..n).all(|v| set.contains(v)));
+    assert!(set.recycle_stats().free_interiors + set.recycle_stats().pending > 0);
+}
+
+#[test]
+fn compaction_and_the_embedding_index_are_clean() {
+    let mut g = DynamicGraph::new(16, 1 << 16);
+    {
+        let mut w = g.writer_or_panic();
+        for d in 0..16 {
+            w.insert_edge(1, d).unwrap();
+            w.insert_edge(d, 3).unwrap();
         }
     }
-    for v in 0..32u32 {
-        assert!(tree.contains(&arena, v), "missing {v}");
-    }
-    let mut buf = Vec::new();
-    tree.collect_into(&arena, &mut buf);
-    assert_eq!(buf, (0..32u32).collect::<Vec<_>>());
+    g.compact().unwrap();
+    assert_eq!((g.degree(1), g.degree(2)), (16, 1));
+    let (dirty, snapshot) = g.drain_dirty_and_acquire();
+    assert_eq!(dirty.len(), 16);
+    assert_eq!(snapshot.degree(1), 16);
+
+    let mut cache = EmbeddingCache::new(64, 3);
+    cache.update(5, &[1.0, 2.0, 3.0]);
+    cache.invalidate(6);
+    assert_eq!(cache.get_if_computed(5), Some(&[1.0, 2.0, 3.0][..]));
+    assert!(cache.get_if_computed(6).is_none());
 }
 
 #[test]
@@ -194,11 +182,11 @@ fn batch_strategies_and_snapshot_reads_are_miri_clean() {
         w.insert_edges(&mut edges).unwrap();
     }
     let after = g.acquire();
-    assert_eq!(before.degree(&g, 3), 200);
-    assert_eq!(after.degree(&g, 3), 202);
-    assert_eq!(after.degree(&g, 9), 2);
+    assert_eq!(before.degree(3), 200);
+    assert_eq!(after.degree(3), 202);
+    assert_eq!(after.degree(9), 2);
     let mut buf = Vec::new();
-    after.neighbors_into(&g, 3, &mut buf);
+    after.neighbors_into(3, &mut buf);
     assert_eq!(buf.len(), 202);
 }
 

@@ -115,11 +115,16 @@ impl BlockScaledI8 {
         if out.len() != self.codes.len() {
             return Err(FeatureCodecError::Ragged);
         }
-        let per_row = Self::blocks_per_row(self.dim);
-        for row in 0..self.rows {
-            for e in 0..self.dim {
-                let scale = self.scales[row * per_row + e / Self::BLOCK];
-                out[row * self.dim + e] = f32::from(self.codes[row * self.dim + e]) * scale;
+        let rows = out
+            .chunks_exact_mut(self.dim)
+            .zip(self.codes.chunks_exact(self.dim))
+            .zip(self.scales.chunks_exact(Self::blocks_per_row(self.dim)));
+        for ((out, codes), scales) in rows {
+            let blocks = out.chunks_mut(Self::BLOCK).zip(codes.chunks(Self::BLOCK));
+            for ((out, codes), &scale) in blocks.zip(scales) {
+                for (o, &q) in out.iter_mut().zip(codes) {
+                    *o = f32::from(q) * scale;
+                }
             }
         }
         Ok(())
@@ -223,7 +228,15 @@ mod tests {
         let enc = BlockScaledI8::encode_rows(&src, dim).unwrap();
         assert_eq!(enc.scales().len(), 2 * 2);
         assert_eq!(enc.codes().len(), 2 * dim);
-        assert_eq!(enc.decode().len(), 2 * dim);
+        // Each element decodes with its own block's scale, the short block's
+        // included.
+        let want: Vec<f32> = (0..2 * dim)
+            .map(|i| {
+                let block = i / dim * 2 + i % dim / BlockScaledI8::BLOCK;
+                f32::from(enc.codes()[i]) * enc.scales()[block]
+            })
+            .collect();
+        assert_eq!(enc.decode(), want);
     }
 
     #[test]

@@ -19,12 +19,9 @@
 //! The merge phase is sequential and fully deterministic: the same graph
 //! always yields the same permutation.
 
-use crate::graph::csr::{
-    EdgeOffset, Graph, GraphValidationMode, NodeId, alloc_hinted, as_atomic, par_fill_rows,
-};
+use crate::graph::csr::{EdgeOffset, Graph, NodeId, alloc_hinted, par_fill_rows};
 use anyhow::Result;
 use rayon::prelude::*;
-use std::sync::atomic::Ordering;
 
 /// Marks "no vertex" in the dendrogram's child lists. Never a valid node id
 /// (`MAX_NODES` keeps ids below `u32::MAX`).
@@ -105,49 +102,12 @@ impl Dendrogram {
 }
 
 impl Graph {
-    /// The in-edge transpose: `(offsets, sources)` with `sources[offsets[v]
-    /// .. offsets[v + 1]]` the sources of arcs into `v`, in ascending
-    /// source order.
-    fn transpose(&self) -> (Vec<EdgeOffset>, Vec<NodeId>) {
-        let n = self.num_nodes();
-        let view = self.csr_view();
-        let mut offsets: Vec<EdgeOffset> = alloc_hinted(n + 1);
-        {
-            let counts = as_atomic(&mut offsets[1..]);
-            view.edges().par_iter().for_each(|&d| {
-                counts[d as usize].fetch_add(1, Ordering::Relaxed);
-            });
-        }
-        for i in 1..=n {
-            offsets[i] += offsets[i - 1];
-        }
-        // Backward scatter: offsets[v + 1] starts as row v's end and each
-        // arc claims the slot below it, leaving the row's start there.
-        let mut sources: Vec<NodeId> = alloc_hinted(self.num_edges());
-        for u in (0..n as NodeId).rev() {
-            for &d in view.neighbors(u).iter().rev() {
-                offsets[d as usize + 1] -= 1;
-                sources[offsets[d as usize + 1] as usize] = u;
-            }
-        }
-        offsets.copy_within(1.., 0);
-        offsets[n] = self.num_edges() as EdgeOffset;
-        (offsets, sources)
-    }
-
     /// Rabbit Order community detection.
     ///
-    /// Needs a homogeneous graph with every destination in range; proves
-    /// the latter once (a no-op on an already `Full` graph).
+    /// Proves every destination in range first (a no-op on an already
+    /// `Full` graph).
     fn rabbit_dendrogram(&self) -> Result<Dendrogram> {
-        anyhow::ensure!(
-            self.is_homogeneous(),
-            "Rabbit Order needs sources and destinations in one id space \
-             (num_nodes {}, destination space {})",
-            self.num_nodes(),
-            self.num_dst_nodes()
-        );
-        self.validate_with_mode(GraphValidationMode::Full)?;
+        self.validate()?;
 
         let n = self.num_nodes();
         let mut dendro = Dendrogram {
@@ -160,10 +120,9 @@ impl Graph {
         }
 
         let view = self.csr_view();
-        let (in_offsets, in_sources) = self.transpose();
-        let in_neighbors = |v: u32| {
-            &in_sources[in_offsets[v as usize] as usize..in_offsets[v as usize + 1] as usize]
-        };
+        let incoming = self.transpose_topology();
+        let in_view = incoming.csr_view();
+        let in_neighbors = |v: u32| in_view.neighbors(v);
 
         // Undirected degree, self-loops excluded. Becomes the community
         // degree as vertices merge.
@@ -262,8 +221,8 @@ impl Graph {
 
     /// Compute the Rabbit Order permutation for improved cache locality.
     ///
-    /// Returns `perm` where `perm[new_id] = old_id`. Errors on a graph whose
-    /// destinations fail validation or that is not homogeneous.
+    /// Returns `perm` where `perm[new_id] = old_id`. Errors on a graph that
+    /// fails validation.
     pub fn reorder_rabbit(&self) -> Result<Vec<NodeId>> {
         Ok(self.rabbit_dendrogram()?.permutation())
     }
@@ -295,14 +254,7 @@ impl Graph {
     /// neighbor ranges they are filled from, and every destination is
     /// relabeled through the inverse permutation.
     pub fn permute(&self, perm: &[NodeId]) -> Result<Self> {
-        anyhow::ensure!(
-            self.is_homogeneous(),
-            "permute relabels sources and destinations together; this graph has \
-             {} rows and a destination space of {}",
-            self.num_nodes(),
-            self.num_dst_nodes()
-        );
-        self.validate_with_mode(GraphValidationMode::Full)?;
+        self.validate()?;
         let n = self.num_nodes();
         anyhow::ensure!(perm.len() == n, "permutation length mismatch");
 
@@ -358,13 +310,12 @@ impl Graph {
             ts
         });
 
-        let mut graph = Self::from_trusted_parts(n, n, new_offsets, new_edges, new_weights);
-        if let Some(ts) = new_timestamps {
-            graph
-                .set_timestamps(ts)
-                .map_err(|e| anyhow::anyhow!("permuted timestamps: {e}"))?;
-        }
-        Ok(graph)
+        Ok(Self::trusted(
+            new_offsets,
+            new_edges,
+            new_weights,
+            new_timestamps,
+        ))
     }
 }
 
@@ -433,8 +384,10 @@ pub fn partition_aligned_batches(
     // Build batches: fill each batch from one partition at a time.
     // When a partition's seeds don't fill a batch, continue with the next
     // partition (cross-partition batches are rare and only at boundaries).
+    // One batch may be asked to hold more than there is.
+    let capacity = batch_size.min(seeds.len());
     let mut batches = Vec::new();
-    let mut current_batch: Vec<NodeId> = Vec::with_capacity(batch_size);
+    let mut current_batch: Vec<NodeId> = Vec::with_capacity(capacity);
 
     for (_, range) in runs {
         for &key in &keyed[range] {
@@ -442,7 +395,7 @@ pub fn partition_aligned_batches(
             if current_batch.len() == batch_size {
                 batches.push(std::mem::replace(
                     &mut current_batch,
-                    Vec::with_capacity(batch_size),
+                    Vec::with_capacity(capacity),
                 ));
             }
         }
@@ -457,6 +410,8 @@ pub fn partition_aligned_batches(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph::GraphValidationMode;
+    use crate::internal::mmap::{LoadOptions, load_graph_with};
 
     fn make_two_cliques() -> Graph {
         let mut edges = Vec::new();
@@ -552,20 +507,18 @@ mod tests {
         bytes[28..32].copy_from_slice(&0u32.to_le_bytes());
         std::fs::write(path.path(), &bytes).unwrap();
 
-        let corrupt =
-            crate::internal::mmap::load_graph_mmap(path.path(), GraphValidationMode::HeaderOnly)
-                .unwrap();
+        let corrupt = load_graph_with(
+            path.path(),
+            LoadOptions {
+                validation: Some(GraphValidationMode::HeaderOnly),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(corrupt.validated(), GraphValidationMode::HeaderOnly);
         let err = corrupt.permute(&[0, 1, 2]).unwrap_err().to_string();
         assert!(err.contains("monotonic"), "got: {err}");
         assert!(corrupt.reorder_rabbit().is_err());
-    }
-
-    #[test]
-    fn test_permute_rejects_bipartite() {
-        let g = Graph::from_bipartite_src_dst(2, 5, &[0, 1], &[4, 3], None).unwrap();
-        assert!(g.permute(&[1, 0]).is_err());
-        assert!(g.reorder_rabbit().is_err());
     }
 
     #[test]
@@ -864,6 +817,13 @@ mod tests {
     }
 
     #[test]
+    fn test_batches_accept_an_unbounded_batch_size() {
+        let batches =
+            partition_aligned_batches(&[1, 0, 1], &[0, 1, 2], usize::MAX, false, 0).unwrap();
+        assert_eq!(batches, [[1, 0, 2]]);
+    }
+
+    #[test]
     fn test_batches_shuffle_deterministic() {
         let partitions = vec![0, 0, 1, 1, 2, 2];
         let seeds: Vec<NodeId> = (0..6).collect();
@@ -907,12 +867,11 @@ mod tests {
 
         let config = crate::loader::SamplingConfig {
             fanout: vec![2],
-            replace: false,
             seed: Some(42),
             ..Default::default()
         };
         let num_batches = batches.len();
-        let loader = crate::loader::NeighborLoader::new(graph, config, 2, 1).unwrap();
+        let loader = crate::loader::NeighborLoader::new(graph, config, Default::default()).unwrap();
         let batches = batches
             .into_iter()
             .map(|b| crate::loader::Seeds::new(b, loader.num_nodes()).unwrap())

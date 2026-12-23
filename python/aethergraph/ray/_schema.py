@@ -20,7 +20,20 @@ N_ID: Final = "n_id"
 """Global node IDs of the subgraph (int64 list cell)."""
 
 E_ID: Final = "e_id"
-"""Global edge IDs (int64 list cell; empty when tracking is off)."""
+"""Global edge IDs (int64 list cell)."""
+
+INPUT_ID: Final = "input_id"
+"""Each seed's position in the datasource's input nodes (int64 list cell).
+Rows arrive in any order; this is what ties one back to its inputs."""
+
+SEED_INDEX: Final = "seed_index"
+"""Each seed's local index into ``N_ID`` (int64 list cell)."""
+
+NUM_SAMPLED_NODES: Final = "num_sampled_nodes"
+"""Seeds, then nodes each hop added (int64 list cell)."""
+
+NUM_SAMPLED_EDGES: Final = "num_sampled_edges"
+"""Edges each hop sampled (int64 list cell)."""
 
 BATCH_SIZE: Final = "batch_size"
 """Number of seed nodes (int32 scalar)."""

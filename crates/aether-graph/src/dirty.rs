@@ -1,104 +1,108 @@
 //! Dirty-vertex tracking for historical embedding maintenance.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-/// Dirty-node bitmap for historical embedding tracking.
+/// Dirty-node bitmap for historical embedding tracking: one bit per vertex,
+/// set when a commit adds an edge at it, cleared by a drain.
 ///
-/// One bit per vertex. Set on edge insert, cleared at epoch boundary.
-/// Lock-free: writers set bits with `fetch_or`, readers load with Acquire.
+/// Marks and drains exclude each other through [`marking`](Self::marking),
+/// which a commit holds from its first mark until its snapshot is out. A
+/// drained vertex's edges are therefore in any snapshot acquired after the
+/// drain. Queries stay lock-free.
 pub(crate) struct DirtyBitmap {
     words: Vec<AtomicU64>,
-    /// Number of vertices addressable. Caps the per-vertex bit index.
-    num_vertices: usize,
+    marking: Mutex<()>,
+}
+
+/// Marks buffered before they are folded into a guard's own bitmap.
+const MARK_BUF: usize = 8192;
+
+/// One guard's marks, kept off the shared bitmap until it commits.
+///
+/// Marks are buffered, sorted, then folded in one ascending pass: marking
+/// edge by edge would cost two random-line writes per insert, each a likely
+/// DRAM + TLB miss on a multi-hundred-MB bitmap.
+pub(crate) struct PendingMarks {
+    buf: Vec<u32>,
+    words: Vec<u64>,
+    /// Indices of the nonzero `words`.
+    touched: Vec<u32>,
+}
+
+impl PendingMarks {
+    pub(crate) fn new(num_vertices: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(MARK_BUF),
+            words: vec![0; num_vertices.div_ceil(64)],
+            touched: Vec::with_capacity(MARK_BUF),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, vertex: u32) {
+        if self.buf.len() == MARK_BUF {
+            self.fold();
+        }
+        self.buf.push(vertex);
+    }
+
+    fn fold(&mut self) {
+        self.buf.sort_unstable();
+        for group in self.buf.chunk_by(|a, b| a / 64 == b / 64) {
+            let i = group[0] / 64;
+            let word = &mut self.words[i as usize];
+            if *word == 0 {
+                self.touched.push(i);
+            }
+            *word |= group.iter().fold(0, |m, v| m | 1 << (v % 64));
+        }
+        self.buf.clear();
+    }
+
+    /// Move every mark to the shared bitmap.
+    pub(crate) fn commit(&mut self, shared: &Marking<'_>) {
+        self.fold();
+        for i in self.touched.drain(..) {
+            let mask = std::mem::take(&mut self.words[i as usize]);
+            let word = &shared.words[i as usize];
+            // Load + store: `shared` is the bitmap's only mutator.
+            word.store(word.load(Ordering::Relaxed) | mask, Ordering::Release);
+        }
+        self.touched.shrink_to(1 << 16);
+    }
+}
+
+/// Permission to change the bitmap.
+pub(crate) struct Marking<'a> {
+    words: &'a [AtomicU64],
+    _lock: MutexGuard<'a, ()>,
 }
 
 impl DirtyBitmap {
     pub(crate) fn new(num_vertices: usize) -> Self {
-        let num_words = num_vertices.div_ceil(64).max(1);
-        let mut words = Vec::with_capacity(num_words);
-        for _ in 0..num_words {
-            words.push(AtomicU64::new(0));
-        }
         Self {
-            words,
-            num_vertices,
+            words: std::iter::repeat_with(|| AtomicU64::new(0))
+                .take(num_vertices.div_ceil(64))
+                .collect(),
+            marking: Mutex::new(()),
         }
     }
 
-    /// Mark a batch of vertices dirty from an ascending, deduplicated
-    /// slice. Vertices sharing a 64-bit word coalesce into one `fetch_or`,
-    /// and the sorted order walks the bitmap sequentially — marking one
-    /// vertex at a time would pay a random-line atomic RMW per mark
-    /// (a likely DRAM miss each on a multi-hundred-MB bitmap).
-    /// Out-of-range IDs are skipped.
-    pub(crate) fn mark_sorted(&self, sorted: &[u32]) {
-        let mut i = 0;
-        while i < sorted.len() {
-            let v = sorted[i] as usize;
-            if v >= self.num_vertices {
-                // Sorted input: everything after is also out of range.
-                return;
-            }
-            let word = v / 64;
-            let mut mask = 0u64;
-            while i < sorted.len() && (sorted[i] as usize) < self.num_vertices {
-                let v = sorted[i] as usize;
-                if v / 64 != word {
-                    break;
-                }
-                mask |= 1u64 << (v % 64);
-                i += 1;
-            }
-            self.words[word].fetch_or(mask, Ordering::Release);
+    pub(crate) fn marking(&self) -> Marking<'_> {
+        Marking {
+            words: &self.words,
+            // The lock guards no data that a panic could leave half-written.
+            _lock: self.marking.lock().unwrap_or_else(PoisonError::into_inner),
         }
     }
 
     /// Check if a vertex is dirty. Returns `false` if `vertex` is out of bounds.
     #[inline]
     pub(crate) fn is_dirty(&self, vertex: u32) -> bool {
-        let v = vertex as usize;
-        if v >= self.num_vertices {
-            return false;
-        }
-        let word = v / 64;
-        let bit = v % 64;
-        self.words[word].load(Ordering::Acquire) & (1u64 << bit) != 0
-    }
-
-    /// Clear all dirty bits (epoch boundary).
-    ///
-    /// Uses `swap(0, AcqRel)` per word so a `mark()` racing on the same word
-    /// is not silently lost: the `fetch_or` either lands before our swap (its
-    /// bit is included in the discarded value) or after (its bit survives in
-    /// the cleared word). A plain `store(0)` would clobber the racing bit.
-    pub(crate) fn clear_all(&self) {
-        for w in &self.words {
-            w.swap(0, Ordering::AcqRel);
-        }
-    }
-
-    /// Collect all dirty node IDs and atomically clear the bitmap.
-    /// Uses swap per word so concurrent writers don't lose marks.
-    pub(crate) fn drain_dirty(&self) -> Vec<u32> {
-        let mut result = Vec::new();
-        for (i, w) in self.words.iter().enumerate() {
-            let bits = w.swap(0, Ordering::AcqRel);
-            if bits == 0 {
-                continue;
-            }
-            let base = (i as u64) * 64;
-            let mut remaining = bits;
-            while remaining != 0 {
-                let bit = u64::from(remaining.trailing_zeros());
-                let id = base + bit;
-                // Mask off bits past num_vertices (last word can over-allocate).
-                if (id as usize) < self.num_vertices {
-                    result.push(id as u32);
-                }
-                remaining &= remaining - 1; // clear lowest set bit
-            }
-        }
-        result
+        self.words
+            .get(vertex as usize / 64)
+            .is_some_and(|w| w.load(Ordering::Acquire) >> (vertex % 64) & 1 != 0)
     }
 
     /// Count set bits across all words.
@@ -107,5 +111,32 @@ impl DirtyBitmap {
             .iter()
             .map(|w| w.load(Ordering::Acquire).count_ones() as usize)
             .sum()
+    }
+}
+
+impl Marking<'_> {
+    /// Collect all dirty vertices, ascending, and clear them.
+    pub(crate) fn drain(&self) -> Vec<u32> {
+        let mut result = Vec::new();
+        for (i, w) in self.words.iter().enumerate() {
+            let base = i as u32 * 64;
+            let mut bits = w.load(Ordering::Relaxed);
+            if bits == 0 {
+                continue;
+            }
+            w.store(0, Ordering::Release);
+            while bits != 0 {
+                result.push(base + bits.trailing_zeros());
+                bits &= bits - 1; // clear lowest set bit
+            }
+        }
+        result
+    }
+
+    /// Clear all dirty bits.
+    pub(crate) fn clear(&self) {
+        for w in self.words {
+            w.store(0, Ordering::Release);
+        }
     }
 }

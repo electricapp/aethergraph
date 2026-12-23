@@ -12,6 +12,7 @@ Run under a free-threaded CPython (``python3.14t``). It proves two things:
 3. Returned numpy arrays stay valid after further sampling on other threads
    (regression for "borrow across ``py.detach``" UAF under ``gil_used =
    false`` — accessors must hand back owned copies, not views into Rust).
+4. N threads can take zero-copy views of one feature store at once.
 
 Imports ``aethergraph._core`` directly (not the torch-dependent
 ``aethergraph.pytorch``), so it needs only numpy — which ships
@@ -21,11 +22,19 @@ free-threaded wheels.
 from __future__ import annotations
 
 import sys
+import tempfile
 import threading
+from pathlib import Path
 
 import numpy as np
 
-from aethergraph._core import CsrGraph, NeighborSampler, SamplingConfig
+from aethergraph._core import (
+    CsrGraph,
+    FeatureStore,
+    NeighborSampler,
+    SamplingConfig,
+    save_features,
+)
 
 
 def main() -> None:
@@ -102,6 +111,31 @@ def main() -> None:
         if nodes.ndim != 1 or edge_index.ndim != 2:
             raise SystemExit("held sample arrays corrupted after concurrent sampling")
     print(f"{n_threads} threads x {iters} samples: OK ({len(snapshots)} held arrays)")
+
+    # (4) Every view shares the store as its base object.
+    rows = rng.random((64, 8), dtype=np.float32)
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "features.bin"
+        save_features(path, rows)
+        store = FeatureStore.load(path)
+
+    def view(tid: int) -> None:
+        try:
+            barrier.wait()
+            for _ in range(5000):
+                if not (store.get(tid) == rows[tid]).all() or store.features().flags.writeable:
+                    raise AssertionError("wrong row or a writable view")
+        except BaseException as e:  # noqa: BLE001 - a Rust panic is no Exception
+            errors.append(f"thread {tid}: {e!r}")
+
+    threads = [threading.Thread(target=view, args=(i,)) for i in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if errors:
+        raise SystemExit("\n".join(errors))
+    print(f"{n_threads} threads x 5000 feature views: OK")
 
 
 if __name__ == "__main__":

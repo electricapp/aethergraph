@@ -30,7 +30,7 @@ workspace = true
 # `abi3` + a free-threaded interpreter. Build that variant with
 # `--no-default-features --features "extension-module uffd shm"`.
 default = ["abi3", "uffd", "shm", "perf"]
-abi3 = ["pyo3/abi3-py38"]
+abi3 = ["pyo3/abi3-py310"]
 extension-module = ["pyo3/extension-module"]
 gpudirect = ["aether-stream/gpudirect"]
 uffd = ["aethergraph-core/uffd"]
@@ -68,19 +68,15 @@ aethergraph-core = { path = "../aethergraph-core", version = "0.1", features = [
 # runtime fallback) while mac builds compile the portable path only.
 aether-graph = { path = "../aether-graph", version = "0.1", features = ["wal", "io-uring"] }
 
-# PyO3 for Python bindings. `extension-module` and `abi3-py38` are both
+# PyO3 for Python bindings. `extension-module` and `abi3-py310` are both
 # enabled via this crate's own features (above) — abi3 through the default
 # `abi3` feature, extension-module through maturin — so `cargo test` links
 # libpython normally and the free-threaded wheel can drop abi3.
-pyo3 = { version = "0.29", features = [] }
-pyo3-async-runtimes = { version = "0.29", features = ["tokio-runtime"] }
-
-# Apache Arrow for zero-copy data transfer
-arrow-array = "60"
-arrow-schema = "60"
+pyo3 = { version = "0.30", features = [] }
+pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
 
 # Numpy integration
-numpy = "0.29"
+numpy = "0.30"
 
 # Error handling
 anyhow = "1.0"
@@ -94,7 +90,7 @@ anyhow = "1.0"
 mimalloc = { version = "0.1", default-features = false, features = ["v2"] }
 
 # Other utilities
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 [dependencies.aether-stream]
 path = "../aether-stream"

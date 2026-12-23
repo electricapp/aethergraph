@@ -7,9 +7,7 @@
 //! multiply — which is what lets the oracle test assert equality.
 
 use aethergraph_core::BlockScaledI8;
-use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
-};
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, PushKernelArg};
 use std::sync::Arc;
 
 pub(super) const KERNEL_SRC: &str = concat!(
@@ -97,10 +95,9 @@ impl FeatureDequantizer {
         stream: &Arc<CudaStream>,
         max_elements: usize,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let module = ctx.load_module(super::compile_for_device(ctx, KERNEL_SRC)?)?;
         Ok(Self {
             stream: stream.clone(),
-            func: module.load_function(KERNEL_NAME)?,
+            func: super::load_unit(ctx, KERNEL_SRC)?.load_function(KERNEL_NAME)?,
             output: stream.alloc_zeros::<f32>(max_elements.max(1))?,
             capacity: max_elements,
         })
@@ -120,10 +117,6 @@ impl FeatureDequantizer {
         }
         let feature_dim = i32::try_from(src.feature_dim)?;
         let rows = i32::try_from(src.rows)?;
-        let threads = 256u32;
-        let blocks = u32::try_from(src.rows.div_ceil((threads / 32) as usize))
-            .unwrap_or(u32::MAX)
-            .clamp(1, MAX_DEQUANT_BLOCKS);
         // SAFETY: argument list matches dequant_block_i8_rows; `src` came
         // from a BlockScaledI8, so its codes and scales cover `rows` rows,
         // and `output` holds `rows * feature_dim` f32 (checked above).
@@ -135,11 +128,7 @@ impl FeatureDequantizer {
                 .arg(&mut self.output)
                 .arg(&feature_dim)
                 .arg(&rows)
-                .launch(LaunchConfig {
-                    grid_dim: (blocks, 1, 1),
-                    block_dim: (threads, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+                .launch(super::warp_per_row(src.rows, MAX_DEQUANT_BLOCKS))?;
         }
         Ok(())
     }

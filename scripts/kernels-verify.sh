@@ -46,7 +46,7 @@ if command -v nvidia-smi >/dev/null 2>&1; then
     || cargo bench -p aether-stream --bench kernels --features gpudirect -- --sample-size 10; then
     record pass "kernels criterion benches"
   else
-    record skip "kernels benches (criterion flags)"
+    record fail "kernels criterion benches"
   fi
 else
   record skip "CUDA tests (no nvidia-smi)"
@@ -78,7 +78,7 @@ fi
 
 note "Tier B / K4 Linux-only checks"
 if [[ "$(uname -s)" == "Linux" ]]; then
-  if cargo test -p aethergraph-core --lib provided_buffer damon sched_ext --quiet; then
+  if cargo test -p aethergraph-core --lib --quiet -- provided_buffer damon sched_ext; then
     record pass "device host policy unit tests"
   else
     record fail "device host policy unit tests"
@@ -86,7 +86,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
   if cargo test -p aethergraph-core --features io-uring --lib provided_buffer_ring_registers -- --nocapture; then
     record pass "K4.3 PBUF register"
   else
-    record skip "K4.3 PBUF register"
+    record fail "K4.3 PBUF register"
   fi
 else
   record skip "K4 Linux checks (not Linux)"

@@ -11,7 +11,7 @@
 #![cfg(all(target_os = "linux", feature = "rdma"))]
 
 use aether_stream::feature_table::FeatureTable;
-use aether_stream::rdma::context::RdmaContext;
+use aether_stream::rdma::context::{RdmaContext, RegisteredCq};
 use aether_stream::rdma::ffi::*;
 use aether_stream::rdma::qp::{DEFAULT_QP_CAP, RdmaQp, RdmaRead};
 use std::time::{Duration, Instant};
@@ -70,10 +70,10 @@ fn build_loopback(node_count: usize, feature_dim: usize, cq_size: i32) -> Loopba
     let client_ctx = RdmaContext::open(cq_size, ROCE_V2_GID_INDEX).expect("client open");
     let server_qp = RdmaQp::create(&server_ctx, &DEFAULT_QP_CAP).expect("server qp");
     let client_qp = RdmaQp::create(&client_ctx, &DEFAULT_QP_CAP).expect("client qp");
-    server_qp
+    let server_qp = server_qp
         .connect(&server_ctx, &client_qp.endpoint(&client_ctx))
         .unwrap();
-    client_qp
+    let client_qp = client_qp
         .connect(&client_ctx, &server_qp.endpoint(&server_ctx))
         .unwrap();
 
@@ -92,19 +92,12 @@ fn build_loopback(node_count: usize, feature_dim: usize, cq_size: i32) -> Loopba
 
 /// Drain exactly `expected` completions from the CQ, returning the first
 /// non-SUCCESS status if any, otherwise Ok(()).
-fn drain_n(
-    qp: &RdmaQp,
-    ctx: &RdmaContext,
-    expected: usize,
-    deadline: Duration,
-) -> Result<(), String> {
+fn drain_n(cq: &RegisteredCq, expected: usize, deadline: Duration) -> Result<(), String> {
     let start = Instant::now();
     let mut seen = 0usize;
     let mut wcs = [IbvWc::default(); 64];
     while seen < expected {
-        let n = qp
-            .poll_cq(ctx, &mut wcs)
-            .map_err(|e| format!("poll: {e}"))?;
+        let n = cq.poll(&mut wcs).map_err(|e| format!("poll: {e}"))?;
         for wc in wcs.iter().take(n) {
             if wc.status != IBV_WC_SUCCESS {
                 return Err(format!(
@@ -167,13 +160,7 @@ fn long_wr_chain_at_max_send_wr_per_wr_signal() {
     lb.client_qp
         .post_reads_with_signaling(&reads, 1)
         .expect("post_reads signal=1");
-    drain_n(
-        &lb.client_qp,
-        &lb.client_ctx,
-        BATCH,
-        Duration::from_secs(30),
-    )
-    .expect("drain all CQEs");
+    drain_n(lb.client_qp.send_cq(), BATCH, Duration::from_secs(30)).expect("drain all CQEs");
 
     // Verify every slot.
     for i in 0..BATCH {
@@ -182,8 +169,10 @@ fn long_wr_chain_at_max_send_wr_per_wr_signal() {
         assert_ne!(head, 0, "slot {i}: zero head");
         let feat: Vec<f32> = slot
             [schema.feature_offset_in_slot..schema.feature_offset_in_slot + FEATURE_DIM * 4]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         let want: Vec<f32> = (0..FEATURE_DIM).map(|k| (i * 10 + k) as f32).collect();
         assert_eq!(feat, want, "slot {i}: feature mismatch");
@@ -237,8 +226,7 @@ fn sustained_pipelining_with_signal_stride() {
             .post_reads_with_signaling(&reads, SIGNAL_EVERY_N)
             .unwrap_or_else(|e| panic!("batch {b}: post: {e}"));
         drain_n(
-            &lb.client_qp,
-            &lb.client_ctx,
+            lb.client_qp.send_cq(),
             cqes_per_batch,
             Duration::from_secs(10),
         )
@@ -257,7 +245,7 @@ fn empty_post_reads_is_noop() {
     let mut wcs = [IbvWc::default(); 4];
     let deadline = Instant::now() + Duration::from_millis(100);
     while Instant::now() < deadline {
-        let n = lb.client_qp.poll_cq(&lb.client_ctx, &mut wcs).unwrap();
+        let n = lb.client_qp.send_cq().poll(&mut wcs).unwrap();
         assert_eq!(n, 0, "empty post should not produce CQEs");
         std::hint::spin_loop();
     }
@@ -292,7 +280,7 @@ fn zero_length_read_succeeds() {
     let start = Instant::now();
     let mut wcs = [IbvWc::default(); 4];
     loop {
-        let n = lb.client_qp.poll_cq(&lb.client_ctx, &mut wcs).unwrap();
+        let n = lb.client_qp.send_cq().poll(&mut wcs).unwrap();
         if n > 0 {
             assert_eq!(wcs[0].status, IBV_WC_SUCCESS, "zero-len WR must succeed");
             assert_eq!(wcs[0].byte_len, 0);

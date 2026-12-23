@@ -20,7 +20,8 @@ fn sample_edges() -> Vec<(u32, u32)> {
     (0..16u32).map(|i| (i, i + 1)).collect()
 }
 
-/// Build a fully-committed WAL and return its exact bytes.
+/// Build a fully-committed, cleanly closed WAL and return its exact bytes.
+/// Closing adds one record: the mark that everything before it was synced.
 fn build_wal(edges: &[(u32, u32)]) -> Vec<u8> {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     {
@@ -34,7 +35,7 @@ fn build_wal(edges: &[(u32, u32)]) -> Vec<u8> {
     let bytes = std::fs::read(tmp.path()).unwrap();
     assert_eq!(
         bytes.len(),
-        HEADER_LEN + edges.len() * RECORD_LEN,
+        HEADER_LEN + (edges.len() + 1) * RECORD_LEN,
         "on-disk WAL framing drifted from this test's assumptions"
     );
     bytes
@@ -45,10 +46,12 @@ fn build_wal(edges: &[(u32, u32)]) -> Vec<u8> {
 /// reported `applied` total.
 fn replay_edges(path: &std::path::Path) -> Result<Vec<(u32, u32)>, ()> {
     let mut got = Vec::new();
-    match replay_wal(path, |rec| {
+    let outcome = replay_wal(path, |rec| {
         got.push((rec.src, rec.dst));
         Ok(())
-    }) {
+    });
+    assert!(sample_edges().starts_with(&got), "replayed {got:?}");
+    match outcome {
         Ok(outcome) => {
             assert_eq!(
                 got.len() as u64,
@@ -73,7 +76,7 @@ fn truncation_at_every_offset_recovers_a_clean_prefix() {
         std::fs::write(tmp.path(), &bytes[..cut]).unwrap();
         let got = replay_edges(tmp.path())
             .expect("a truncated WAL must always recover a prefix, never reject");
-        let complete = cut.saturating_sub(HEADER_LEN) / RECORD_LEN;
+        let complete = (cut.saturating_sub(HEADER_LEN) / RECORD_LEN).min(edges.len());
         assert_eq!(
             got,
             edges[..complete],
@@ -82,11 +85,13 @@ fn truncation_at_every_offset_recovers_a_clean_prefix() {
     }
 }
 
-/// Flipping any single byte must either reject the file (header damage) or
-/// recover an exact prefix of the committed edges (a damaged record fails its
-/// CRC and truncates the tail). It must never surface a fabricated edge.
+/// Flipping any single byte must reject the file, because every edge in it
+/// was durable, unless it hits a byte that carries nothing: the header's
+/// reserved ones, or the closing mark. Either way the callback only ever sees
+/// an exact prefix of the committed edges, and opening for recovery changes
+/// nothing on disk when it refuses.
 #[test]
-fn single_byte_corruption_recovers_a_prefix_or_rejects() {
+fn single_byte_corruption_of_committed_records_is_rejected() {
     let edges = sample_edges();
     let bytes = build_wal(&edges);
     let tmp = tempfile::NamedTempFile::new().unwrap();
@@ -96,16 +101,21 @@ fn single_byte_corruption_recovers_a_prefix_or_rejects() {
         corrupt[off] ^= 0xFF;
         std::fs::write(tmp.path(), &corrupt).unwrap();
 
-        if let Ok(got) = replay_edges(tmp.path()) {
-            assert!(
-                got.len() <= edges.len(),
-                "off={off}: replayed more records than were written"
-            );
-            assert_eq!(
-                got.as_slice(),
-                &edges[..got.len()],
-                "off={off}: recovered records are not a prefix"
-            );
+        let reserved = 12..HEADER_LEN;
+        let mark = bytes.len() - RECORD_LEN..bytes.len();
+        match replay_edges(tmp.path()) {
+            Ok(got) => {
+                assert!(
+                    reserved.contains(&off) || mark.contains(&off),
+                    "off={off}: damage went unnoticed"
+                );
+                assert_eq!(got, edges, "off={off}: committed edges were lost");
+            }
+            Err(()) => {
+                assert!(DynamicGraph::open_with_wal(tmp.path(), 64, 1 << 20).is_err());
+                let now = std::fs::read(tmp.path()).unwrap();
+                assert_eq!(now, corrupt, "off={off}: a refused log was modified");
+            }
         }
     }
 }

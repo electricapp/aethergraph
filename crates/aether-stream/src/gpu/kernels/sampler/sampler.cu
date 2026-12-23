@@ -1,22 +1,22 @@
-// K5.2 warp-cooperative neighbor sampler (roofline attempt).
+// K5.2 warp-cooperative neighbor sampler: one warp per seed.
 //
-// Roofline shape for sparse sampling is memory-bound on the neighbor stream:
-//   - one warp per seed (Algorithm R is sequential in t — cannot parallelize
-//     the reservoir decisions without breaking Philox bit-parity)
-//   - neighbors arrive in 128-bit ld.global.cs chunks into a small shared
-//     window so the sequential consumer stays fed from L1/smem
-//   - reservoir lives in registers; live-lane ballot + lane == j replace
-//   - degree <= fanout: coalesced vector copy with ld.cs
-//   - fanout > 32: with-replacement draws, 4 Philox lanes per round
+// Algorithm R, bit-identical to aethergraph_core::reservoir_sample. Draw t
+// is a function of (seed, layer, node, t) alone, and the slot a draw hits is
+// owned by the highest t that hit it, so a warp takes the draws in any order
+// and keeps the maximum. Nothing in a decision depends on a neighbor's
+// value: the reservoir holds positions, and only the `fanout` winners are
+// ever read, however large the degree.
+//
+//   - degree <= fanout: coalesced copy with ld.cs
+//   - fanout > 32: with-replacement draws, one Philox lane each
 //
 // Every row reports how many of its `fanout` slots hold a sample in
 // `counts`, and the unused tail is filled with AETHER_SAMPLE_PAD, so a short
 // row (degree < fanout, degree 0, or a seed outside the graph) is never read
 // as edges to node 0.
 //
-// C-tree leaves are ≤15 u32s; the same Algorithm R over an in-order leaf
-// stream is bit-identical to CSR. A tagged-offset arena walker is the
-// next wire-up (same kernel body over a chunk iterator).
+// A C-tree walker needs only positions resolved to leaves, the same final
+// step over a tagged-offset arena.
 //
 // TODO(HARDWARE): bandwidth counters vs. DRAM roof; C-tree arena on-device.
 
@@ -35,13 +35,11 @@ extern "C" __global__ void warp_sample_neighbors(
     unsigned long long seed,
     unsigned int layer
 ) {
-    // Shared prefetch window: 32 warps/block × 32 u32 = 4 KiB.
-    __shared__ unsigned int win[32 * 32];
+    // One reservoir of positions per warp, up to 32 warps a block.
+    __shared__ unsigned int reservoirs[32 * 32];
 
-    const unsigned int full = 0xffffffffu;
     const int lane = threadIdx.x & 31;
-    const int warp_in_block = threadIdx.x >> 5;
-    unsigned int* wbuf = win + warp_in_block * 32;
+    unsigned int* reservoir = reservoirs + (threadIdx.x >> 5) * 32;
     const long long first_row =
         ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const long long row_stride = ((long long)gridDim.x * blockDim.x) >> 5;
@@ -62,7 +60,6 @@ extern "C" __global__ void warp_sample_neighbors(
         } else if (fanout > 32) {
             // ---- with-replacement (large fanout): indexed loads ----
             for (int draw = lane; draw < fanout; draw += 32) {
-                // One Philox round yields 4 u32s; burn the matching lane.
                 const unsigned int r =
                     aether_philox_u32(seed, layer, node, (unsigned int)draw);
                 row_out[draw] = ld_cs_u32(neighbors + begin + (r % degree));
@@ -76,37 +73,32 @@ extern "C" __global__ void warp_sample_neighbors(
             taken = (unsigned int)degree;
         } else {
             // ---- Algorithm R, fanout <= 32 ----
-            // Seed the reservoir from the first fanout neighbors (streaming).
-            unsigned int slot = 0;
-            if (lane < fanout) {
-                slot = ld_cs_u32(neighbors + begin + (unsigned long long)lane);
-            }
-            const unsigned int live = __ballot_sync(full, lane < fanout);
+            if (lane < fanout) reservoir[lane] = (unsigned int)lane;
+            __syncwarp();
 
-            // Prefetch + consume the remainder in 32-wide windows.
-            for (unsigned long long base = (unsigned long long)fanout; base < degree; ) {
-                const unsigned long long remain = degree - base;
-                const unsigned long long nload = remain < 32ULL ? remain : 32ULL;
-                if ((unsigned long long)lane < nload) {
-                    wbuf[lane] = ld_cs_u32(neighbors + begin + base + (unsigned long long)lane);
-                }
-                __syncwarp();
-
-                for (unsigned long long k = 0; k < nload; ++k) {
-                    const unsigned long long t = base + k;
-                    const unsigned int r =
-                        aether_philox_u32(seed, layer, node, (unsigned int)t);
-                    const unsigned int j = r % (unsigned int)(t + 1);
-                    if (j < (unsigned int)fanout && ((live >> j) & 1u) && lane == (int)j) {
-                        slot = wbuf[k];
+            // One Philox block carries draws 4g..4g+3, so 32 lanes settle
+            // 128 neighbors a pass.
+            const unsigned long long first = (unsigned long long)fanout;
+            for (unsigned long long g = (first >> 2) + lane; (g << 2) < degree; g += 32) {
+                const uint4 block =
+                    aether_philox4x32_10(seed, layer, node, (unsigned int)g);
+                const unsigned int draws[4] = {block.x, block.y, block.z, block.w};
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const unsigned long long t = (g << 2) + k;
+                    if (t < first || t >= degree) continue;
+                    const unsigned int slot = draws[k] % (unsigned int)(t + 1);
+                    // Hits thin out as fanout / t; the maximum makes their
+                    // order, within and across lanes, irrelevant.
+                    if (slot < (unsigned int)fanout) {
+                        atomicMax(&reservoir[slot], (unsigned int)t);
                     }
-                    __syncwarp();
                 }
-                base += nload;
             }
+            __syncwarp();
 
             if (lane < fanout) {
-                row_out[lane] = slot;
+                row_out[lane] = ld_cs_u32(neighbors + begin + reservoir[lane]);
             }
             taken = (unsigned int)fanout;
         }
@@ -117,7 +109,7 @@ extern "C" __global__ void warp_sample_neighbors(
         if (lane == 0) {
             counts[row] = taken;
         }
-        // The next row reuses this warp's window.
+        // The next row reuses this warp's reservoir.
         __syncwarp();
     }
 }

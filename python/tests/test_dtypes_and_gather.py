@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
+import time
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 from aethergraph import Graph
-from aethergraph._core import FeatureStore, save_features
+from aethergraph._core import AsyncFeatureStore, FeatureData, FeatureStore, save_features
 
 
 class TestFeatureDtypes:
@@ -86,3 +89,83 @@ class TestDegreesOf:
         assert got[1] == 0 and got[2] == 0
         assert got[0] == graph.degree(0)
         assert got[3] == graph.degree(2)
+
+
+IDS = [3, 0, 3, 17]
+
+
+@pytest.mark.parametrize(
+    "nodes",
+    [
+        IDS,
+        np.array(IDS, dtype=np.uint32),
+        np.array(IDS, dtype=np.int64),
+        np.repeat(np.array(IDS, dtype=np.int32), 2)[::2],
+    ],
+    ids=["list", "uint32", "int64", "strided int32"],
+)
+def test_get_batch_takes_any_integer_ids(tmp_path: Path, nodes: object) -> None:
+    rows = np.random.default_rng(0).random((20, 5), dtype=np.float32)
+    path = tmp_path / "f.bin"
+    save_features(path, rows)
+    store = FeatureStore.load(path)
+    np.testing.assert_array_equal(store.get_batch(nodes), rows[IDS])  # type: ignore[arg-type]
+
+    async def from_async_store() -> np.ndarray:
+        return await (await AsyncFeatureStore.load(path)).get_batch(nodes)  # type: ignore[arg-type]
+
+    np.testing.assert_array_equal(asyncio.run(from_async_store()), rows[IDS])
+
+
+@pytest.mark.parametrize(
+    "bad", [[20], [-1], np.array([0.5]), np.array([True]), np.zeros((2, 2), int)]
+)
+def test_get_batch_rejects_what_is_not_a_node(tmp_path: Path, bad: object) -> None:
+    path = tmp_path / "f.bin"
+    save_features(path, np.zeros((20, 5), dtype=np.float32))
+    with pytest.raises(ValueError):
+        FeatureStore.load(path).get_batch(bad)  # type: ignore[arg-type]
+
+
+def test_views_are_read_only(tmp_path: Path) -> None:
+    path = tmp_path / "f.bin"
+    save_features(path, np.ones((4, 3), dtype=np.float32))
+    store = FeatureStore.load(path)
+    for view in (store.get(1), store.features()):
+        assert not view.flags.writeable
+        with pytest.raises(ValueError, match="read-only"):
+            view[...] = 0
+
+
+@pytest.mark.parametrize("writer", ["save_features", "FeatureData.save"])
+def test_saving_lets_other_threads_run(tmp_path: Path, writer: str) -> None:
+    """A write takes far longer than a tick; none can happen under the GIL."""
+    rows = np.ones((250_000, 128), dtype=np.float32)
+    data = FeatureData(250_000, 128)
+    ticks: list[float] = []
+    done = threading.Event()
+
+    def tick() -> None:
+        while not done.wait(0.001):
+            ticks.append(time.perf_counter())
+
+    ticker = threading.Thread(target=tick)
+    ticker.start()
+    # save_features copies its input before it lets go of the GIL.
+    start = time.perf_counter()
+    if writer == "save_features":
+        save_features(tmp_path / "f.bin", rows)
+    else:
+        data.save(tmp_path / "f.bin")
+    end = time.perf_counter()
+    done.set()
+    ticker.join()
+    assert sum(start < t < end for t in ticks) >= 5
+
+
+@pytest.mark.skipif(not hasattr(FeatureStore, "load_paged"), reason="Linux only")
+def test_load_paged_wants_one_degree_per_node(tmp_path: Path) -> None:
+    path = tmp_path / "f.bin"
+    save_features(path, np.ones((40, 8), dtype=np.float32))
+    with pytest.raises(ValueError, match="39 entries, the store has 40 nodes"):
+        FeatureStore.load_paged(path, 4, np.ones(39, dtype=np.uint32))

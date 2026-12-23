@@ -97,8 +97,10 @@ def collate_to_pyg(batch: dict[str, Any]) -> Data:
     ei[1] = edge_dst
     edge_index = torch.from_numpy(ei)
 
-    n_id = torch.from_numpy(_writable(batch[_schema.N_ID][0], np.dtype(np.int64)))
-    e_id = torch.from_numpy(_writable(batch[_schema.E_ID][0], np.dtype(np.int64)))
+    def _ids(column: str) -> torch.Tensor:
+        return torch.from_numpy(_writable(batch[column][0], np.dtype(np.int64)))
+
+    n_id = _ids(_schema.N_ID)
 
     x: torch.Tensor | None = None
     if _schema.X in batch:
@@ -111,8 +113,13 @@ def collate_to_pyg(batch: dict[str, Any]) -> Data:
         x=x,
         edge_index=edge_index,
         n_id=n_id,
-        e_id=e_id,
+        e_id=_ids(_schema.E_ID),
         batch_size=int(batch[_schema.BATCH_SIZE][0]),
+        input_id=_ids(_schema.INPUT_ID),
+        seed_index=_ids(_schema.SEED_INDEX),
+        num_nodes=n_id.shape[0],
+        num_sampled_nodes=np.asarray(batch[_schema.NUM_SAMPLED_NODES][0]).tolist(),
+        num_sampled_edges=np.asarray(batch[_schema.NUM_SAMPLED_EDGES][0]).tolist(),
     )
 
 
@@ -169,9 +176,6 @@ def create_sampling_dataset(
         features_path=str(features_path) if features_path else None,
     )
 
-    # ray leaves available_resources unannotated.
-    num_blocks = parallelism or int(
-        ray.available_resources().get("CPU", 1)  # type: ignore[no-untyped-call]
-    )
+    num_blocks = parallelism or int(ray.available_resources().get("CPU", 1))
     result: ray.data.Dataset = ray.data.read_datasource(datasource, override_num_blocks=num_blocks)
     return result

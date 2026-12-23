@@ -94,12 +94,8 @@ fn panicked_writer_leaves_no_records_in_wal() {
         );
     }
 
-    // The guard never committed, so its records must not be in the log.
-    // Both records were still in the WalWriter's buffer (well under its
-    // capacity) when the panic hit; the poisoned drop discarded them, so
-    // nothing reaches the file even via the WalWriter's drop-time flush.
-    // (Records a guard already spilled past the buffer to the OS would
-    // be out of reach — discard is best-effort at the buffer boundary.)
+    // The guard never committed, so its records must not be in the log,
+    // nor reach it when the WalWriter is dropped.
     let mut count = 0u64;
     let outcome = replay_wal(&path, |_| {
         count += 1;
@@ -365,4 +361,27 @@ fn raw_wal_replay_matches_dynamic_graph_state() {
     assert_eq!(outcome.applied, edges.len() as u64);
     assert!(outcome.truncate_to.is_none());
     assert_eq!(got, edges.to_vec());
+}
+
+#[test]
+fn replay_builds_the_same_graph_across_its_batches() {
+    // More records than one replay batch holds, with repeated sources.
+    const NV: u32 = 1 << 12;
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let mut edges: Vec<(u32, u32)> = (0..(1 << 20) + 50_000u32)
+        .map(|i| i.wrapping_mul(2_654_435_761))
+        .map(|i| (i % NV, (i >> 12) % NV))
+        .collect();
+    let live = DynamicGraph::open_with_wal(tmp.path(), NV as usize, 64 << 20).unwrap();
+    for part in edges.chunks_mut(300_000) {
+        let mut w = live.writer().unwrap();
+        w.insert_edges(part).unwrap();
+        w.commit().unwrap();
+    }
+    let want = live.snapshot_csr();
+    drop(live);
+    let back = DynamicGraph::open_with_wal(tmp.path(), NV as usize, 64 << 20).unwrap();
+    assert_eq!(back.current_epoch().as_u64(), 1);
+    assert!(back.num_edges() > 1 << 20, "all in one batch");
+    assert_eq!(back.snapshot_csr(), want);
 }

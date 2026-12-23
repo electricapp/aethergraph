@@ -536,7 +536,7 @@ class TestHeteroNeighborLoader:
 
         from aethergraph.pytorch import HeteroNeighborLoader
 
-        with pytest.raises(ValueError, match="non-empty"):
+        with pytest.raises(ValueError, match="must not be empty"):
             HeteroNeighborLoader(
                 reddit_hetero_graph,
                 num_neighbors={},
@@ -548,10 +548,10 @@ class TestHeteroNeighborLoader:
                 num_neighbors={("user", "votes", "post"): []},
                 input_nodes=("user", torch.arange(4)),
             )
-        with pytest.raises(ValueError, match="non-negative"):
+        with pytest.raises((ValueError, OverflowError)):
             HeteroNeighborLoader(
                 reddit_hetero_graph,
-                num_neighbors={("user", "votes", "post"): [5, -1]},
+                num_neighbors={("user", "votes", "post"): [5, -5]},
                 input_nodes=("user", torch.arange(4)),
             )
         with pytest.raises(ValueError, match="max_degree"):
@@ -621,6 +621,50 @@ class TestHeteroNeighborLoader:
         assert post_ids(replay) == second
 
 
+@pytest.mark.requires_pyg
+def test_loader_batches_carry_edge_ids_and_hop_counts() -> None:
+    """`e_id` finds input-order edge data, and PyG can trim by hop."""
+    import torch
+    from torch_geometric.utils import trim_to_layer
+
+    from aethergraph.pytorch import HeteroNeighborLoader
+
+    rng = np.random.default_rng(5)
+    users, items = rng.integers(0, 60, 900), rng.integers(0, 40, 900)
+    buys, bought = ("user", "buys", "item"), ("item", "bought_by", "user")
+    endpoints = {buys: (users, items), bought: (items, users)}
+    graph = HeteroGraph.from_edge_arrays(
+        {"user": 60, "item": 40}, [(*et, src, dst) for et, (src, dst) in endpoints.items()]
+    )
+    loader = HeteroNeighborLoader(
+        graph, {buys: [4, 3], bought: [3, 2]}, ("user", None), batch_size=20, num_workers=2
+    )
+    for batch in loader:
+        for (src_type, rel, dst_type), (src, dst) in endpoints.items():
+            edges = batch[src_type, rel, dst_type]
+            inputs = np.argsort(dst, kind="stable")[edges.e_id]
+            assert torch.equal(
+                torch.from_numpy(src[inputs]), batch[src_type].n_id[edges.edge_index[0]]
+            )
+            assert torch.equal(
+                torch.from_numpy(dst[inputs]), batch[dst_type].n_id[edges.edge_index[1]]
+            )
+            assert sum(edges.num_sampled_edges) == edges.edge_index.shape[1]
+        assert batch["user"].num_sampled_nodes[0] == batch["user"].batch_size
+        nodes = {nt: batch[nt].n_id.unsqueeze(1) for nt in batch.node_types}
+        kept, edge_index, _ = trim_to_layer(
+            1,
+            batch.num_sampled_nodes_dict,
+            batch.num_sampled_edges_dict,
+            nodes,
+            batch.edge_index_dict,
+        )
+        for (src_type, _, dst_type), index in edge_index.items():
+            if index.numel():
+                assert int(index[0].max()) < kept[src_type].shape[0]
+                assert int(index[1].max()) < kept[dst_type].shape[0]
+
+
 class TestHeteroRawLoader:
     """The `_core.HeteroNeighborLoader` pipeline contract."""
 
@@ -688,3 +732,33 @@ class TestHeteroRawLoader:
         config = HeteroSamplingConfig(num_neighbors={("user", "buys", "item"): [4]}, seed=0)
         sub = HeteroNeighborSampler(g, config).sample("item", np.array([199_999], dtype=np.uint32))
         assert sub.nodes("user").tolist() == [1]
+
+    def test_edge_ids_and_hop_counts(self) -> None:
+        """Edge ids map each sampled edge to its input edge, and per-hop
+        counts partition every type's nodes and edges."""
+        rng = np.random.default_rng(3)
+        users = rng.integers(0, 60, size=900, dtype=np.uint32)
+        items = rng.integers(0, 40, size=900, dtype=np.uint32)
+        buys, bought = ("user", "buys", "item"), ("item", "bought_by", "user")
+        g = HeteroCsrGraph.from_edge_arrays(
+            node_types={"user": 60, "item": 40},
+            edge_types=[(*buys, users, items), (*bought, items, users)],
+        )
+        config = HeteroSamplingConfig({buys: [5, 3], bought: [4, -1]}, seed=0)
+        assert config.num_neighbors[bought] == [4, -1]
+        sub = HeteroNeighborSampler(g, config).sample("item", [1, 2, 2, 3])
+
+        for (src_type, rel, dst_type), src, dst in ((buys, users, items), (bought, items, users)):
+            ids = sub.edge_ids(src_type, rel, dst_type)
+            local = sub.edge_index_local(src_type, rel, dst_type)
+            assert ids.shape[0] == local.shape[1]
+            inputs = np.argsort(dst, kind="stable")[ids]
+            np.testing.assert_array_equal(src[inputs], sub.nodes(src_type)[local[0]])
+            np.testing.assert_array_equal(dst[inputs], sub.nodes(dst_type)[local[1]])
+            per_hop = sub.num_sampled_edges_per_hop(src_type, rel, dst_type)
+            assert len(per_hop) == 2 and sum(per_hop) == ids.shape[0]
+        assert sub.num_sampled_nodes_per_hop("item")[0] == 3
+        for node_type in ("user", "item"):
+            assert sum(sub.num_sampled_nodes_per_hop(node_type)) == len(sub.nodes(node_type))
+        with pytest.raises(KeyError):
+            sub.edge_ids("user", "sells", "item")

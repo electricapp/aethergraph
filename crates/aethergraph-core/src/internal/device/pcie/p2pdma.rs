@@ -1,10 +1,10 @@
 //! K3.1: policy for an out-of-tree GPU-VRAM peer-DMA validation ioctl.
 //!
-//! The future module contract is: userspace passes producer and consumer PCI
-//! BDFs plus a dma-buf; the module imports the dma-buf, calls
-//! `pci_p2pdma_distance()`, and returns one of [`P2pdmaPath`] with the
-//! peer-bus address only for [`P2pdmaPath::Ok`]. Consumers must not infer
-//! topology from BDF strings themselves.
+//! Userspace passes producer and consumer PCI BDFs plus a dma-buf; the module
+//! reports `pci_p2pdma_distance()` and the platform facts around it, and maps
+//! the dma-buf where the topology allows. [`P2pdmaPolicy::classify`] is the one
+//! place those facts become a decision. Consumers must not infer topology from
+//! BDF strings themselves.
 
 /// Outcome of validating a peer-DMA path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

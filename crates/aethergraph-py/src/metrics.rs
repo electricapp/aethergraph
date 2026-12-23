@@ -5,7 +5,7 @@
 //! serialized as Prometheus text-exposition format. Consumers feed the
 //! result to whatever HTTP scrape handler they're running (`/metrics`).
 
-use aethergraph_core::metrics::{MetricsSnapshot, PrefetchSummary};
+use aethergraph_core::metrics::MetricsSnapshot;
 use pyo3::prelude::*;
 
 use crate::feature_telemetry::PyFeatureLoadTelemetry;
@@ -17,7 +17,7 @@ use crate::sampler::PySamplingTelemetry;
 /// Built from optional Python wrappers around the three telemetry channels.
 /// The snapshot is frozen at construction time — call `collect` again to
 /// re-scrape live counters.
-#[pyclass(name = "MetricsSnapshot", skip_from_py_object)]
+#[pyclass(name = "MetricsSnapshot")]
 #[derive(Clone)]
 pub struct PyMetricsSnapshot {
     inner: MetricsSnapshot,
@@ -40,24 +40,11 @@ impl PyMetricsSnapshot {
         feature_load: Option<PyFeatureLoadTelemetry>,
         prefetch: Option<PyRef<'_, PyPrefetchStats>>,
     ) -> Self {
-        let prefetch_summary = prefetch.map(|p| PrefetchSummary {
-            hits: p.hits,
-            misses: p.misses,
-            total: p.total,
-            hit_rate: if p.total == 0 {
-                1.0
-            } else {
-                p.hits as f64 / p.total as f64
-            },
-            sample_time_ns: p.sample_time_ns,
-            feature_load_time_ns: p.feature_load_time_ns,
-        });
-
         Self {
             inner: MetricsSnapshot {
                 sampling: sampling.map(|s| s.inner.summary()),
                 feature_load: feature_load.map(|f| f.inner),
-                prefetch: prefetch_summary,
+                prefetch: prefetch.map(|p| p.inner),
             },
         }
     }

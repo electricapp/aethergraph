@@ -1,16 +1,21 @@
 //! Python bindings for the cross-process shared feature store.
 
 use aethergraph_core::{ShareHandle, SharedFeatureStore};
-use numpy::{PyArray2, PyArrayMethods, PyReadonlyArray1};
+use numpy::{PyArray2, PyArrayMethods};
 use pyo3::prelude::*;
+
+use crate::error::NodeIds;
 
 /// A feature store held once in shared memory and mapped by many
 /// processes.
 ///
-/// The owner publishes a feature file into a sealed `memfd`, then serves
-/// the descriptor on a Unix socket; each worker attaches and maps the same
-/// physical pages read-only. N workers therefore cost one copy of the
-/// feature matrix, and attaching is a mmap rather than a read.
+/// The owner copies a feature file into a sealed `memfd`, then serves the
+/// descriptor on a Unix socket; each worker attaches and maps the same
+/// physical pages read-only, which is a mmap rather than a read.
+///
+/// Processes that call `FeatureStore.load` on one file share its page-cache
+/// pages already. Use this when memory pressure must not drop those pages, or
+/// when the file may change while workers read.
 ///
 /// Linux only.
 ///
@@ -34,7 +39,7 @@ pub struct PySharedFeatureStore {
 
 #[pymethods]
 impl PySharedFeatureStore {
-    /// Copy a feature file's payload into a fresh sealed shared region.
+    /// Copy a feature file into a fresh sealed shared region.
     ///
     /// # Arguments
     /// - path: Path to a feature file created with save_features()
@@ -118,9 +123,9 @@ impl PySharedFeatureStore {
     fn get_batch<'py>(
         &self,
         py: Python<'py>,
-        nodes: PyReadonlyArray1<'py, i64>,
+        nodes: NodeIds,
     ) -> PyResult<Bound<'py, PyArray2<f32>>> {
-        let ids = crate::error::copy_node_ids_i64(nodes)?;
+        let ids = nodes.into_vec();
 
         let flat = py
             .detach(|| self.inner.get_batch(&ids))

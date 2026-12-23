@@ -23,7 +23,7 @@ use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 
 use rand::rngs::StdRng;
-use rand::{Rng, RngCore, SeedableRng};
+use rand::{Rng, RngExt, SeedableRng};
 use twox_hash::XxHash64;
 
 /// Deterministic seed for the in-target random corpus. Bumping this value
@@ -68,44 +68,117 @@ const CTREE_RANDOM_SEED_MAX: u32 = 10_000;
 
 // ─── csr_loader_bytes ─────────────────────────────────────────────────────
 //
-// The fuzz target writes the byte slice to a temp file and asks the CSR
-// loader to parse it. Seeds: empty, truncated header, valid-magic + valid-
-// version + nonsense body, random.
+// The fuzz target writes the byte slice to a temp file, fills in the header's
+// checksum, and asks the CSR loader to parse it. Seeds: valid files with every
+// column, which reach every accessor and rebuild, plus empty, truncated and
+// random input.
 
 const CSR_MAGIC: u32 = 0x4145_5448; // "AETH"
 const CSR_VERSION: u32 = 1;
 const CSR_HEADER_BYTES: usize = 32;
 
-fn build_csr_header(num_nodes: u64, num_edges: u64, has_weights: bool) -> [u8; CSR_HEADER_BYTES] {
+const WEIGHTS: u32 = 1;
+const TIMESTAMPS: u32 = 2;
+const COMPRESSED: u32 = 4;
+
+/// The checksum is left zero for the target to fill in.
+fn build_csr_header(num_nodes: u64, num_edges: u64, flags: u32) -> [u8; CSR_HEADER_BYTES] {
     let mut hdr = [0u8; CSR_HEADER_BYTES];
     hdr[0..4].copy_from_slice(&CSR_MAGIC.to_le_bytes());
     hdr[4..8].copy_from_slice(&CSR_VERSION.to_le_bytes());
     hdr[8..16].copy_from_slice(&num_nodes.to_le_bytes());
     hdr[16..24].copy_from_slice(&num_edges.to_le_bytes());
-    hdr[24..28].copy_from_slice(&u32::from(has_weights).to_le_bytes());
-    // checksum field at 28..32 left zero (= absent / legacy).
+    hdr[24..28].copy_from_slice(&flags.to_le_bytes());
     hdr
+}
+
+/// Optional per-edge arrays.
+#[derive(Clone, Copy, Default)]
+struct Columns<'a> {
+    weights: Option<&'a [f32]>,
+    timestamps: Option<&'a [f64]>,
+}
+
+impl Columns<'_> {
+    fn flags(self) -> u32 {
+        u32::from(self.weights.is_some()) * WEIGHTS
+            + u32::from(self.timestamps.is_some()) * TIMESTAMPS
+    }
+
+    /// Append the arrays, each padded to `align` bytes.
+    fn write(self, out: &mut Vec<u8>, align: usize) {
+        out.extend(
+            self.weights
+                .unwrap_or(&[])
+                .iter()
+                .flat_map(|w| w.to_le_bytes()),
+        );
+        out.resize(out.len().next_multiple_of(align), 0);
+        out.extend(
+            self.timestamps
+                .unwrap_or(&[])
+                .iter()
+                .flat_map(|t| t.to_le_bytes()),
+        );
+    }
+}
+
+fn build_flat(offsets: &[u64], edges: &[u32], columns: Columns<'_>) -> Vec<u8> {
+    let num_nodes = offsets.len() as u64 - 1;
+    let mut out = build_csr_header(num_nodes, edges.len() as u64, columns.flags()).to_vec();
+    out.extend(offsets.iter().flat_map(|o| o.to_le_bytes()));
+    out.extend(edges.iter().flat_map(|e| e.to_le_bytes()));
+    out.resize(out.len().next_multiple_of(8), 0);
+    columns.write(&mut out, 8);
+    out
 }
 
 // ─── compressed_loader_bytes ──────────────────────────────────────────────
 //
-// A version-2 file is the 32-byte header followed by an Elias-Fano offsets
-// record, a StreamVByte edges record, and raw f32 weights when flagged. The
-// seeds are built through the codecs' own serializers so they parse; the
-// checksum field is zero (absent), letting mutations reach the decoders.
+// A compressed file is the header, an Elias-Fano offsets record, a StreamVByte
+// edges record, and the raw columns. The seeds are built through the codecs'
+// own serializers so they parse.
 
-const COMPRESSED_VERSION: u32 = 2;
-
-fn build_compressed(offsets: &[u64], edges: &[u32], weights: Option<&[f32]>) -> Vec<u8> {
-    let num_nodes = offsets.len().saturating_sub(1) as u64;
-    let mut out = build_csr_header(num_nodes, edges.len() as u64, weights.is_some()).to_vec();
-    out[4..8].copy_from_slice(&COMPRESSED_VERSION.to_le_bytes());
+fn build_compressed(offsets: &[u64], edges: &[u32], columns: Columns<'_>) -> Vec<u8> {
+    let num_nodes = offsets.len() as u64 - 1;
+    let flags = COMPRESSED | columns.flags();
+    let mut out = build_csr_header(num_nodes, edges.len() as u64, flags).to_vec();
     aethergraph_core::EliasFano::encode(offsets).write_into(&mut out);
     aethergraph_core::StreamVByte::encode_deltas(edges).write_into(&mut out);
-    for w in weights.unwrap_or(&[]) {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
+    columns.write(&mut out, 1);
     out
+}
+
+/// Two triangles joined by one edge, sorted neighbor lists.
+const TRIANGLES: (&[u64], &[u32]) = (
+    &[0, 2, 4, 7, 9, 11, 13],
+    &[1, 2, 0, 2, 0, 1, 3, 2, 4, 3, 5, 3, 4],
+);
+/// A hub with unsorted, repeated neighbors.
+const HUB: (&[u64], &[u32]) = (&[0, 6, 6, 6], &[2, 0, 2, 1, 0, 1]);
+
+/// Every valid file `build` makes: the smallest graph, the triangles with each
+/// column, and the hub.
+fn valid_files(build: fn(&[u64], &[u32], Columns<'_>) -> Vec<u8>) -> [Vec<u8>; 5] {
+    let (offsets, edges) = TRIANGLES;
+    let weights: Vec<f32> = (0..edges.len()).map(|i| i as f32 * 0.25).collect();
+    let timestamps: Vec<f64> = (0..edges.len()).map(|i| i as f64).collect();
+    let (weights, timestamps) = (Some(&weights[..]), Some(&timestamps[..]));
+    let none = Columns::default();
+    [
+        build(&[0], &[], none),
+        build(offsets, edges, none),
+        build(offsets, edges, Columns { weights, ..none }),
+        build(
+            offsets,
+            edges,
+            Columns {
+                weights,
+                timestamps,
+            },
+        ),
+        build(HUB.0, HUB.1, none),
+    ]
 }
 
 // ─── helpers ──────────────────────────────────────────────────────────────
@@ -189,15 +262,18 @@ fn build_csr_corpus() -> std::io::Result<usize> {
     write_seed(&dir, &trunc)?;
     count += 1;
 
-    // Valid magic + version, zero nodes/edges, no weights — a minimal
-    // well-formed graph.
-    let hdr = build_csr_header(0, 0, false);
-    write_seed(&dir, &hdr)?;
+    for file in valid_files(build_flat) {
+        write_seed(&dir, &file)?;
+        count += 1;
+    }
+
+    // A header alone, without the one offset even an empty graph has.
+    write_seed(&dir, &build_csr_header(0, 0, 0))?;
     count += 1;
 
     // Valid magic + version, claims 4 nodes / 6 edges but body is empty —
     // exercises bounds-checking on offsets parsing.
-    write_seed(&dir, &build_csr_header(4, 6, false))?;
+    write_seed(&dir, &build_csr_header(4, 6, 0))?;
     count += 1;
 
     // Bad magic but right size — exercises the rejection path.
@@ -224,32 +300,13 @@ fn build_compressed_corpus() -> std::io::Result<usize> {
 
     let mut count = 0;
 
-    // Empty graph.
-    write_seed(&dir, &build_compressed(&[0], &[], None))?;
-    count += 1;
-
-    // Two triangles joined by one edge, sorted neighbor lists.
-    let offsets = [0u64, 2, 4, 7, 9, 11, 13];
-    let edges = [1u32, 2, 0, 2, 0, 1, 3, 2, 4, 3, 5, 3, 4];
-    write_seed(&dir, &build_compressed(&offsets, &edges, None))?;
-    count += 1;
-
-    // The same graph with weights.
-    let weights: Vec<f32> = (0..edges.len()).map(|i| i as f32 * 0.25).collect();
-    write_seed(&dir, &build_compressed(&offsets, &edges, Some(&weights)))?;
-    count += 1;
-
-    // A hub with unsorted, repeated neighbors (wrapping deltas).
-    write_seed(
-        &dir,
-        &build_compressed(&[0, 6, 6, 6], &[2, 0, 2, 1, 0, 1], None),
-    )?;
-    count += 1;
+    for file in valid_files(build_compressed) {
+        write_seed(&dir, &file)?;
+        count += 1;
+    }
 
     // Header only: counts promise records that are missing.
-    let mut header_only = build_csr_header(4, 6, false).to_vec();
-    header_only[4..8].copy_from_slice(&COMPRESSED_VERSION.to_le_bytes());
-    write_seed(&dir, &header_only)?;
+    write_seed(&dir, &build_csr_header(4, 6, COMPRESSED))?;
     count += 1;
 
     Ok(count)

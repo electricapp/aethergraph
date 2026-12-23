@@ -2,10 +2,10 @@
 Tests for disjoint-mode seed indices.
 
 In disjoint mode, each seed produces its own isolated subgraph and the
-sampler emits a `batch` vector. The sampler records each seed's local
-index at build time (a seed is always the first node of its block), and
-`seed_indices` exposes them. These tests pin that contract: one index per
-seed, each pointing at the first node of its batch block.
+sampler emits a `batch` vector. As in PyG, the seeds are the first nodes, in
+input order, followed by every subgraph's hop-1 nodes, and so on. These tests
+pin that contract: `seed_indices` is `0..num_seeds`, and `batch` leads with
+the same.
 """
 
 from __future__ import annotations
@@ -42,15 +42,11 @@ def test_disjoint_multiple_seeds(small_graph: Graph) -> None:
     assert sub.num_seeds == 3
     batch = np.asarray(sub.batch)
     assert batch is not None
-    # Batch vector is monotonic non-decreasing — the invariant the
-    # reconstruction relies on.
-    assert np.all(batch[:-1] <= batch[1:])
-    seed_indices = np.asarray(sub.seed_indices)
-    assert seed_indices.tolist() == sorted(seed_indices.tolist())
-    # First occurrence of each seed id 0,1,2 corresponds to indices in `batch`.
-    for sid in range(3):
-        first_occurrence = int(np.where(batch == sid)[0][0])
-        assert seed_indices[sid] == first_occurrence
+    # Seeds first, then each stage in seed order.
+    assert batch[:3].tolist() == [0, 1, 2]
+    assert np.all(batch[3:-1] <= batch[4:])
+    assert np.asarray(sub.seed_indices).tolist() == [0, 1, 2]
+    assert np.asarray(sub.nodes)[:3].tolist() == [0, 1, 2]
 
 
 def test_disjoint_empty_seeds(small_graph: Graph) -> None:
@@ -70,9 +66,9 @@ def test_disjoint_repeated_seed(small_graph: Graph) -> None:
     sub = NeighborSampler(small_graph, cfg).sample([0, 0])
     assert sub.num_seeds == 2
     batch = np.asarray(sub.batch)
-    # Each instance of seed 0 produces its own block, so batch is still
-    # monotonic but now has two distinct seed IDs (0 and 1).
-    assert np.all(batch[:-1] <= batch[1:])
+    # Each instance of seed 0 has its own node and its own subgraph.
+    assert np.asarray(sub.nodes)[:2].tolist() == [0, 0]
+    assert batch[:2].tolist() == [0, 1]
     assert int(batch.max()) == 1
 
 

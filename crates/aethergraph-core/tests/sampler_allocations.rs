@@ -1,18 +1,18 @@
 //! The sampler's per-call output buffers must not climb a reallocation ladder.
 //!
-//! `sample_neighbors` hands its filled node and edge buffers to the caller and
-//! swaps empty ones back in, so every call starts those arrays from scratch.
+//! `sample` hands its filled node and edge buffers to the caller and swaps
+//! empty ones back in, so every call starts those arrays from scratch.
 //! If the replacements come back at a fixed small capacity, each call regrows
 //! them by doubling — and a `realloc` that cannot extend in place copies the
 //! whole array. At three hops that is hundreds of thousands of elements copied
-//! several times over, across five parallel edge arrays.
+//! several times over, across three parallel edge arrays.
 //!
 //! Wall-clock timing of that effect is drowned out by machine noise on a busy
 //! host, so this pins the property directly: with the sampler reused across
 //! same-shaped batches, a steady-state call performs no output-buffer regrowth
 //! at all.
 
-use aethergraph_core::{Graph, NeighborSampler, NodeId, SamplingConfig, SubgraphType};
+use aethergraph_core::{Graph, NeighborSampler, NodeId, SamplingConfig, Seeds, SubgraphType};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -82,45 +82,48 @@ fn build_graph() -> Graph {
 /// all calls. The reserved headroom is what drives this to zero.
 ///
 /// Bidirectional and induced subgraphs rewrite the edge arrays after
-/// sampling, so their buffers are sized from the rewritten length. One test
-/// covers all three because the realloc counter is process-global.
+/// sampling, so their buffers are sized from the rewritten length; isolated
+/// seeds are laid out into buffers of known size. One test covers every mode
+/// because the realloc counter is process-global.
 #[test]
 fn steady_state_sampling_does_not_regrow_output_buffers() {
     let graph = build_graph();
-    let seeds: Vec<NodeId> = (0..2048).map(|i| (i * 97) % NUM_NODES as NodeId).collect();
+    let ids = (0..2048).map(|i| (i * 97) % NUM_NODES as NodeId);
+    let seeds = Seeds::new(ids.collect(), NUM_NODES).unwrap();
 
-    for subgraph_type in [
-        SubgraphType::Directional,
-        SubgraphType::Bidirectional,
-        SubgraphType::Induced,
+    for (subgraph_type, disjoint) in [
+        (SubgraphType::Directional, false),
+        (SubgraphType::Bidirectional, false),
+        (SubgraphType::Induced, false),
+        (SubgraphType::Directional, true),
     ] {
         let config = SamplingConfig {
             fanout: vec![15, 10],
-            replace: false,
             seed: Some(42),
             subgraph_type,
+            disjoint,
             ..Default::default()
         };
-        let mut sampler = NeighborSampler::new(&graph, config);
+        let mut sampler = NeighborSampler::new(&graph, config).unwrap();
 
         // Warm up outside the measured window. The output buffers are sized
         // from the previous call and settle after one, but the internal
         // scratch the sampler keeps across calls (the frontiers) only
         // reaches its high-water mark after a few batches have varied around
         // it.
-        let warm = sampler.sample_neighbors(&seeds);
+        let warm = sampler.sample(&seeds).unwrap();
         assert!(
             warm.num_edges() > 50_000,
             "{subgraph_type:?}: batch too small to exercise regrowth: {} edges",
             warm.num_edges(),
         );
         for _ in 0..8 {
-            let _ = sampler.sample_neighbors(&seeds);
+            let _ = sampler.sample(&seeds).unwrap();
         }
 
         COUNTING.store(true, Ordering::Relaxed);
         REALLOCS.store(0, Ordering::Relaxed);
-        let subgraph = sampler.sample_neighbors(&seeds);
+        let subgraph = sampler.sample(&seeds).unwrap();
         COUNTING.store(false, Ordering::Relaxed);
 
         let reallocs = REALLOCS.load(Ordering::Relaxed);

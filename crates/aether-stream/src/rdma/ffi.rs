@@ -12,8 +12,11 @@
 
 #![allow(non_camel_case_types)]
 
-// Re-export IbvMr and IbvPd from aether-mem so there's one canonical definition.
-pub use aether_mem::hooks::rdma::{IbvMr, IbvPd};
+// Defined once in aether-mem, whose registration hook needs them too.
+pub use aether_mem::hooks::rdma::{
+    IBV_ACCESS_LOCAL_WRITE, IBV_ACCESS_ON_DEMAND, IBV_ACCESS_REMOTE_ATOMIC, IBV_ACCESS_REMOTE_READ,
+    IBV_ACCESS_REMOTE_WRITE, IbvMr, IbvPd,
+};
 
 // ---------------------------------------------------------------------------
 // Opaque handles
@@ -86,16 +89,6 @@ pub struct IbvQp {
     pub qp_num: u32,
     _opaque: [u8; 0],
 }
-
-// ABI drift guard: `qp_num` is read by offset from the pointer `ibv_create_qp`
-// returns. Six 8-byte pointers + `handle` (u32) place it at byte 52.
-const _: () = assert!(core::mem::offset_of!(IbvQp, qp_num) == 52);
-
-// ABI drift guards for the re-exported `IbvMr` — `lkey()`/`rkey()` read these
-// by offset from the `ibv_reg_mr` pointer. `context`+`pd`+`addr`+`length`
-// (4×8) then `handle` (u32) place `lkey` at 36 and `rkey` at 40.
-const _: () = assert!(core::mem::offset_of!(IbvMr, lkey) == 36);
-const _: () = assert!(core::mem::offset_of!(IbvMr, rkey) == 40);
 
 // ---------------------------------------------------------------------------
 // QP init attributes
@@ -190,10 +183,6 @@ pub struct IbvQpAttr {
     _trailing_pad: u32,
 }
 
-const _: [(); 144] = [(); std::mem::size_of::<IbvQpAttr>()];
-const _: [(); 32] = [(); std::mem::size_of::<IbvAhAttr>()];
-const _: [(); 24] = [(); std::mem::size_of::<IbvGlobalRoute>()];
-
 // ---------------------------------------------------------------------------
 // Send work request
 // ---------------------------------------------------------------------------
@@ -269,14 +258,6 @@ pub union IbvSendWrUnion {
     _atomic_pad: [u8; 32],
 }
 
-// ABI drift guard: `struct ibv_send_wr` is 128 bytes on rdma-core (LP64). A
-// short Rust mirror makes `ibv_post_send` read past our allocation for opcodes
-// that touch the trailing unions. Pin the size so any layout change is a build
-// error, not silent memory corruption.
-const _: () = assert!(core::mem::size_of::<IbvSendWr>() == 128);
-// The wr union must cover the largest variant (atomic = 28 bytes, padded to 32).
-const _: () = assert!(core::mem::size_of::<IbvSendWrUnion>() == 32);
-
 /// Receive work request.
 ///
 /// Layout matches `struct ibv_recv_wr` in <infiniband/verbs.h>. A
@@ -290,10 +271,6 @@ pub struct IbvRecvWr {
     pub sg_list: *mut IbvSge,
     pub num_sge: i32,
 }
-
-// ABI drift guard: `struct ibv_recv_wr` is 32 bytes on rdma-core (LP64) —
-// 28 bytes of fields padded to pointer alignment.
-const _: () = assert!(core::mem::size_of::<IbvRecvWr>() == 32);
 
 // ---------------------------------------------------------------------------
 // Work completion
@@ -318,12 +295,6 @@ pub struct IbvWc {
     pub sl: u8,
     pub dlid_path_bits: u8,
 }
-
-// ABI drift guard: `struct ibv_wc` is u64 + 8×u32 + 2×u16 + 2×u8 = 46 bytes,
-// rounded to 48 by the u64's 8-byte alignment. `ibv_poll_cq` writes one full
-// `ibv_wc` per completion into our array, so an undersized mirror = the kernel
-// writing past our buffer.
-const _: () = assert!(core::mem::size_of::<IbvWc>() == 48);
 
 // ---------------------------------------------------------------------------
 // Port attributes (partial — only fields we need)
@@ -361,22 +332,78 @@ pub struct IbvPortAttr {
     pub active_speed_ex: u32,
 }
 
-// ABI drift guard: `struct ibv_port_attr` is 56 bytes on current rdma-core
-// (the trailing `active_speed_ex` sits at offset 52 after 2 bytes of padding
-// behind `port_cap_flags2`). `ibv_query_port` writes the full struct, so a
-// short mirror = a stack overrun on every query.
-const _: () = assert!(core::mem::size_of::<IbvPortAttr>() == 56);
-
 // ---------------------------------------------------------------------------
 // GID
 // ---------------------------------------------------------------------------
 
-/// 16-byte GID (Global Identifier) for RoCE / IB routing.
-#[repr(C)]
+/// 16-byte GID (Global Identifier) for RoCE / IB routing. Aligned like
+/// `union ibv_gid`, which libibverbs writes through.
+#[repr(C, align(8))]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IbvGid {
     pub raw: [u8; 16],
 }
+
+// ---------------------------------------------------------------------------
+// Layout pins
+// ---------------------------------------------------------------------------
+
+/// Pin a mirror's size and field offsets. `csrc/abi_assert.c` pins the
+/// installed C headers to the same numbers.
+macro_rules! pin_layout {
+    ($t:ty, $size:literal $(, $field:ident = $off:literal)* $(,)?) => {
+        const _: () = {
+            assert!(size_of::<$t>() == $size);
+            $(assert!(core::mem::offset_of!($t, $field) == $off);)*
+        };
+    };
+}
+
+pin_layout!(IbvQp, 56, qp_num = 52);
+pin_layout!(IbvMr, 48, lkey = 36, rkey = 40);
+pin_layout!(IbvCompChannel, 16, fd = 8);
+pin_layout!(IbvSge, 16, addr = 0, length = 8, lkey = 12);
+#[rustfmt::skip]
+pin_layout!(
+    IbvSendWr, 128,
+    wr_id = 0, next = 8, sg_list = 16, num_sge = 24, opcode = 28, send_flags = 32, imm_data = 36,
+    wr = 40,
+);
+pin_layout!(IbvSendWrRdma, 16, remote_addr = 0, rkey = 8);
+#[rustfmt::skip]
+pin_layout!(IbvSendWrAtomic, 32, remote_addr = 0, compare_add = 8, swap = 16, rkey = 24);
+pin_layout!(IbvRecvWr, 32, next = 8, sg_list = 16, num_sge = 24);
+#[rustfmt::skip]
+pin_layout!(
+    IbvWc, 48,
+    wr_id = 0, status = 8, opcode = 12, vendor_err = 16, byte_len = 20, imm_data = 24, qp_num = 28,
+);
+pin_layout!(IbvQpCap, 20, max_recv_wr = 4, max_inline_data = 16);
+#[rustfmt::skip]
+pin_layout!(
+    IbvQpInitAttr, 64,
+    send_cq = 8, recv_cq = 16, srq = 24, cap = 32, qp_type = 52, sq_sig_all = 56,
+);
+pin_layout!(IbvSrqInitAttr, 24, attr = 8);
+pin_layout!(IbvSrqAttr, 12, max_wr = 0, max_sge = 4);
+#[rustfmt::skip]
+pin_layout!(IbvGlobalRoute, 24, dgid = 0, sgid_index = 20, hop_limit = 21, traffic_class = 22);
+pin_layout!(
+    IbvAhAttr,
+    32,
+    dlid = 24,
+    sl = 26,
+    is_global = 29,
+    port_num = 30
+);
+#[rustfmt::skip]
+pin_layout!(
+    IbvQpAttr, 144,
+    path_mtu = 8, qkey = 16, rq_psn = 20, sq_psn = 24, dest_qp_num = 28, qp_access_flags = 32,
+    ah_attr = 56, pkey_index = 120, max_rd_atomic = 126, max_dest_rd_atomic = 127,
+    min_rnr_timer = 128, port_num = 129, timeout = 130, retry_cnt = 131, rnr_retry = 132,
+);
+pin_layout!(IbvPortAttr, 56, active_mtu = 8, lid = 34, link_layer = 46);
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -427,17 +454,6 @@ pub const IBV_SEND_FENCE: u32 = 1 << 0;
 pub const IBV_SEND_SIGNALED: u32 = 1 << 1;
 pub const IBV_SEND_SOLICITED: u32 = 1 << 2;
 pub const IBV_SEND_INLINE: u32 = 1 << 3;
-
-// Access flags (matches enum ibv_access_flags). Order matters — swapping
-// REMOTE_WRITE and REMOTE_READ silently grants writers the ability to
-// mutate the region when the caller asked for read-only.
-pub const IBV_ACCESS_LOCAL_WRITE: i32 = 1 << 0;
-pub const IBV_ACCESS_REMOTE_WRITE: i32 = 1 << 1;
-pub const IBV_ACCESS_REMOTE_READ: i32 = 1 << 2;
-pub const IBV_ACCESS_REMOTE_ATOMIC: i32 = 1 << 3;
-/// On-demand paging: the MR faults pages as the HCA touches them instead
-/// of pinning the whole range at registration.
-pub const IBV_ACCESS_ON_DEMAND: i32 = 1 << 6;
 
 // ODP capability masks from `ibv_query_device_ex` (enum
 // ibv_odp_general_caps and enum ibv_odp_transport_cap_bits).
@@ -545,12 +561,14 @@ unsafe extern "C" {
         context: *mut IbvContext,
         atomic_cap: *mut i32,
         max_qp_rd_atom: *mut i32,
+        max_qp_init_rd_atom: *mut i32,
     ) -> i32;
     // Shimmed so Rust never mirrors `struct ibv_device_attr_ex`.
     pub fn aether_ibv_query_odp_caps(
         context: *mut IbvContext,
         general_caps: *mut u64,
         rc_odp_caps: *mut u32,
+        vendor_id: *mut u32,
     ) -> i32;
 
     // Shared receive queue (real ABI symbols apart from the inline post).

@@ -14,7 +14,8 @@
 //! submission so file offsets are monotonically increasing, maximizing
 //! NVMe sequential prefetch.
 
-use crate::features::header::{FeatureDtype, parse_feature_header};
+use crate::features::header::{FeatureDtype, FeatureHeader, parse_feature_header};
+use crate::features::rows::RowIds;
 use crate::features::set_direct_io;
 use crate::graph::NodeId;
 use anyhow::{Context, Result, ensure};
@@ -234,8 +235,9 @@ pub fn gds_driver_close() {
 ///
 /// The feature data lives in the pre-registered GPU buffer at `device_ptr`.
 /// No host-side Vec is produced -- the caller feeds the pointer directly
-/// to a CUDA kernel or cuBLAS.
-pub struct GdsReadResult {
+/// to a CUDA kernel or cuBLAS. It borrows the store exclusively, since the
+/// next read may land on the same bytes.
+pub struct GdsReadResult<'a> {
     /// Device pointer to the start of the feature data in VRAM.
     pub device_ptr: u64,
     /// Number of nodes actually loaded.
@@ -244,6 +246,7 @@ pub struct GdsReadResult {
     pub feature_dim: usize,
     /// Data type of features in GPU memory.
     pub dtype: FeatureDtype,
+    _buffer: std::marker::PhantomData<&'a mut GdsFeatureStore>,
 }
 
 /// Threshold: batches smaller than this use single cuFileRead calls
@@ -309,14 +312,7 @@ pub struct GdsFeatureStore {
     file_handle: ffi::CUfileHandle,
     /// Keep the standard `File` alive so the fd remains valid.
     _file: File,
-    /// Number of nodes in the feature file.
-    num_nodes: usize,
-    /// Features per node.
-    feature_dim: usize,
-    /// Byte offset where feature payload starts in the file.
-    features_start_offset: u64,
-    /// Element data type (F32 or F16).
-    dtype: FeatureDtype,
+    header: FeatureHeader,
     /// Pre-allocated GPU buffer base pointer (owned by caller).
     gpu_buffer: *mut c_void,
     /// GPU buffer size in bytes.
@@ -372,7 +368,7 @@ impl GdsFeatureStore {
             );
         }
 
-        let feature_size = header.feature_dim * header.dtype.element_size();
+        let feature_size = header.feature_size;
         let required_buffer = max_batch_size
             .checked_mul(feature_size)
             .ok_or_else(|| anyhow::anyhow!("GPU buffer size overflow"))?;
@@ -438,10 +434,7 @@ impl GdsFeatureStore {
         Ok(Self {
             file_handle,
             _file: file,
-            num_nodes: header.num_nodes,
-            feature_dim: header.feature_dim,
-            features_start_offset: header.features_start_offset,
-            dtype: header.dtype,
+            header,
             gpu_buffer: gpu_ptr,
             gpu_buffer_size,
             max_batch_size,
@@ -451,17 +444,17 @@ impl GdsFeatureStore {
 
     /// Feature dimension per node.
     pub fn feature_dim(&self) -> usize {
-        self.feature_dim
+        self.header.feature_dim.get()
     }
 
     /// Number of nodes in the feature file.
     pub fn num_nodes(&self) -> usize {
-        self.num_nodes
+        self.header.num_nodes
     }
 
     /// Element data type.
     pub fn dtype(&self) -> FeatureDtype {
-        self.dtype
+        self.header.dtype
     }
 
     /// Maximum batch size.
@@ -469,26 +462,12 @@ impl GdsFeatureStore {
         self.max_batch_size
     }
 
-    /// Bytes per feature row (feature_dim * element_size).
-    fn feature_size(&self) -> usize {
-        self.feature_dim * self.dtype.element_size()
-    }
-
-    /// File byte offset of `node`'s feature row, with overflow checking.
-    fn file_offset(&self, node: NodeId) -> Result<i64> {
-        let off = (node as u64)
-            .checked_mul(self.feature_size() as u64)
-            .and_then(|o| o.checked_add(self.features_start_offset))
-            .ok_or_else(|| anyhow::anyhow!("file offset overflow for node {}", node))?;
-        i64::try_from(off).map_err(|_| anyhow::anyhow!("file offset exceeds i64 for node {}", node))
-    }
-
     /// Read features for `nodes` directly into the start of the GPU buffer.
     ///
     /// Returns a `GdsReadResult` with the device pointer and metadata.
     /// The features are packed contiguously in the caller's original node
     /// order: node\[0\]'s features at offset 0, node\[1\]'s at `feature_size`, etc.
-    pub fn get_batch(&self, nodes: &[NodeId]) -> Result<GdsReadResult> {
+    pub fn get_batch(&mut self, nodes: &[NodeId]) -> Result<GdsReadResult<'_>> {
         ensure!(
             nodes.len() <= self.max_batch_size,
             "batch size {} exceeds max {}",
@@ -496,24 +475,27 @@ impl GdsFeatureStore {
             self.max_batch_size,
         );
 
-        self.read_nodes_into(nodes, 0)?;
+        self.read_nodes_into(&self.header.check(nodes)?, 0)?;
 
         Ok(GdsReadResult {
             device_ptr: self.gpu_buffer as u64,
             num_nodes: nodes.len(),
-            feature_dim: self.feature_dim,
-            dtype: self.dtype,
+            feature_dim: self.header.feature_dim.get(),
+            dtype: self.header.dtype,
+            _buffer: std::marker::PhantomData,
         })
     }
 
     /// Read features for `nodes` into the GPU buffer at `dev_offset` bytes.
     ///
+    /// Several threads may read at once; the caller keeps the byte ranges of
+    /// concurrent calls disjoint, or their rows overwrite each other.
+    ///
     /// Returns the total number of bytes written to the GPU buffer.
     pub fn get_batch_into(&self, nodes: &[NodeId], dev_offset: usize) -> Result<usize> {
-        let feature_size = self.feature_size();
         let total_bytes = nodes
             .len()
-            .checked_mul(feature_size)
+            .checked_mul(self.header.feature_size)
             .ok_or_else(|| anyhow::anyhow!("batch byte size overflow"))?;
         let end = dev_offset
             .checked_add(total_bytes)
@@ -526,7 +508,7 @@ impl GdsFeatureStore {
             self.gpu_buffer_size,
         );
 
-        self.read_nodes_into(nodes, dev_offset)
+        self.read_nodes_into(&self.header.check(nodes)?, dev_offset)
     }
 
     /// Submit all reads via the cuFile batch API.
@@ -540,22 +522,12 @@ impl GdsFeatureStore {
     /// For very small batches (< 8 nodes) falls back to individual
     /// `cuFileRead` calls to avoid batch setup overhead.
     #[allow(unsafe_code)]
-    fn read_nodes_into(&self, nodes: &[NodeId], base_dev_offset: usize) -> Result<usize> {
+    fn read_nodes_into(&self, nodes: &RowIds<'_>, base_dev_offset: usize) -> Result<usize> {
         if nodes.is_empty() {
             return Ok(0);
         }
 
-        let feature_size = self.feature_size();
-
-        // Validate all nodes upfront.
-        for &node in nodes {
-            ensure!(
-                (node as usize) < self.num_nodes,
-                "node {} out of bounds (max {})",
-                node,
-                self.num_nodes,
-            );
-        }
+        let feature_size = self.header.feature_size;
 
         // Sort by node ID for sequential file access, tracking the original
         // index so output lands in the caller's expected order. Node and
@@ -577,14 +549,15 @@ impl GdsFeatureStore {
             return self.read_nodes_sequential(&sorted, feature_size, base_dev_offset);
         }
 
-        // Build the IO params array first, so an offset-overflow error comes
-        // before any handle exists. Cookies carry the entry index, which a
+        // Build the IO params array first, so an offset overflow in the GPU
+        // buffer errors before any handle exists. Cookies carry the entry index, which a
         // failed completion reports.
         let mut io_params: Vec<ffi::CUfileIOParams> = sorted
             .iter()
             .enumerate()
             .map(|(entry_idx, &(node, orig_idx))| {
-                let file_offset = self.file_offset(node)?;
+                // A row of the file, whose length fits off_t.
+                let file_offset = self.header.row_start(node) as i64;
                 let dev_offset = orig_idx
                     .checked_mul(feature_size)
                     .and_then(|o| o.checked_add(base_dev_offset))
@@ -632,6 +605,9 @@ impl GdsFeatureStore {
                         inflight.push_back(handle);
                         next = end;
                     }
+                    // Outstanding batches may be what the driver is short
+                    // of: reap one before blaming the size.
+                    Err(SubmitError::SetupRejected(_)) if !inflight.is_empty() => break,
                     // The configured io_batchsize is below this limit:
                     // halve and retry, remembering the size that works.
                     Err(SubmitError::SetupRejected(_)) if limit > 1 => {
@@ -774,7 +750,8 @@ impl GdsFeatureStore {
         let mut total_bytes: usize = 0;
 
         for &(node, orig_idx) in sorted {
-            let file_offset = self.file_offset(node)?;
+            // A row of the file, whose length fits off_t.
+            let file_offset = self.header.row_start(node) as i64;
             let dev_offset = orig_idx
                 .checked_mul(feature_size)
                 .and_then(|o| o.checked_add(base_dev_offset))

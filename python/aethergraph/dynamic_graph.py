@@ -14,7 +14,6 @@ import numpy as np
 import numpy.typing as npt
 
 from aethergraph._core import DynamicGraph as _DynamicGraph
-from aethergraph._ids import _to_uint32_ids
 
 if TYPE_CHECKING:
     from aethergraph._core import GraphSnapshot
@@ -71,10 +70,10 @@ class DynamicGraph:
     ) -> DynamicGraph:
         """Open a DynamicGraph backed by an append-only write-ahead log.
 
-        Existing records at ``path`` are replayed before this returns; if the
-        file ends in a torn record (mid-write crash), the trailing bytes are
-        truncated. Every subsequent ``insert_edge*`` call appends to the log
-        and fsyncs at writer-guard close.
+        Existing records at ``path`` are replayed before this returns; if a
+        crash left an unfinished commit at the end, it is cut off. Every
+        subsequent ``insert_edge*`` call appends to the log and returns once
+        its edges are durable.
 
         Args:
             path: WAL file path. Created if it does not exist.
@@ -82,14 +81,16 @@ class DynamicGraph:
             arena_mb: Arena capacity in megabytes.
 
         Returns:
-            DynamicGraph with ``current_epoch`` equal to the number of
-            replayed records, ready to accept new writers.
+            DynamicGraph holding every replayed edge. Replay is one commit,
+            so ``current_epoch`` is 1, or 0 if there was nothing to replay.
 
         Raises:
-            OSError: I/O failure opening, reading, or writing the WAL.
+            OSError: I/O failure opening, reading, or writing the WAL, or
+                another writer has it open.
             ValueError: File exists but is not a valid AetherGraph WAL, or
                 a replayed record exceeds ``num_vertices``.
-            RuntimeError: Arena filled up during replay.
+            RuntimeError: Records that were already durable are damaged (the
+                file is left as it is), or the arena filled up during replay.
         """
         obj = cls.__new__(cls)
         obj._inner = _DynamicGraph.open_with_wal(path, num_vertices, arena_mb)
@@ -114,8 +115,8 @@ class DynamicGraph:
 
         Args:
             num_vertices: Number of vertices.
-            src: Source vertex array. Range-checked and converted to uint32.
-            dst: Destination vertex array. Range-checked and converted to uint32.
+            src: Source vertex array. Integers of any width.
+            dst: Destination vertex array. Integers of any width.
             arena_mb: Arena capacity in megabytes.
 
         Returns:
@@ -127,15 +128,12 @@ class DynamicGraph:
                 a vertex >= num_vertices.
             RuntimeError: If the arena fills up.
         """
-        src_arr = _to_uint32_ids(src, "src")
-        dst_arr = _to_uint32_ids(dst, "dst")
-
         obj = cls.__new__(cls)
-        obj._inner = _DynamicGraph.from_edges(num_vertices, src_arr, dst_arr, arena_mb)
+        obj._inner = _DynamicGraph.from_edges(num_vertices, src, dst, arena_mb)
         return obj
 
     def insert_edge(self, src: int, dst: int) -> bool:
-        """Insert a directed edge from src to dst.
+        """Insert a directed edge from src to dst and commit it.
 
         Args:
             src: Source vertex ID.
@@ -145,17 +143,19 @@ class DynamicGraph:
             True if the edge was new, False if it already existed.
 
         Raises:
-            RuntimeError: If the arena is full.
+            RuntimeError: If the arena is full, or an earlier commit failed.
             ValueError: If src or dst is >= num_vertices.
+            OSError: If the WAL could not make the edge durable. The graph
+                takes no more writes; reopen it from the WAL.
         """
         return self._inner.insert_edge(src, dst)
 
     def insert_edges(self, src: npt.NDArray[Any], dst: npt.NDArray[Any]) -> int:
-        """Batch-insert edges from arrays.
+        """Batch-insert edges from arrays, in one commit.
 
         Args:
-            src: Source vertex array. Range-checked and converted to uint32.
-            dst: Destination vertex array. Range-checked and converted to uint32.
+            src: Source vertex array. Integers of any width.
+            dst: Destination vertex array. Integers of any width.
 
         Returns:
             Number of new edges inserted (duplicates are skipped).
@@ -163,12 +163,32 @@ class DynamicGraph:
         Raises:
             ValueError: If src and dst have different lengths, an ID is
                 negative or exceeds the uint32 range, or an edge references
-                a vertex >= num_vertices.
-            RuntimeError: If the arena is full.
+                a vertex >= num_vertices. Nothing is inserted.
+            RuntimeError: If the arena is full: the edges of some sources are
+                in, the rest are not, and inserting the batch again is safe.
+                Also if an earlier commit failed.
+            OSError: If the WAL could not make the batch durable. The graph
+                takes no more writes; reopen it from the WAL.
         """
-        src_arr = _to_uint32_ids(src, "src")
-        dst_arr = _to_uint32_ids(dst, "dst")
-        return self._inner.insert_edges(src_arr, dst_arr)
+        return self._inner.insert_edges(src, dst)
+
+    def compact(self, arena_mb: int | None = None) -> None:
+        """Repack every neighbor list into a fresh arena.
+
+        The way to keep inserting once the arena is full: pass a larger
+        ``arena_mb``. Needs the graph to itself, so release every
+        :class:`GraphSnapshot` first and make no other call on this graph
+        until it returns.
+
+        Args:
+            arena_mb: New arena capacity in megabytes. Default: unchanged.
+
+        Raises:
+            ValueError: If ``arena_mb`` is outside 1..32768.
+            RuntimeError: If a snapshot is alive, another call is running, or
+                the edges do not fit. The graph is unchanged.
+        """
+        self._inner.compact(arena_mb)
 
     @property
     def num_vertices(self) -> int:
@@ -229,8 +249,9 @@ class DynamicGraph:
     def snapshot(self) -> Graph:
         """Create a frozen CSR snapshot for use with NeighborLoader.
 
-        Collects all edges from the C-tree neighbor lists into a static
-        CSR graph. O(V + E) time -- call once per epoch, not per batch.
+        Copies exactly one commit into a static CSR graph, however many
+        inserts run meanwhile: the same as ``acquire().to_static()``.
+        O(V + E) time -- call once per epoch, not per batch.
 
         The returned Graph is completely independent of this DynamicGraph.
         Edges inserted after the snapshot is taken will not appear in it.

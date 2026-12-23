@@ -20,8 +20,9 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 aether-graph = { path = "../crates/aether-graph" }
 aethergraph-core = { path = "../crates/aethergraph-core" }
+crc32fast = "1.5"
 # `seed_corpus` binary deps: fixed-seed RNG + deterministic hash.
-rand = { version = "0.9", default-features = false, features = ["std", "std_rng"] }
+rand = { version = "0.10", default-features = false, features = ["std", "std_rng"] }
 twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }
 
 [dev-dependencies]

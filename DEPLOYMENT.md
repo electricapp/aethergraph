@@ -6,9 +6,9 @@ optimally on multi-socket machines.
 
 ## NUMA placement
 
-On a 2-socket trainer the sampler threads, the io_uring SQPOLL kernel thread,
-and the feature/graph mappings should all live on the socket that owns the NVMe
-drive and the NIC. Cross-socket traffic on the feature gather path costs 1.5-2x
+On a 2-socket trainer the sampler threads, the io_uring threads, and the
+feature/graph mappings should all live on the socket that owns the NVMe drive
+and the NIC. Cross-socket traffic on the feature gather path costs 1.5-2x
 latency per miss.
 
 Find the right socket:
@@ -27,13 +27,41 @@ numactl --cpunodebind=0 --membind=0 python train.py
 - `--membind` places the CSR and feature `mmap` pages on the local node. If the
   feature file is larger than one node's RAM, prefer `--interleave=all` for the
   mapping-heavy process instead — remote-hit latency beats reclaim thrash.
-- The io_uring SQPOLL poller is pinned via `AETHERGRAPH_SQPOLL_CPU=<cpu>`; pick
-  a core on the NVMe's socket that the sampler pool does not use.
 - `NeighborLoader(num_workers=N)` sizes the Rust sampler pool. Leave at least
-  the SQPOLL core plus one core for the feature-loader thread free of samplers.
+  one core for the feature reads free of samplers.
 - Lock pages for RDMA (`ulimit -l unlimited`) before process start; GPU and NIC
   should share a PCIe root complex for GPUDirect paths (check
   `nvidia-smi topo -m`).
+
+## io_uring polling
+
+Reads from NVMe go through io_uring, submitted by the thread that reads. A
+kernel thread can poll for submissions instead (SQPOLL, with IOPOLL on files
+opened O_DIRECT):
+
+```bash
+AETHERGRAPH_SQPOLL=1        # a poller for every ring
+AETHERGRAPH_SQPOLL_CPU=12   # the same, pinned to this CPU
+```
+
+Leave it off unless a measurement on your own host says otherwise. On a 4-core
+VM reading 4 KiB rows from a virtio disk:
+
+- Batches back to back: 1.9 to 16 times lower median latency without the poller.
+- Batches 5 ms apart: 5.9-7.8 ms of CPU per batch with it, a full core, against
+  0.1-2.2 ms without. Median latency ranged from 1.4 ms lower with it to 0.8 ms
+  higher.
+
+Real NVMe, and IOPOLL, which virtio does not support, were not measured. Each
+ring gets its own poller, up to four per open store, and one spins for up to a
+second after its last batch, so pin them to a core on the NVMe's socket that
+nothing else uses. `AETHERGRAPH_SQPOLL=0` turns polling off whatever the other
+variable says.
+
+Recent kernels count a ring's queues against the locked-memory limit
+(`ulimit -l`), as they do registered buffers. Under a low limit rings get
+shallower and buffers stay unregistered, with a warning each; raise the limit if
+you see one.
 
 ## Wheel variants
 
@@ -56,29 +84,38 @@ A separate free-threaded `cp314t` wheel is built without abi3, since the
 free-threaded ABI is not part of the stable ABI. The extension declares
 `gil_used = false`, so importing it on a no-GIL build does not re-enable the
 GIL: every class is `Send` and guards its state with Rust locks. On such a build
-`num_workers` scales with threads rather than processes, which removes the
-per-process copy of the feature matrix without needing the shared store below.
+`num_workers` scales with threads rather than processes, so workers share
+in-memory arrays directly, with no mapping or sealed copy needed.
 
 ## Huge pages
 
-Both the mmap paths and the in-memory CSR arrays request `MADV_HUGEPAGE`
+In-memory CSR arrays and the offsets of a mapped graph request `MADV_HUGEPAGE`
 themselves; make sure transparent huge pages are at least `madvise`:
 
 ```bash
 cat /sys/kernel/mm/transparent_hugepage/enabled   # want madvise or always
 ```
 
-At `never` the request is silently ignored and TB-scale random gathers stay
-dTLB-bound.
+At `never` the request is silently ignored and random offset lookups stay
+dTLB-bound. A mapped graph's edges are not advised: on a hugepage-advised file
+mapping every page fault reads 2 MiB, whatever `MADV_RANDOM` says.
 
 ## Feature memory across workers
 
-Each worker process mapping its own copy of the feature matrix is usually the
-largest avoidable line in a trainer's memory budget. Two ways out, both Linux:
+Workers that each read the feature matrix into their own arrays pay for it once
+per process, usually the largest avoidable line in a trainer's memory budget.
+`FeatureStore.load` already avoids that: it maps the file, so every process on
+the host reads the same page-cache pages. So do the loaders, for a feature file
+of at most half the machine's memory (or the container's cgroup v2 limit); a
+larger one they read through io_uring, around the cache. Two alternatives, both
+Linux, for when page-cache behaviour is not what you want:
 
-**One shared copy.** The parent seals the matrix into a memfd and serves the
-descriptor; each worker maps the same physical pages read-only. N workers then
-cost one copy.
+**A sealed shared copy.** The parent copies the matrix into a memfd, seals it,
+and serves the descriptor; each worker maps the same physical pages read-only.
+The kernel cannot drop those pages under memory pressure the way it drops file
+pages, and nothing can modify them while workers read. The price is RAM (or
+swap) for the whole matrix for as long as it is shared, on top of whatever the
+page cache holds of the file.
 
 ```python
 owner = SharedFeatureStore.publish("features.bin")

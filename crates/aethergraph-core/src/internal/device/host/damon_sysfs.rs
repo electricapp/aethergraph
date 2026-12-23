@@ -150,14 +150,18 @@ fn write_scheme(scheme: &Path, cfg: &DamonConfig) -> io::Result<()> {
         ));
     }
 
+    // A region is acted on only if its size, access count and age all fall in
+    // range, and the kernel starts every range at 0..=0.
     let access = scheme.join("access_pattern");
+    put(&access.join("sz").join("max"), u64::MAX)?;
     put(&access.join("nr_accesses").join("min"), 0)?;
     put(&access.join("nr_accesses").join("max"), s.max_accesses)?;
     // Age is counted in aggregation intervals, not ms.
     let age_intervals = s
         .min_age_ms
         .saturating_div(cfg.aggregation_interval_ms.max(1));
-    put(&access.join("age").join("min"), age_intervals)
+    put(&access.join("age").join("min"), age_intervals)?;
+    put(&access.join("age").join("max"), u64::MAX)
 }
 
 /// Write one sysfs value, naming the file in the error.
@@ -208,7 +212,8 @@ mod tests {
     use super::*;
 
     /// The directories the kernel creates as the `nr_*` counts are set,
-    /// with the count files already reading 1.
+    /// with the count files already reading 1 and the access pattern at its
+    /// initial 0..=0 ranges.
     fn kernel_tree(root: &Path, dest_knob: &str) {
         let kd = root.join("admin/kdamonds");
         let ctx = kd.join("0/contexts/0");
@@ -216,10 +221,14 @@ mod tests {
         for dir in [
             ctx.join("monitoring_attrs/intervals"),
             ctx.join("targets/0/regions/0"),
-            scheme.join("access_pattern/nr_accesses"),
-            scheme.join("access_pattern/age"),
         ] {
             fs::create_dir_all(dir).unwrap();
+        }
+        for range in ["sz", "nr_accesses", "age"] {
+            let dir = scheme.join("access_pattern").join(range);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("min"), "0\n").unwrap();
+            fs::write(dir.join("max"), "0\n").unwrap();
         }
         for count in [
             kd.join("nr_kdamonds"),
@@ -301,6 +310,28 @@ mod tests {
             "5"
         );
         assert_eq!(read(dir.path(), "admin/kdamonds/0/state"), "on");
+    }
+
+    /// The kernel acts on a region only when all three ranges contain it.
+    #[test]
+    fn a_cold_region_of_any_size_and_age_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        kernel_tree(dir.path(), "target_nid");
+        DamonSysfs::at(dir.path())
+            .apply_to_range(config(), 0..1 << 30)
+            .unwrap();
+        let within = |range: &str, value: u64| {
+            let edge = |end: &str| -> u64 {
+                let pattern = "admin/kdamonds/0/contexts/0/schemes/0/access_pattern";
+                read(dir.path(), &format!("{pattern}/{range}/{end}"))
+                    .parse()
+                    .unwrap()
+            };
+            (edge("min")..=edge("max")).contains(&value)
+        };
+        assert!(within("sz", 2 << 20) && within("sz", 1 << 40));
+        assert!(within("nr_accesses", 0) && !within("nr_accesses", 3));
+        assert!(within("age", 5) && within("age", 100_000) && !within("age", 4));
     }
 
     #[test]

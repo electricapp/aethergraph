@@ -1,39 +1,9 @@
-//! K4.3 — `IORING_REGISTER_PBUF_RING` provided-buffer descriptors.
+//! K4.3 — `IORING_REGISTER_PBUF_RING` provided-buffer registration.
 //!
-//! [`crate::internal::uring::UringHandle`] uses these types to register a
+//! [`crate::internal::uring::UringHandle`] uses this to register a
 //! userspace-backed descriptor ring and landing buffers, allowing the kernel
 //! to pick a landing buffer per completion without userspace free-list
-//! arbitration.
-//!
-//! The on-wire `io_uring_buf` entry is specified by the kernel ABI; packing
-//! it here keeps the integration surface unit-testable on any host.
-
-/// One entry in an `io_uring` provided-buffer ring (`struct io_uring_buf`).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IoUringBuf {
-    /// Absolute address of the landing buffer.
-    pub addr: u64,
-    /// Usable length in bytes.
-    pub len: u32,
-    /// Buffer id returned in the CQE (`flags >> IORING_CQE_BUFFER_SHIFT`).
-    pub bid: u16,
-    /// Reserved; must be zero on publish.
-    pub resv: u16,
-}
-
-impl IoUringBuf {
-    /// Build a ring entry for `bid` covering `[addr, addr+len)`.
-    #[must_use]
-    pub const fn new(addr: u64, len: u32, bid: u16) -> Self {
-        Self {
-            addr,
-            len,
-            bid,
-            resv: 0,
-        }
-    }
-}
+//! arbitration. The ring entry itself is `io_uring::types::BufRingEntry`.
 
 /// Registration parameters for `IORING_REGISTER_PBUF_RING`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,18 +42,7 @@ impl ProvidedBufferRingSpec {
 
 #[cfg(test)]
 mod tests {
-    use super::{IoUringBuf, ProvidedBufferRingSpec};
-    use std::mem::{align_of, offset_of, size_of};
-
-    #[test]
-    fn io_uring_buf_matches_kernel_abi_layout() {
-        assert_eq!(size_of::<IoUringBuf>(), 16);
-        assert_eq!(align_of::<IoUringBuf>(), 8);
-        assert_eq!(offset_of!(IoUringBuf, addr), 0);
-        assert_eq!(offset_of!(IoUringBuf, len), 8);
-        assert_eq!(offset_of!(IoUringBuf, bid), 12);
-        assert_eq!(offset_of!(IoUringBuf, resv), 14);
-    }
+    use super::ProvidedBufferRingSpec;
 
     #[test]
     fn provided_ring_requires_power_of_two_entries() {

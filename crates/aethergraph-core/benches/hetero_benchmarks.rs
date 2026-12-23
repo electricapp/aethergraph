@@ -7,8 +7,8 @@
 //! ```
 
 use aethergraph_core::graph::hetero::HeteroGraph;
-use aethergraph_core::loader::hetero_sampler::{HeteroNeighborSampler, HeteroSamplingConfig};
 use aethergraph_core::{Graph, NodeId};
+use aethergraph_core::{HeteroFanout, HeteroNeighborSampler, HeteroSamplingConfig, Seeds};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -97,24 +97,18 @@ fn reddit_graph() -> HeteroGraph {
 }
 
 fn make_config(graph: &HeteroGraph, fanout: &[usize]) -> HeteroSamplingConfig {
-    let mut per_type: Vec<Vec<usize>> = Vec::new();
-    for _ in 0..graph.edge_type_count() {
-        per_type.push(fanout.to_vec());
-    }
+    let per_type = vec![fanout.to_vec(); graph.edge_type_count()];
     HeteroSamplingConfig {
-        fanout: per_type,
+        fanout: HeteroFanout::new(&per_type).unwrap(),
         replace: false,
         seed: Some(42),
-        max_degree: Some(10_000),
-        num_hops: fanout.len(),
     }
 }
 
-fn random_seeds(count: usize, max: usize) -> Vec<NodeId> {
+fn random_seeds(count: usize, max: usize) -> Seeds {
     let mut rng = StdRng::seed_from_u64(99);
-    (0..count)
-        .map(|_| rng.random_range(0..max as NodeId))
-        .collect()
+    let ids = (0..count).map(|_| rng.random_range(0..max as NodeId));
+    Seeds::new(ids.collect(), max).unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -138,9 +132,9 @@ fn bench_hetero_sample_1hop(c: &mut Criterion) {
             BenchmarkId::from_parameter(batch_size),
             &seeds,
             |b, seeds| {
-                let mut sampler = HeteroNeighborSampler::new(&graph, config.clone());
+                let mut sampler = HeteroNeighborSampler::new(&graph, config.clone()).unwrap();
                 b.iter(|| {
-                    black_box(sampler.sample_neighbors(user_type, seeds));
+                    black_box(sampler.sample(user_type, seeds).unwrap());
                 });
             },
         );
@@ -165,9 +159,9 @@ fn bench_hetero_sample_2hop(c: &mut Criterion) {
             BenchmarkId::from_parameter(batch_size),
             &seeds,
             |b, seeds| {
-                let mut sampler = HeteroNeighborSampler::new(&graph, config.clone());
+                let mut sampler = HeteroNeighborSampler::new(&graph, config.clone()).unwrap();
                 b.iter(|| {
-                    black_box(sampler.sample_neighbors(user_type, seeds));
+                    black_box(sampler.sample(user_type, seeds).unwrap());
                 });
             },
         );
@@ -192,9 +186,9 @@ fn bench_hetero_sample_3hop(c: &mut Criterion) {
             BenchmarkId::from_parameter(batch_size),
             &seeds,
             |b, seeds| {
-                let mut sampler = HeteroNeighborSampler::new(&graph, config.clone());
+                let mut sampler = HeteroNeighborSampler::new(&graph, config.clone()).unwrap();
                 b.iter(|| {
-                    black_box(sampler.sample_neighbors(user_type, seeds));
+                    black_box(sampler.sample(user_type, seeds).unwrap());
                 });
             },
         );
@@ -207,8 +201,8 @@ fn bench_hetero_access_edges(c: &mut Criterion) {
     let config = make_config(&graph, &[15, 10]);
     let user_type = graph.node_type_id("user").unwrap();
     let seeds = random_seeds(128, graph.num_nodes(user_type));
-    let mut sampler = HeteroNeighborSampler::new(&graph, config);
-    let sub = sampler.sample_neighbors(user_type, &seeds);
+    let mut sampler = HeteroNeighborSampler::new(&graph, config).unwrap();
+    let sub = sampler.sample(user_type, &seeds).unwrap();
 
     let mut group = c.benchmark_group("hetero_access_edges");
     group.warm_up_time(std::time::Duration::from_millis(500));

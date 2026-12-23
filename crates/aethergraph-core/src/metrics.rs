@@ -49,36 +49,37 @@ pub struct MetricsSnapshot {
     pub prefetch: Option<PrefetchSummary>,
 }
 
-/// Snapshot of a [`PrefetchStats`] at one instant. `PrefetchStats` itself
-/// is mutable atomic state; this is the read-only roll-up.
+/// Snapshot of a [`PrefetchStats`] at one instant.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PrefetchSummary {
     pub hits: u64,
     pub misses: u64,
-    pub total: u64,
-    pub hit_rate: f64,
     pub sample_time_ns: u64,
     pub feature_load_time_ns: u64,
 }
 
 impl From<&PrefetchStats> for PrefetchSummary {
     fn from(stats: &PrefetchStats) -> Self {
-        let hits = stats.hits.load(Ordering::Relaxed);
-        let misses = stats.misses.load(Ordering::Relaxed);
-        let total = stats.total.load(Ordering::Relaxed);
         Self {
-            hits,
-            misses,
-            total,
-            // Derived from the values loaded above so the rate always agrees
-            // with the hits/total fields within this snapshot.
-            hit_rate: if total == 0 {
-                1.0
-            } else {
-                hits as f64 / total as f64
-            },
+            hits: stats.hits.load(Ordering::Relaxed),
+            misses: stats.misses.load(Ordering::Relaxed),
             sample_time_ns: stats.sample_time_ns.load(Ordering::Relaxed),
             feature_load_time_ns: stats.feature_load_time_ns.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl PrefetchSummary {
+    /// Batches delivered.
+    pub fn total(&self) -> u64 {
+        self.hits + self.misses
+    }
+
+    /// Fraction of deliveries that did not wait; 1.0 before the first.
+    pub fn hit_rate(&self) -> f64 {
+        match self.total() {
+            0 => 1.0,
+            total => self.hits as f64 / total as f64,
         }
     }
 }
@@ -91,12 +92,12 @@ impl MetricsSnapshot {
     pub fn collect(
         sampling: Option<&Arc<SamplingTelemetry>>,
         feature_load: Option<FeatureLoadTelemetry>,
-        prefetch: Option<&Arc<PrefetchStats>>,
+        prefetch: Option<&PrefetchStats>,
     ) -> Self {
         Self {
             sampling: sampling.map(|t| t.summary()),
             feature_load,
-            prefetch: prefetch.map(|p| PrefetchSummary::from(p.as_ref())),
+            prefetch: prefetch.map(PrefetchSummary::from),
         }
     }
 
@@ -180,13 +181,13 @@ impl MetricsSnapshot {
                 &mut out,
                 "aethergraph_prefetch_batches_total",
                 "Total batches processed by the prefetcher.",
-                p.total,
+                p.total(),
             );
             push_gauge(
                 &mut out,
                 "aethergraph_prefetch_hit_rate",
                 "Fraction of next() calls that did not wait.",
-                p.hit_rate,
+                p.hit_rate(),
             );
             push_counter(
                 &mut out,
@@ -245,16 +246,16 @@ mod tests {
 
     #[test]
     fn prefetch_summary_round_trips() {
-        let stats = Arc::new(PrefetchStats::default());
+        let stats = PrefetchStats::default();
         stats.hits.store(5, Ordering::Relaxed);
         stats.misses.store(1, Ordering::Relaxed);
-        stats.total.store(6, Ordering::Relaxed);
 
         let snap = MetricsSnapshot::collect(None, None, Some(&stats));
         let p = snap.prefetch.unwrap();
         assert_eq!(p.hits, 5);
         assert_eq!(p.misses, 1);
-        assert!((p.hit_rate - 5.0 / 6.0).abs() < 1e-9);
+        assert!((p.hit_rate() - 5.0 / 6.0).abs() < 1e-9);
+        assert_eq!(PrefetchSummary::default().hit_rate(), 1.0);
     }
 
     #[test]

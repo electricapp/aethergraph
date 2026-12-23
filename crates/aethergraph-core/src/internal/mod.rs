@@ -9,6 +9,7 @@ pub mod compressed_graph;
 /// from `KERNELS.md`.
 pub mod device;
 pub mod feature_codec;
+pub mod fork;
 pub mod genstamp;
 pub mod hint;
 pub mod mmap;

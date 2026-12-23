@@ -13,23 +13,35 @@ mod compact;
 mod ctree;
 mod dirty;
 mod embedding_cache;
+mod gate;
 mod graph;
 mod historical;
 pub mod ingest;
+mod latest;
+mod node;
 mod pad;
+mod parallel;
+mod set;
 mod snapshot;
 #[cfg(feature = "wal")]
 pub mod wal;
 mod writer;
 
-pub use arena::{Arena, ArenaWriter, ReadGuard, RecycleStats};
+/// What `gate` and `latest` synchronize with. The loom tests compile those
+/// files against their own `sync`.
+mod sync {
+    pub(crate) use std::sync::atomic::{AtomicU64, Ordering, fence};
+    pub(crate) use std::sync::{Arc, Mutex};
+}
+
+pub use arena::RecycleStats;
 pub use chunk::Chunk;
 pub use compact::CompactError;
-pub use ctree::{CTree, InsertResult};
 pub use embedding_cache::EmbeddingCache;
 pub use graph::DynamicGraph;
 pub use historical::{HistoricalBatch, HistoricalSampler};
+pub use set::CTreeSet;
 pub use snapshot::Snapshot;
 #[cfg(feature = "wal")]
 pub use wal::{EdgeRecord, ReplayOutcome, WalError, WalWriter, replay as replay_wal};
-pub use writer::{InsertError, SortedDsts, Writer, WriterError};
+pub use writer::{CommitError, InsertError, SortedDsts, Writer, WriterError};

@@ -1,5 +1,6 @@
 use aethergraph_core::{
-    Graph, NeighborSampler, NodeId, ParallelBatchSampler, SamplingConfig, Seeds, TemporalStrategy,
+    Draw, Graph, NeighborSampler, NodeId, ParallelBatchSampler, SamplingConfig, Seeds,
+    TemporalStrategy,
 };
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use rand::rngs::StdRng;
@@ -131,6 +132,10 @@ fn bench_degree_queries(c: &mut Criterion) {
     });
 }
 
+fn seeds(graph: &Graph, ids: Vec<NodeId>) -> Seeds {
+    Seeds::new(ids, graph.num_nodes()).unwrap()
+}
+
 fn bench_neighbor_sampling(c: &mut Criterion) {
     let mut group = c.benchmark_group("neighbor_sampling");
     let graph = generate_power_law_graph(10_000, 20);
@@ -139,32 +144,30 @@ fn bench_neighbor_sampling(c: &mut Criterion) {
     for &fanout in &[5, 10, 25] {
         let config = SamplingConfig {
             fanout: vec![fanout],
-            replace: false,
             seed: Some(42),
             ..Default::default()
         };
 
         group.bench_with_input(BenchmarkId::new("single_hop", fanout), &fanout, |b, _| {
-            let mut sampler = NeighborSampler::new(&graph, config.clone());
-            let seeds = vec![0, 100, 200, 300, 400]; // 5 seed nodes
+            let mut sampler = NeighborSampler::new(&graph, config.clone()).unwrap();
+            let seeds = seeds(&graph, vec![0, 100, 200, 300, 400]);
 
-            b.iter(|| black_box(sampler.sample_neighbors(black_box(&seeds))));
+            b.iter(|| black_box(sampler.sample(black_box(&seeds)).unwrap()));
         });
     }
 
     // Multi-hop sampling (GraphSAGE-style)
     let config = SamplingConfig {
         fanout: vec![25, 10],
-        replace: false,
         seed: Some(42),
         ..Default::default()
     };
 
     group.bench_function("two_hop_graphsage", |b| {
-        let mut sampler = NeighborSampler::new(&graph, config.clone());
-        let seeds = vec![0, 100, 200, 300, 400];
+        let mut sampler = NeighborSampler::new(&graph, config.clone()).unwrap();
+        let seeds = seeds(&graph, vec![0, 100, 200, 300, 400]);
 
-        b.iter(|| black_box(sampler.sample_neighbors(black_box(&seeds))));
+        b.iter(|| black_box(sampler.sample(black_box(&seeds)).unwrap()));
     });
 
     group.finish();
@@ -176,7 +179,6 @@ fn bench_parallel_sampling(c: &mut Criterion) {
 
     let config = SamplingConfig {
         fanout: vec![25, 10],
-        replace: false,
         seed: Some(42),
         ..Default::default()
     };
@@ -192,7 +194,7 @@ fn bench_parallel_sampling(c: &mut Criterion) {
 
     group.throughput(Throughput::Elements((batches.len() * 32) as u64));
     group.bench_function("parallel_100_batches", |b| {
-        let sampler = ParallelBatchSampler::new(&graph, config.clone());
+        let sampler = ParallelBatchSampler::new(&graph, config.clone()).unwrap();
 
         b.iter(|| black_box(sampler.sample_batches(black_box(&batches)).unwrap()));
     });
@@ -203,32 +205,31 @@ fn bench_parallel_sampling(c: &mut Criterion) {
 fn bench_sampling_with_vs_without_replacement(c: &mut Criterion) {
     let mut group = c.benchmark_group("sampling_strategy");
     let graph = generate_power_law_graph(10_000, 20);
-    let seeds = vec![0, 100, 200, 300, 400];
+    let seeds = seeds(&graph, vec![0, 100, 200, 300, 400]);
 
     // With replacement
     let config_with = SamplingConfig {
         fanout: vec![25],
-        replace: true,
+        draw: Draw::Uniform { replace: true },
         seed: Some(42),
         ..Default::default()
     };
 
     group.bench_function("with_replacement", |b| {
-        let mut sampler = NeighborSampler::new(&graph, config_with.clone());
-        b.iter(|| black_box(sampler.sample_neighbors(black_box(&seeds))));
+        let mut sampler = NeighborSampler::new(&graph, config_with.clone()).unwrap();
+        b.iter(|| black_box(sampler.sample(black_box(&seeds)).unwrap()));
     });
 
     // Without replacement
     let config_without = SamplingConfig {
         fanout: vec![25],
-        replace: false,
         seed: Some(42),
         ..Default::default()
     };
 
     group.bench_function("without_replacement", |b| {
-        let mut sampler = NeighborSampler::new(&graph, config_without.clone());
-        b.iter(|| black_box(sampler.sample_neighbors(black_box(&seeds))));
+        let mut sampler = NeighborSampler::new(&graph, config_without.clone()).unwrap();
+        b.iter(|| black_box(sampler.sample(black_box(&seeds)).unwrap()));
     });
 
     group.finish();
@@ -237,45 +238,47 @@ fn bench_sampling_with_vs_without_replacement(c: &mut Criterion) {
 fn bench_weighted_sampling(c: &mut Criterion) {
     let mut group = c.benchmark_group("weighted_sampling");
     let graph = generate_weighted_graph(10_000, 20);
-    let seeds: Vec<NodeId> = vec![0, 100, 200, 300, 400];
+    let seeds = seeds(&graph, vec![0, 100, 200, 300, 400]);
 
     // Baseline: unweighted
     let config_unweighted = SamplingConfig {
         fanout: vec![25, 10],
-        replace: false,
         seed: Some(42),
-        weighted: false,
         ..Default::default()
     };
     group.bench_function("unweighted_baseline", |b| {
-        let mut sampler = NeighborSampler::new(&graph, config_unweighted.clone());
-        b.iter(|| black_box(sampler.sample_neighbors(black_box(&seeds))));
+        let mut sampler = NeighborSampler::new(&graph, config_unweighted.clone()).unwrap();
+        b.iter(|| black_box(sampler.sample(black_box(&seeds)).unwrap()));
     });
 
     // Weighted without replacement (Efraimidis-Spirakis)
     let config_weighted = SamplingConfig {
         fanout: vec![25, 10],
-        replace: false,
+        draw: Draw::Weighted {
+            replace: false,
+            max_degree: None,
+        },
         seed: Some(42),
-        weighted: true,
         ..Default::default()
     };
     group.bench_function("weighted_no_replace", |b| {
-        let mut sampler = NeighborSampler::new(&graph, config_weighted.clone());
-        b.iter(|| black_box(sampler.sample_neighbors(black_box(&seeds))));
+        let mut sampler = NeighborSampler::new(&graph, config_weighted.clone()).unwrap();
+        b.iter(|| black_box(sampler.sample(black_box(&seeds)).unwrap()));
     });
 
     // Weighted with replacement (CDF binary search)
     let config_weighted_replace = SamplingConfig {
         fanout: vec![25, 10],
-        replace: true,
+        draw: Draw::Weighted {
+            replace: true,
+            max_degree: None,
+        },
         seed: Some(42),
-        weighted: true,
         ..Default::default()
     };
     group.bench_function("weighted_replace", |b| {
-        let mut sampler = NeighborSampler::new(&graph, config_weighted_replace.clone());
-        b.iter(|| black_box(sampler.sample_neighbors(black_box(&seeds))));
+        let mut sampler = NeighborSampler::new(&graph, config_weighted_replace.clone()).unwrap();
+        b.iter(|| black_box(sampler.sample(black_box(&seeds)).unwrap()));
     });
 
     group.finish();
@@ -284,61 +287,78 @@ fn bench_weighted_sampling(c: &mut Criterion) {
 fn bench_temporal_sampling(c: &mut Criterion) {
     let mut group = c.benchmark_group("temporal_sampling");
     let graph = generate_timestamped_graph(10_000, 20);
-    let seeds: Vec<NodeId> = vec![0, 100, 200, 300, 400];
+    let seeds = seeds(&graph, vec![0, 100, 200, 300, 400]);
     // Seed times: allow ~50% of edges through the temporal filter
     let mid_time = (graph.num_edges() as f64) * 0.001 * 0.5;
-    let input_times: Vec<f64> = seeds.iter().map(|_| mid_time).collect();
+    let timed_seeds = seeds
+        .clone()
+        .with_times(vec![mid_time; seeds.len()])
+        .unwrap();
 
     // Baseline: non-temporal
     let config_baseline = SamplingConfig {
         fanout: vec![25, 10],
-        replace: false,
         seed: Some(42),
         ..Default::default()
     };
     group.bench_function("non_temporal_baseline", |b| {
-        let mut sampler = NeighborSampler::new(&graph, config_baseline.clone());
-        b.iter(|| black_box(sampler.sample_neighbors(black_box(&seeds))));
+        let mut sampler = NeighborSampler::new(&graph, config_baseline.clone()).unwrap();
+        b.iter(|| black_box(sampler.sample(black_box(&seeds)).unwrap()));
     });
 
     // Temporal uniform
     let config_uniform = SamplingConfig {
         fanout: vec![25, 10],
-        replace: false,
+        draw: Draw::Temporal(TemporalStrategy::Uniform {
+            replace: false,
+            max_degree: None,
+        }),
         seed: Some(42),
-        temporal_strategy: Some(TemporalStrategy::Uniform),
         ..Default::default()
     };
     group.bench_function("temporal_uniform", |b| {
-        let mut sampler = NeighborSampler::new(&graph, config_uniform.clone());
-        b.iter(|| {
-            black_box(
-                sampler
-                    .sample_neighbors_temporal(black_box(&seeds), black_box(&input_times))
-                    .unwrap(),
-            )
-        });
+        let mut sampler = NeighborSampler::new(&graph, config_uniform.clone()).unwrap();
+        b.iter(|| black_box(sampler.sample(black_box(&timed_seeds)).unwrap()));
     });
 
     // Temporal last
     let config_last = SamplingConfig {
         fanout: vec![25, 10],
-        replace: false,
+        draw: Draw::Temporal(TemporalStrategy::Last),
         seed: Some(42),
-        temporal_strategy: Some(TemporalStrategy::Last),
         ..Default::default()
     };
     group.bench_function("temporal_last", |b| {
-        let mut sampler = NeighborSampler::new(&graph, config_last.clone());
-        b.iter(|| {
-            black_box(
-                sampler
-                    .sample_neighbors_temporal(black_box(&seeds), black_box(&input_times))
-                    .unwrap(),
-            )
-        });
+        let mut sampler = NeighborSampler::new(&graph, config_last.clone()).unwrap();
+        b.iter(|| black_box(sampler.sample(black_box(&timed_seeds)).unwrap()));
     });
 
+    group.finish();
+}
+
+/// One hub of 1M edges: time-sorted rows are searched, others scanned.
+fn bench_temporal_hub(c: &mut Criterion) {
+    let degree = 1_000_000usize;
+    let edges: Vec<(NodeId, NodeId)> = (1..=degree as NodeId).map(|d| (0, d)).collect();
+    let mut group = c.benchmark_group("temporal_hub");
+    for (order, reversed) in [("sorted", false), ("unsorted", true)] {
+        let mut graph = Graph::from_edges(degree + 1, &edges, None).unwrap();
+        let time = |i: usize| if reversed { degree - i } else { i } as f64;
+        graph
+            .set_timestamps((0..degree).map(time).collect())
+            .unwrap();
+        let config = SamplingConfig {
+            fanout: vec![10],
+            draw: Draw::Temporal(TemporalStrategy::Last),
+            seed: Some(42),
+            ..Default::default()
+        };
+        let seeds = seeds(&graph, vec![0]).with_times(vec![5e5]).unwrap();
+        group.bench_function(order, |b| {
+            let mut sampler = NeighborSampler::new(&graph, config.clone()).unwrap();
+            b.iter(|| black_box(sampler.sample(black_box(&seeds)).unwrap()));
+        });
+    }
     group.finish();
 }
 
@@ -348,14 +368,12 @@ fn bench_disjoint_sampling(c: &mut Criterion) {
 
     for &batch_size in &[5, 32, 128] {
         let mut rng = StdRng::seed_from_u64(42);
-        let seeds: Vec<NodeId> = (0..batch_size)
-            .map(|_| rng.random_range(0..10_000))
-            .collect();
+        let ids = (0..batch_size).map(|_| rng.random_range(0..10_000));
+        let seeds = seeds(&graph, ids.collect());
 
         // Baseline: shared dedup (normal)
         let config = SamplingConfig {
             fanout: vec![15, 10],
-            replace: false,
             seed: Some(42),
             ..Default::default()
         };
@@ -363,8 +381,8 @@ fn bench_disjoint_sampling(c: &mut Criterion) {
             BenchmarkId::new("shared", batch_size),
             &batch_size,
             |b, _| {
-                let mut sampler = NeighborSampler::new(&graph, config.clone());
-                b.iter(|| black_box(sampler.sample_neighbors(black_box(&seeds))));
+                let mut sampler = NeighborSampler::new(&graph, config.clone()).unwrap();
+                b.iter(|| black_box(sampler.sample(black_box(&seeds)).unwrap()));
             },
         );
 
@@ -373,8 +391,12 @@ fn bench_disjoint_sampling(c: &mut Criterion) {
             BenchmarkId::new("disjoint", batch_size),
             &batch_size,
             |b, _| {
-                let mut sampler = NeighborSampler::new(&graph, config.clone());
-                b.iter(|| black_box(sampler.sample_neighbors_disjoint(black_box(&seeds), None)));
+                let config = SamplingConfig {
+                    disjoint: true,
+                    ..config.clone()
+                };
+                let mut sampler = NeighborSampler::new(&graph, config).unwrap();
+                b.iter(|| black_box(sampler.sample(black_box(&seeds)).unwrap()));
             },
         );
     }
@@ -418,13 +440,12 @@ fn bench_sampling_reordered(c: &mut Criterion) {
 
     let config = SamplingConfig {
         fanout: vec![25, 10],
-        replace: false,
         seed: Some(42),
         ..Default::default()
     };
 
     let mut rng = StdRng::seed_from_u64(99);
-    let seeds: Vec<NodeId> = (0..512).map(|_| rng.random_range(0..100_000)).collect();
+    let ids: Vec<NodeId> = (0..512).map(|_| rng.random_range(0..100_000)).collect();
 
     // Remap seeds for reordered graph
     let inv_perm: Vec<u32> = {
@@ -434,16 +455,18 @@ fn bench_sampling_reordered(c: &mut Criterion) {
         }
         inv
     };
-    let reordered_seeds: Vec<NodeId> = seeds.iter().map(|&s| inv_perm[s as usize]).collect();
+    let mapped = ids.iter().map(|&s| inv_perm[s as usize]).collect();
+    let reordered_seeds = seeds(&reordered, mapped);
+    let seeds = seeds(&graph, ids);
 
     group.bench_function("original", |b| {
-        let mut sampler = NeighborSampler::new(&graph, config.clone());
-        b.iter(|| black_box(sampler.sample_neighbors(black_box(&seeds))));
+        let mut sampler = NeighborSampler::new(&graph, config.clone()).unwrap();
+        b.iter(|| black_box(sampler.sample(black_box(&seeds)).unwrap()));
     });
 
     group.bench_function("rabbit_reordered", |b| {
-        let mut sampler = NeighborSampler::new(&reordered, config.clone());
-        b.iter(|| black_box(sampler.sample_neighbors(black_box(&reordered_seeds))));
+        let mut sampler = NeighborSampler::new(&reordered, config.clone()).unwrap();
+        b.iter(|| black_box(sampler.sample(black_box(&reordered_seeds)).unwrap()));
     });
 
     group.finish();
@@ -459,6 +482,7 @@ criterion_group!(
     bench_sampling_with_vs_without_replacement,
     bench_weighted_sampling,
     bench_temporal_sampling,
+    bench_temporal_hub,
     bench_disjoint_sampling,
     bench_rabbit_reorder,
     bench_sampling_reordered,

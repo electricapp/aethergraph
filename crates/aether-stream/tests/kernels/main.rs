@@ -6,6 +6,7 @@
 
 mod decompress;
 mod persistent;
+mod pool;
 mod quant;
 mod sampler;
 mod tma;
@@ -22,6 +23,16 @@ fn cuda_device_probe() {
         Some(_) => eprintln!("CUDA device 0 available"),
         None => eprintln!("skipping: no CUDA device"),
     }
+}
+
+/// Report a missing toolkit: a skip on a workstation, a failure where CI
+/// says it is installed.
+fn toolkit_missing(what: &str) {
+    assert!(
+        std::env::var_os("AETHER_REQUIRE_CUDA_TOOLKIT").is_none(),
+        "AETHER_REQUIRE_CUDA_TOOLKIT is set, but there is {what}"
+    );
+    eprintln!("skipping: {what}");
 }
 
 /// Compile one unit at [`NVRTC_ARCH_FLOOR`]; `None` when this box has no
@@ -41,7 +52,7 @@ fn compile_at_floor(name: &str, src: &str) -> Option<Ptx> {
                 || text.contains("library not found")
                 || text.contains("cannot open shared object")
             {
-                eprintln!("skipping {name}: no nvrtc ({text})");
+                toolkit_missing(&format!("no nvrtc ({text})"));
                 return None;
             }
             panic!("nvrtc rejected {name} at {NVRTC_ARCH_FLOOR}: {text}");
@@ -49,11 +60,24 @@ fn compile_at_floor(name: &str, src: &str) -> Option<Ptx> {
     }
 }
 
+/// Whether libnvrtc can be loaded. cudarc panics on first use otherwise.
+fn nvrtc_present() -> bool {
+    // SAFETY: only looks for the library; no symbol is called.
+    let present = unsafe { cudarc::nvrtc::sys::is_culib_present() };
+    if !present {
+        toolkit_missing("no libnvrtc");
+    }
+    present
+}
+
 /// Compile every `.cu` unit. NVRTC needs no device, so this catches a broken
 /// kernel source on any box with the toolkit rather than on the next box
 /// with a GPU.
 #[test]
 fn nvrtc_compiles_every_unit() {
+    if !nvrtc_present() {
+        return;
+    }
     for (name, src) in nvrtc_units() {
         if compile_at_floor(name, src).is_none() {
             return;
@@ -72,7 +96,10 @@ fn nvrtc_compiles_every_unit() {
 fn ptxas_assembles_every_unit() {
     let arch = NVRTC_ARCH_FLOOR.replace("compute_", "sm_");
     if Command::new("ptxas").arg("--version").output().is_err() {
-        eprintln!("skipping: ptxas not on PATH");
+        toolkit_missing("no ptxas on PATH");
+        return;
+    }
+    if !nvrtc_present() {
         return;
     }
     let dir = std::env::temp_dir().join("aethergraph-ptxas");

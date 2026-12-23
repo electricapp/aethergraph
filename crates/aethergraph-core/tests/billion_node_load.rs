@@ -1,4 +1,4 @@
-//! TEST_PLAN R2 — billion-node mmap load works at scale.
+//! Billion-node mmap load works at scale.
 //!
 //! Gated on `AETHER_BIG_GRAPH=<path>`; if the file isn't there, the test
 //! streams a synthetic CSR graph to that path first. Defaults: 1B nodes,
@@ -11,10 +11,10 @@
 //!         cargo test --release -p aethergraph-core --test billion_node_load \
 //!         -- --nocapture --ignored
 
-use aethergraph_core::{GraphValidationMode, load_graph, load_graph_mmap};
+use aethergraph_core::{GraphValidationMode, LoadOptions, graph_info, load_graph, load_graph_with};
 use rand::{RngExt, SeedableRng, rngs::SmallRng};
 use std::fs::OpenOptions;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::Instant;
 
@@ -46,16 +46,21 @@ fn generate_synthetic(path: &Path, num_nodes: usize, avg_degree: u32, seed: u64)
         .open(path)
         .expect("create output file");
     let mut w = BufWriter::with_capacity(16 * 1024 * 1024, file);
+    let mut crc = crc32fast::Hasher::new();
 
-    // Header: magic, version, num_nodes, num_edges, has_weights=0, checksum=0.
-    // checksum=0 means "absent" — checksums are optional and load_graph
-    // accepts files without one.
+    // Header: magic, version, num_nodes, num_edges, flags=0, then the
+    // checksum of everything else, written last.
     let mut header = [0u8; GRAPH_HEADER_SIZE];
     header[0..4].copy_from_slice(&GRAPH_MAGIC.to_le_bytes());
     header[4..8].copy_from_slice(&GRAPH_VERSION.to_le_bytes());
     header[8..16].copy_from_slice(&(num_nodes as u64).to_le_bytes());
     header[16..24].copy_from_slice(&num_edges.to_le_bytes());
     w.write_all(&header).unwrap();
+    crc.update(&header[..28]);
+    let mut put = |bytes: &[u8]| {
+        crc.update(bytes);
+        w.write_all(bytes).unwrap();
+    };
 
     // Offsets: uniform degree → offsets[i] = i * avg_degree. Length N+1.
     let chunk = 1_000_000usize;
@@ -67,7 +72,7 @@ fn generate_synthetic(path: &Path, num_nodes: usize, avg_degree: u32, seed: u64)
             let off = ((i + j) as u64) * u64::from(avg_degree);
             buf[j * 8..j * 8 + 8].copy_from_slice(&off.to_le_bytes());
         }
-        w.write_all(&buf[..n * 8]).unwrap();
+        put(&buf[..n * 8]);
         i += n;
     }
 
@@ -82,12 +87,15 @@ fn generate_synthetic(path: &Path, num_nodes: usize, avg_degree: u32, seed: u64)
             let v: u32 = rng.random_range(0..num_nodes as u32);
             ebuf[j * 4..j * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
-        w.write_all(&ebuf[..n * 4]).unwrap();
+        put(&ebuf[..n * 4]);
         emitted += n as u64;
     }
+    // Sections are padded to 8 bytes.
+    put(&[0; 4][..(num_edges % 2 * 4) as usize]);
 
-    w.flush().unwrap();
-    let file = w.into_inner().unwrap();
+    let mut file = w.into_inner().unwrap();
+    file.seek(SeekFrom::Start(28)).unwrap();
+    file.write_all(&crc.finalize().to_le_bytes()).unwrap();
     file.sync_all().unwrap();
 
     let size = std::fs::metadata(path).unwrap().len();
@@ -130,6 +138,7 @@ fn billion_node_mmap_load_and_walk() {
     eprintln!("load_graph (OffsetsOnly): {default_secs:.3}s");
 
     assert_eq!(g.num_nodes(), num_nodes, "num_nodes mismatch");
+    assert_eq!(graph_info(&path).expect("graph_info").num_nodes, num_nodes);
     let expected_edges = (num_nodes as u64) * u64::from(avg_degree);
     assert_eq!(
         g.num_edges() as u64,
@@ -141,7 +150,11 @@ fn billion_node_mmap_load_and_walk() {
     drop(g);
 
     let t0 = Instant::now();
-    let g = load_graph_mmap(&path, GraphValidationMode::HeaderOnly).expect("load_graph HeaderOnly");
+    let header_only = LoadOptions {
+        validation: Some(GraphValidationMode::HeaderOnly),
+        ..Default::default()
+    };
+    let g = load_graph_with(&path, header_only).expect("load_graph HeaderOnly");
     let header_only_secs = t0.elapsed().as_secs_f64();
     eprintln!("load_graph (HeaderOnly):  {header_only_secs:.3}s");
 

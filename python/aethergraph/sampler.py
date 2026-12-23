@@ -1,33 +1,19 @@
-"""High-level Python API for graph sampling.
+"""Sampling configuration and the samplers that take it.
 
-This module provides Pythonic wrappers around the Rust sampling implementations.
+The samplers hold a Rust sampler built from a :class:`SamplingConfig`; the
+subgraphs they return are the Rust :class:`SampledSubgraph` itself.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
 import numpy.typing as npt
 
-from aethergraph._core import (
-    NeighborSampler as _NeighborSampler,
-)
-from aethergraph._core import (
-    ParallelBatchSampler as _ParallelBatchSampler,
-)
-from aethergraph._core import (
-    SampledSubgraph as _SampledSubgraph,
-)
-from aethergraph._core import (
-    SamplingConfig as _SamplingConfig,
-)
-from aethergraph._core import (
-    SamplingError,
-    SamplingTelemetry,
-)
+from aethergraph import _core
+from aethergraph._core import SampledSubgraph, SamplingError, SamplingTelemetry
 from aethergraph._types import SubgraphType, TemporalStrategy
 from aethergraph.graph import Graph
 
@@ -50,12 +36,14 @@ class SamplingConfig:
 
     Attributes:
         num_neighbors: Number of neighbors to sample per node at each hop.
-            For example, [25, 10] samples 25 neighbors at hop 1 and 10 at hop 2.
+            For example, [25, 10] samples 25 neighbors at hop 1 and 10 at hop 2;
+            -1 takes every neighbor once.
         replace: Whether to sample with replacement.
         seed: Random seed for reproducibility. None uses random seed.
         max_degree: Degree above which a node counts as a hub. Uniform draws
-            never cap; weighted and uniform-temporal sampling draw from
-            ``max_degree`` random positions of a hub's row. None never caps.
+            never cap. Weighted draws, and uniform-temporal draws from rows
+            not stored in time order, consider ``max_degree`` random
+            positions of a hub's row. None never caps.
         cumulative: When ``False`` (the default, PyG semantics), each hop
             expands only the nodes the previous hop discovered. When
             ``True``, each hop re-expands every node seen so far, adding only
@@ -68,6 +56,7 @@ class SamplingConfig:
         track_edge_ids: Whether to track original edge IDs in sampled subgraph.
         temporal_strategy: ``"uniform"`` or ``"last"`` to enable temporal
             sampling; ``None`` disables it. Requires `Graph.set_timestamps`.
+            As in PyG, temporal sampling is always disjoint.
         disjoint: When ``True``, each seed produces its own isolated subgraph
             (no node dedup across seeds). The returned subgraph carries a
             ``batch`` vector mapping each node to its seed index.
@@ -102,19 +91,20 @@ class SamplingConfig:
         """Validate every field through the Rust constructor.
 
         Raises:
-            ValueError: If num_neighbors is empty or has a negative value,
-                max_degree is non-positive, or subgraph_type /
-                temporal_strategy is not a known value.
+            ValueError: If num_neighbors is empty or has a value below -1,
+                max_degree is non-positive, subgraph_type /
+                temporal_strategy is not a known value, or temporal_strategy
+                is combined with weighted, or ``"last"`` with replace.
         """
         self._to_rust()
 
-    def _to_rust(self) -> _SamplingConfig:
+    def _to_rust(self) -> _core.SamplingConfig:
         """Convert to Rust SamplingConfig.
 
         Returns:
             Rust SamplingConfig instance with equivalent settings.
         """
-        return _SamplingConfig(
+        return _core.SamplingConfig(
             num_neighbors=self.num_neighbors,
             replace=self.replace,
             seed=self.seed,
@@ -130,122 +120,6 @@ class SamplingConfig:
         )
 
 
-class SampledSubgraph:
-    """A sampled subgraph containing nodes and edges.
-
-    Thin typed wrapper around the Rust SampledSubgraph; every data accessor is
-    a property that forwards to the underlying Rust getter. The Rust class is
-    also accessible directly via `aethergraph._core.SampledSubgraph` for code
-    that prefers to avoid the wrapper.
-
-    Example:
-        >>> sampler = Sampler(graph, SamplingConfig(num_neighbors=[10, 5]))
-        >>> subgraph = sampler.sample([0, 1, 2])
-        >>> print(f"Sampled {subgraph.num_nodes} nodes and {subgraph.num_edges} edges")
-        >>> edge_index = subgraph.edge_index
-    """
-
-    _inner: _SampledSubgraph
-
-    def __init__(self, inner: _SampledSubgraph) -> None:
-        self._inner = inner
-
-    @property
-    def num_nodes(self) -> int:
-        """Number of unique nodes in the subgraph."""
-        return self._inner.num_nodes
-
-    @property
-    def num_edges(self) -> int:
-        """Number of edges in the subgraph."""
-        return self._inner.num_edges
-
-    @property
-    def num_seeds(self) -> int:
-        """Number of seed nodes used to produce this subgraph."""
-        return self._inner.num_seeds
-
-    @property
-    def nodes(self) -> npt.NDArray[np.int64]:
-        """All node IDs (dtype=int64 to match PyTorch's index dtype)."""
-        return self._inner.nodes
-
-    @property
-    def seeds(self) -> npt.NDArray[np.int64]:
-        """Seed node IDs (dtype=int64)."""
-        return self._inner.seeds
-
-    @property
-    def edge_index(self) -> npt.NDArray[np.int64]:
-        """Edge index `[2, num_edges]` with global node IDs (dtype=int64).
-
-        PyG's source-to-target order: row 0 is the sampled neighbor, row 1
-        the node that sampled it, so messages flow toward the seeds.
-        """
-        return self._inner.edge_index
-
-    @property
-    def edge_index_local(self) -> npt.NDArray[np.int64]:
-        """`edge_index` with local IDs in `[0, num_nodes)` (dtype=int64)."""
-        return self._inner.edge_index_local
-
-    @property
-    def edge_ids(self) -> npt.NDArray[np.int64]:
-        """Global edge IDs (positions in the CSR edges array, dtype=int64)."""
-        return self._inner.edge_ids
-
-    @property
-    def seed_indices(self) -> npt.NDArray[np.int64]:
-        """Indices of seeds inside `nodes` (dtype=int64)."""
-        return self._inner.seed_indices
-
-    @property
-    def batch(self) -> npt.NDArray[np.int64] | None:
-        """Per-node seed index (disjoint mode only), else `None`."""
-        return self._inner.batch
-
-    @property
-    def num_sampled_nodes_per_hop(self) -> list[int]:
-        """PyG's layout: ``[seed nodes, hop 1 new nodes, ..., hop k new nodes]``."""
-        return self._inner.num_sampled_nodes_per_hop
-
-    @property
-    def num_sampled_edges_per_hop(self) -> list[int]:
-        """PyG's layout: edges each hop sampled, one entry per hop."""
-        return self._inner.num_sampled_edges_per_hop
-
-    def to_dict(self) -> dict[str, Any]:
-        """Dictionary view: `{num_nodes, num_edges, nodes, seeds, edge_index}`."""
-        return self._inner.to_dict()
-
-    def to_arrow(self) -> Any:
-        """Convert to PyArrow `RecordBatch`es.
-
-        Returns a `dict[str, pyarrow.RecordBatch]` with keys `"edges"`
-        (length E, columns `edge_src` / `edge_dst` / `edge_id`), `"nodes"`
-        (length N, column `nodes`), and `"seeds"` (length S, column `seeds`).
-        Three batches rather than one because Arrow `RecordBatch` requires
-        equal-length columns.
-
-        Requires pyarrow.
-        """
-        return self._inner.to_arrow()
-
-    def __repr__(self) -> str:
-        return (
-            f"SampledSubgraph(num_nodes={self.num_nodes}, "
-            f"num_edges={self.num_edges}, "
-            f"num_seeds={self.num_seeds})"
-        )
-
-    def __str__(self) -> str:
-        return self.__repr__()
-
-    def __len__(self) -> int:
-        """`len(subgraph)` returns the node count (matches PyG convention)."""
-        return self.num_nodes
-
-
 class Sampler:
     """High-level neighborhood sampler for GNN training.
 
@@ -259,7 +133,6 @@ class Sampler:
             snapshot kept for inspection only — the Rust sampler holds its own
             copy, so mutating this attribute after construction has no effect
             on sampling. Build a new Sampler to change parameters.
-        _inner: The underlying Rust NeighborSampler instance.
 
     Example:
         >>> from aethergraph import Graph, Sampler, SamplingConfig
@@ -273,7 +146,6 @@ class Sampler:
 
     graph: Graph
     config: SamplingConfig
-    _inner: _NeighborSampler
 
     def __init__(self, graph: Graph, config: SamplingConfig) -> None:
         """Initialize a neighborhood sampler.
@@ -289,10 +161,7 @@ class Sampler:
         """
         self.graph = graph
         self.config = config
-        self._inner = _NeighborSampler(
-            graph,
-            config._to_rust(),
-        )
+        self._inner = _core.NeighborSampler(graph, config._to_rust())
 
     def sample(
         self,
@@ -302,10 +171,8 @@ class Sampler:
         """Sample k-hop neighborhoods for a batch of seed nodes.
 
         Args:
-            seeds: Seed node IDs. Accepts numpy `uint32` arrays (copied
-                directly), numpy `int64` arrays, or any Python sequence of
-                ints; every ID must be below the graph's node count. Dispatch
-                and range checks happen at the FFI boundary, not here.
+            seeds: Seed node IDs: an integer numpy array, a CPU tensor, or a
+                sequence of ints, each below the graph's node count.
             input_times: Per-seed time bounds (`float64`, one per seed) under
                 temporal sampling. ``None`` leaves every seed unbounded.
 
@@ -313,16 +180,16 @@ class Sampler:
             SampledSubgraph containing the sampled nodes and edges.
 
         Raises:
-            SamplingError: A seed is outside the graph, or `input_times` is
-                given without a temporal strategy or with the wrong length.
+            SamplingError: A seed is outside the graph, `input_times` is
+                given without a temporal strategy, with the wrong length or a
+                NaN, or a visited node's edge weights cannot be sampled from.
 
         Example:
             >>> sampler = Sampler(graph, SamplingConfig(num_neighbors=[25, 10]))
             >>> subgraph = sampler.sample([0, 1, 2, 3])
             >>> print(f"Sampled {subgraph.num_nodes} nodes from 4 seeds")
         """
-        rust_subgraph = self._inner.sample(seeds, input_times=input_times)
-        return SampledSubgraph(rust_subgraph)
+        return self._inner.sample(seeds, input_times=input_times)
 
     def __repr__(self) -> str:
         """Return string representation of the sampler."""
@@ -346,7 +213,6 @@ class ParallelBatchSampler:
             snapshot kept for inspection only — the Rust sampler holds its own
             copy, so mutating this attribute after construction has no effect
             on sampling. Build a new ParallelBatchSampler to change parameters.
-        _inner: The underlying Rust ParallelBatchSampler instance.
 
     Example:
         >>> graph = Graph.load("graph.bin")
@@ -359,7 +225,6 @@ class ParallelBatchSampler:
 
     graph: Graph
     config: SamplingConfig
-    _inner: _ParallelBatchSampler
 
     def __init__(self, graph: Graph, config: SamplingConfig) -> None:
         """Initialize a parallel batch sampler.
@@ -371,12 +236,13 @@ class ParallelBatchSampler:
         """
         self.graph = graph
         self.config = config
-        self._inner = _ParallelBatchSampler(
-            graph,
-            config._to_rust(),
-        )
+        self._inner = _core.ParallelBatchSampler(graph, config._to_rust())
 
-    def sample_batches(self, batches: list[SeedInput]) -> list[SampledSubgraph]:
+    def sample_batches(
+        self,
+        batches: list[SeedInput],
+        input_times: list[npt.NDArray[np.float64]] | None = None,
+    ) -> list[SampledSubgraph]:
         """Sample neighborhoods for multiple batches in parallel.
 
         Args:
@@ -384,6 +250,8 @@ class ParallelBatchSampler:
                 or ``int64`` arrays — they cross the FFI boundary as a single
                 bulk slice copy. Python ``list[int]`` also works but pays a
                 per-element unboxing cost.
+            input_times: One array of per-seed time bounds per batch, under
+                temporal sampling. ``None`` leaves every seed unbounded.
 
         Returns:
             List of SampledSubgraphs, one per input batch.
@@ -395,8 +263,7 @@ class ParallelBatchSampler:
             >>> for i, subgraph in enumerate(subgraphs):
             ...     print(f"Batch {i}: {subgraph.num_nodes} nodes")
         """
-        rust_subgraphs = self._inner.sample_batches(batches)
-        return [SampledSubgraph(sg) for sg in rust_subgraphs]
+        return self._inner.sample_batches(batches, input_times=input_times)
 
     def __repr__(self) -> str:
         """Return string representation of the sampler."""

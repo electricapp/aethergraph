@@ -18,6 +18,7 @@ use super::slab::RowSlab;
 use crate::graph::NodeId;
 use ahash::AHashMap;
 use rustc_hash::FxHashSet;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Sentinel for "no entry" in the intrusive queue links.
@@ -29,10 +30,12 @@ const NIL: u32 = u32::MAX;
 /// own — [`RowSlab`] already recycles those indices.
 struct Link {
     node: NodeId,
-    /// Set on every hit. Atomic because the hit path runs under the
-    /// tier's READ lock; a hit needing the write lock would serialize
-    /// every concurrent loader on one lock.
+    /// Set on a hit. Atomic because the hit path runs under the tier's READ
+    /// lock; a hit needing the write lock would serialize every concurrent
+    /// loader on one lock.
     visited: AtomicBool,
+    /// Resident but outside the queue, so eviction never meets it.
+    pinned: bool,
     /// Toward the tail (older).
     prev: u32,
     /// Toward the head (newer).
@@ -44,30 +47,27 @@ impl Link {
         Self {
             node: 0,
             visited: AtomicBool::new(false),
+            pinned: false,
             prev: NIL,
             next: NIL,
         }
     }
 }
 
-/// Outcome of a tier insert.
-pub(super) enum InsertOutcome {
-    /// Stored without displacing anyone.
-    Stored,
-    /// Stored; the victim node was evicted and its row moved out with it,
-    /// ready for demotion to the next tier.
-    StoredEvicting(NodeId, Vec<f32>),
-    /// Not stored — every resident entry is pinned. The caller still owns
-    /// the input slice and demotes it to the next tier directly.
-    Refused,
+/// A resident row, as [`SieveCache::get`] found it.
+pub(super) struct Hit<'a> {
+    pub(super) row: &'a [f32],
+    pub(super) pinned: bool,
+    /// An earlier hit had already marked the entry since the hand last
+    /// passed it.
+    pub(super) revisited: bool,
 }
 
 /// SIEVE-evicted cache for a single tier.
 ///
 /// `get()` is O(1), takes `&self`, and is called under a read lock.
-/// Eviction is O(1) amortized: the hand advances at most twice per entry
-/// across a full sweep, and each step is a bit test, so there is no heap
-/// to reconcile and no ordering to maintain on the hit path.
+/// Eviction is O(1) amortized: the hand clears each bit it steps over, and
+/// only evictable entries are in the queue it walks.
 pub(super) struct SieveCache {
     capacity: usize,
     /// Node to slab row, which is also its index into `links`.
@@ -83,14 +83,19 @@ pub(super) struct SieveCache {
     /// Next eviction candidate. Deliberately NOT reset by inserts or
     /// retentions — it resumes where the previous eviction left it.
     hand: u32,
-    /// Static frequencies from warmup (set once, never mutated after init).
-    warmup_freq: AHashMap<NodeId, u32>,
-    /// Pinned nodes (never evicted).
+    /// Static frequencies from a warmup pass.
+    warmup_freq: Option<Arc<AHashMap<NodeId, u32>>>,
+    /// Nodes never evicted once resident.
     pinned: FxHashSet<NodeId>,
+    evictions: u64,
 }
 
 impl SieveCache {
-    pub(super) fn new(capacity: usize, dim: usize, warmup_freq: AHashMap<NodeId, u32>) -> Self {
+    pub(super) fn new(
+        capacity: usize,
+        dim: usize,
+        warmup_freq: Option<Arc<AHashMap<NodeId, u32>>>,
+    ) -> Self {
         Self {
             capacity,
             cache: AHashMap::with_capacity(capacity),
@@ -101,44 +106,49 @@ impl SieveCache {
             hand: NIL,
             warmup_freq,
             pinned: FxHashSet::default(),
+            evictions: 0,
         }
     }
 
-    /// Shared-access hit path: one map probe, one relaxed bit set.
-    ///
-    /// Marking is a plain store rather than a read-modify-write — the bit
-    /// is idempotent, so repeated hits cost no cache-line ownership
-    /// beyond the first.
-    pub(super) fn get(&self, node: NodeId) -> Option<&[f32]> {
+    /// Shared-access hit path: one map probe, and one relaxed store the
+    /// first time a hit finds the entry unmarked.
+    pub(super) fn get(&self, node: NodeId) -> Option<Hit<'_>> {
         let &row = self.cache.get(&node)?;
-        self.links[row as usize]
-            .visited
-            .store(true, Ordering::Relaxed);
-        Some(self.slab.row(row))
+        let link = &self.links[row as usize];
+        let revisited = link.visited.load(Ordering::Relaxed);
+        if !revisited {
+            link.visited.store(true, Ordering::Relaxed);
+        }
+        Some(Hit {
+            row: self.slab.row(row),
+            pinned: link.pinned,
+            revisited,
+        })
     }
 
-    pub(super) fn insert(&mut self, node: NodeId, features: &[f32]) -> InsertOutcome {
+    /// Store `node`'s row, evicting at capacity. An evicted row goes to
+    /// `demote` before its slot is reused.
+    ///
+    /// Returns `false`, storing nothing, when every resident entry is
+    /// pinned or the tier has no capacity.
+    #[must_use]
+    pub(super) fn insert(
+        &mut self,
+        node: NodeId,
+        features: &[f32],
+        demote: impl FnOnce(NodeId, &[f32]),
+    ) -> bool {
         debug_assert_eq!(features.len(), self.slab.dim);
         if let Some(&row) = self.cache.get(&node) {
             self.links[row as usize]
                 .visited
                 .store(true, Ordering::Relaxed);
             self.slab.row_mut(row).copy_from_slice(features);
-            return InsertOutcome::Stored;
+            return true;
         }
-
-        // Evict if at capacity.
-        let victim = if self.cache.len() >= self.capacity {
-            match self.evict() {
-                Some(victim) => Some(victim),
-                // Nothing is evictable (every entry is pinned). Inserting
-                // anyway would push len() past capacity, so refuse the new
-                // node; the caller demotes it to the next tier instead.
-                None => return InsertOutcome::Refused,
-            }
-        } else {
-            None
-        };
+        if self.cache.len() >= self.capacity && !self.evict(demote) {
+            return false;
+        }
 
         let row = self.slab.alloc();
         self.slab.row_mut(row).copy_from_slice(features);
@@ -147,99 +157,84 @@ impl SieveCache {
         }
         // A node the warmup pass saw enters already visited, so it gets one
         // sweep of grace instead of competing with cold arrivals on its
-        // first pass. That is how the warmup signal survives the move off
-        // frequency counters.
-        let warm = self.warmup_freq.get(&node).is_some_and(|&f| f > 0);
-        {
-            let link = &mut self.links[row as usize];
-            link.node = node;
-            link.visited = AtomicBool::new(warm);
+        // first pass.
+        let warm = self
+            .warmup_freq
+            .as_ref()
+            .and_then(|freq| freq.get(&node))
+            .is_some_and(|&f| f > 0);
+        let pinned = self.pinned.contains(&node);
+        let link = &mut self.links[row as usize];
+        link.node = node;
+        link.visited = AtomicBool::new(warm);
+        link.pinned = pinned;
+        if !pinned {
+            self.push_head(row);
         }
-        self.push_head(row);
         self.cache.insert(node, row);
-
-        match victim {
-            Some((victim, evicted_row)) => InsertOutcome::StoredEvicting(victim, evicted_row),
-            None => InsertOutcome::Stored,
-        }
+        true
     }
 
     /// Drop `node` from the tier, if resident. Returns whether it was.
-    ///
-    /// A hand parked on the entry steps to its neighbour first, exactly as
-    /// an eviction would leave it.
     pub(super) fn remove(&mut self, node: NodeId) -> bool {
         let Some(row) = self.cache.remove(&node) else {
             return false;
         };
-        if self.hand == row {
-            self.hand = self.links[row as usize].next;
+        if !self.links[row as usize].pinned {
+            self.unlink(row);
         }
-        self.unlink(row);
         self.slab.release(row);
         true
     }
 
-    /// Advance the hand until an unvisited, unpinned entry is found and
-    /// evict it, returning it with its row (copied out so the slab slot can
-    /// be recycled).
+    /// Move `node`'s row into `into` and drop it from the tier. Returns
+    /// whether it was resident.
+    pub(super) fn take(&mut self, node: NodeId, into: &mut [f32]) -> bool {
+        let Some(&row) = self.cache.get(&node) else {
+            return false;
+        };
+        into.copy_from_slice(self.slab.row(row));
+        self.remove(node)
+    }
+
+    /// Advance the hand to the first unvisited entry, evict it, and pass it
+    /// to `demote`. Returns whether there was anything to evict.
     ///
-    /// Clearing bits as it goes means two sweeps are enough to leave every
-    /// entry unvisited, so the walk is bounded rather than able to spin:
-    /// exhausting the budget means every resident entry is pinned, and the
-    /// caller demotes instead.
-    fn evict(&mut self) -> Option<(NodeId, Vec<f32>)> {
-        let mut budget = self.cache.len().saturating_mul(2).saturating_add(2);
-
-        while budget > 0 {
-            budget -= 1;
-
+    /// The hand clears each bit it steps over and nothing sets one during
+    /// the walk, so a second lap always finds a victim.
+    fn evict(&mut self, demote: impl FnOnce(NodeId, &[f32])) -> bool {
+        loop {
             if self.hand == NIL {
                 self.hand = self.tail;
             }
-            // Empty queue — nothing to evict.
             if self.hand == NIL {
-                return None;
+                return false;
             }
-
             let cur = self.hand;
-            let (node, next, visited) = {
-                let link = &self.links[cur as usize];
-                (link.node, link.next, link.visited.load(Ordering::Relaxed))
-            };
-
-            // Step past entries that must stay, so the hand keeps making
-            // progress rather than stalling on a pinned head of queue.
-            if self.pinned.contains(&node) {
-                self.hand = next;
-                continue;
-            }
-            if visited {
-                self.links[cur as usize]
-                    .visited
-                    .store(false, Ordering::Relaxed);
-                self.hand = next;
+            let link = &mut self.links[cur as usize];
+            if std::mem::take(link.visited.get_mut()) {
+                self.hand = link.next;
                 continue;
             }
 
-            // Move the hand off the victim before unlinking it.
-            self.hand = next;
-            self.unlink(cur);
-            self.cache.remove(&node);
-            let row = self.slab.row(cur).to_vec();
-            self.slab.release(cur);
-            return Some((node, row));
+            let node = link.node;
+            demote(node, self.slab.row(cur));
+            self.evictions += 1;
+            self.remove(node);
+            return true;
         }
-
-        None
     }
 
-    /// Remove `r` from the queue, mending its neighbours' links.
+    /// Remove `r` from the queue, mending its neighbours' links. A hand
+    /// parked on it steps to the next entry.
     fn unlink(&mut self, r: u32) {
         let (prev, next) = {
             let link = &self.links[r as usize];
             (link.prev, link.next)
         };
+        if self.hand == r {
+            self.hand = next;
+        }
         if prev != NIL {
             self.links[prev as usize].next = next;
         } else {
@@ -271,22 +266,39 @@ impl SieveCache {
         self.head = r;
     }
 
+    /// Never evict `node`, whether it is resident now or arrives later.
     pub(super) fn pin(&mut self, node: NodeId) {
-        self.pinned.insert(node);
+        if self.pinned.insert(node)
+            && let Some(&row) = self.cache.get(&node)
+        {
+            self.unlink(row);
+            self.links[row as usize].pinned = true;
+        }
     }
 
-    /// Make `node` evictable again.
-    ///
-    /// Pinned entries keep their place in the queue rather than being
-    /// dropped from it, so unpinning needs no requeue — the hand will
-    /// reach the entry on its next pass.
+    /// Make `node` evictable again, as the newest entry.
     #[cfg(test)]
     pub(super) fn unpin(&mut self, node: NodeId) {
-        self.pinned.remove(&node);
+        if self.pinned.remove(&node)
+            && let Some(&row) = self.cache.get(&node)
+        {
+            self.links[row as usize].pinned = false;
+            self.push_head(row);
+        }
     }
 
-    pub(super) fn is_pinned(&self, node: NodeId) -> bool {
-        self.pinned.contains(&node)
+    /// Rows evicted since the tier was built.
+    pub(super) fn evictions(&self) -> u64 {
+        self.evictions
+    }
+
+    /// Whether `node` is resident, without counting as a hit.
+    pub(super) fn contains(&self, node: NodeId) -> bool {
+        self.cache.contains_key(&node)
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        self.capacity
     }
 
     pub(super) fn len(&self) -> usize {
@@ -299,15 +311,17 @@ mod tests {
     use super::*;
 
     fn cache(capacity: usize) -> SieveCache {
-        SieveCache::new(capacity, 1, AHashMap::new())
+        SieveCache::new(capacity, 1, None)
     }
 
     fn insert(c: &mut SieveCache, node: NodeId) -> Option<NodeId> {
-        match c.insert(node, &[node as f32]) {
-            InsertOutcome::Stored => None,
-            InsertOutcome::StoredEvicting(victim, _) => Some(victim),
-            InsertOutcome::Refused => panic!("unexpected refusal"),
-        }
+        let mut victim = None;
+        let stored = c.insert(node, &[node as f32], |v, row| {
+            assert_eq!(row, &[v as f32], "victim handed over with its own row");
+            victim = Some(v);
+        });
+        assert!(stored, "unexpected refusal");
+        victim
     }
 
     #[test]
@@ -402,6 +416,64 @@ mod tests {
         assert!(c.get(0).is_some(), "pinned node must stay resident");
     }
 
+    /// Pinned rows are not in the queue at all, so a nearly fully pinned
+    /// tier evicts without walking them.
+    #[test]
+    fn pinned_entries_are_outside_the_queue() {
+        let mut c = cache(1000);
+        for n in 0..999 {
+            c.pin(n);
+        }
+        for n in 0..1000 {
+            insert(&mut c, n);
+        }
+        assert_eq!((c.head, c.tail), (c.cache[&999], c.cache[&999]));
+        for n in 1000..1100 {
+            assert_eq!(insert(&mut c, n), Some(n - 1));
+        }
+        assert_eq!(c.len(), 1000);
+        assert!(c.remove(5), "a pinned row can still be dropped");
+        assert_eq!(insert(&mut c, 2000), None);
+        assert_eq!(insert(&mut c, 2001), Some(1099));
+    }
+
+    /// Pinning a resident entry takes it out of the queue even when the
+    /// hand is parked on it.
+    #[test]
+    fn pinning_under_the_hand_moves_the_hand() {
+        let mut c = cache(3);
+        for n in 0..3 {
+            insert(&mut c, n);
+        }
+        assert_eq!(insert(&mut c, 3), Some(0));
+        assert_eq!(c.hand, c.cache[&1]);
+        c.pin(1);
+        assert_eq!(insert(&mut c, 4), Some(2));
+        assert!(c.get(1).unwrap().pinned);
+    }
+
+    #[test]
+    fn a_second_hit_reports_revisited_until_the_hand_passes() {
+        let mut c = cache(2);
+        insert(&mut c, 0);
+        insert(&mut c, 1);
+        assert!(!c.get(0).unwrap().revisited);
+        assert!(c.get(0).unwrap().revisited);
+        // The sweep clears 0 and evicts 1.
+        assert_eq!(insert(&mut c, 2), Some(1));
+        assert!(!c.get(0).unwrap().revisited);
+    }
+
+    #[test]
+    fn take_returns_the_row_and_frees_the_slot() {
+        let mut c = cache(2);
+        insert(&mut c, 7);
+        let mut row = [0.0];
+        assert!(c.take(7, &mut row));
+        assert_eq!((row, c.len()), ([7.0], 0));
+        assert!(!c.take(7, &mut row));
+    }
+
     #[test]
     fn refuses_when_every_entry_is_pinned() {
         let mut c = cache(2);
@@ -410,18 +482,18 @@ mod tests {
         c.pin(0);
         c.pin(1);
 
-        assert!(matches!(c.insert(9, &[9.0]), InsertOutcome::Refused));
+        assert!(!c.insert(9, &[9.0], |_, _| panic!("nothing to evict")));
         assert_eq!(c.len(), 2);
     }
 
     #[test]
-    fn unpinning_restores_evictability_without_requeue() {
+    fn unpinning_restores_evictability() {
         let mut c = cache(2);
         insert(&mut c, 0);
         insert(&mut c, 1);
         c.pin(0);
         c.pin(1);
-        assert!(matches!(c.insert(9, &[9.0]), InsertOutcome::Refused));
+        assert!(!c.insert(9, &[9.0], |_, _| panic!("nothing to evict")));
 
         c.unpin(0);
         assert_eq!(insert(&mut c, 9), Some(0));
@@ -431,7 +503,7 @@ mod tests {
     fn warm_nodes_enter_with_a_sweep_of_grace() {
         let mut warmup = AHashMap::new();
         warmup.insert(0u32, 50);
-        let mut c = SieveCache::new(3, 1, warmup);
+        let mut c = SieveCache::new(3, 1, Some(Arc::new(warmup)));
         for n in 0..3 {
             insert(&mut c, n);
         }
@@ -445,9 +517,9 @@ mod tests {
     fn reinsert_updates_row_without_growing_the_queue() {
         let mut c = cache(2);
         insert(&mut c, 0);
-        assert!(matches!(c.insert(0, &[42.0]), InsertOutcome::Stored));
+        assert!(c.insert(0, &[42.0], |_, _| panic!("already resident")));
         assert_eq!(c.len(), 1);
-        assert_eq!(c.get(0), Some(&[42.0][..]));
+        assert_eq!(c.get(0).unwrap().row, &[42.0]);
     }
 
     /// Hit rate on a skewed key distribution, which is what neighbour

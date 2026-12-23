@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -399,6 +401,71 @@ class TestSnapshot:
         assert snap.degree(0) == 499
         assert snap.num_edges == 499
 
+    def test_snapshot_never_splits_a_commit(self) -> None:
+        """A snapshot taken during inserts holds whole batches only."""
+        n = 50_000
+        g = DynamicGraph(num_vertices=n)
+        ends = np.array([0, n - 1], dtype=np.uint32)
+        done = threading.Event()
+
+        def insert() -> None:
+            for d in range(1, 3000):
+                g.insert_edges(ends, np.array([d, d], dtype=np.uint32))
+            done.set()
+
+        writer = threading.Thread(target=insert)
+        writer.start()
+        while not done.is_set():
+            snap = g.snapshot()
+            assert snap.degree(0) == snap.degree(n - 1)
+        writer.join()
+        assert g.snapshot().num_edges == 2 * 2999
+
+
+class TestCompact:
+    """Test DynamicGraph.compact()."""
+
+    def test_grows_a_full_arena(self) -> None:
+        g = DynamicGraph(num_vertices=200_000, arena_mb=1)
+        dst = np.arange(150_000, dtype=np.uint32)
+        with pytest.raises(RuntimeError, match="arena is full"):
+            for hub in range(10):
+                g.insert_edges(np.full_like(dst, hub), dst)
+        before = g.num_edges
+        assert not g.has_edge(9, 0)
+        # A refused batch leaves room for whatever still fits.
+        assert g.insert_edge(100, 1) is True
+
+        g.compact(arena_mb=16)
+        assert g.arena_capacity == 16 << 20
+        assert g.num_edges == before + 1
+        assert g.insert_edges(np.full_like(dst, 9), dst) == dst.size
+        np.testing.assert_array_equal(g.neighbors(9), dst)
+
+    def test_needs_every_snapshot_released(self) -> None:
+        g = DynamicGraph(num_vertices=10, arena_mb=1)
+        g.insert_edge(0, 1)
+        snap = g.acquire()
+        with pytest.raises(RuntimeError, match="GraphSnapshot is alive"):
+            g.compact()
+        assert snap.degree(0) == 1
+        del snap
+        g.compact()
+        assert g.has_edge(0, 1)
+        assert g.arena_capacity == 1 << 20
+
+    def test_too_small_changes_nothing(self) -> None:
+        g = DynamicGraph(num_vertices=100_000, arena_mb=4)
+        dst = np.arange(100_000, dtype=np.uint32)
+        for hub in range(3):
+            g.insert_edges(np.full_like(dst, hub), dst)
+        with pytest.raises(RuntimeError, match="exceed"):
+            g.compact(arena_mb=1)
+        assert g.arena_capacity == 4 << 20
+        assert g.degree(2) == dst.size
+        with pytest.raises(ValueError, match="arena_mb"):
+            g.compact(arena_mb=0)
+
 
 @pytest.mark.requires_torch
 class TestNeighborLoaderWithDynamicGraph:
@@ -528,6 +595,56 @@ class TestWalDurability:
         wal.write_bytes(b"NOT_A_WAL_FILE\0\0\0\0\0\0\0\0\0\0\0\0")
         with pytest.raises(ValueError, match="bad magic"):
             DynamicGraph.open_with_wal(wal, num_vertices=10)
+
+    def test_short_foreign_file_is_left_alone(self, tmp_path: Path) -> None:
+        notes = tmp_path / "notes.txt"
+        notes.write_bytes(b"my notes")
+        with pytest.raises(ValueError, match="bad magic"):
+            DynamicGraph.open_with_wal(notes, num_vertices=10)
+        assert notes.read_bytes() == b"my notes"
+
+    def test_damage_to_durable_records_raises(self, tmp_path: Path) -> None:
+        wal = tmp_path / "graph.wal"
+        g = DynamicGraph.open_with_wal(wal, num_vertices=100)
+        for dst in range(10):
+            g.insert_edge(0, dst)
+        del g
+        damaged = bytearray(wal.read_bytes())
+        damaged[30] ^= 1
+        wal.write_bytes(damaged)
+        with pytest.raises(RuntimeError, match="damaged at byte"):
+            DynamicGraph.open_with_wal(wal, num_vertices=100)
+        assert wal.read_bytes() == damaged
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="needs RLIMIT_FSIZE")
+    def test_insert_raises_when_the_commit_fails(self, tmp_path: Path) -> None:
+        """An edge that could not be made durable is never acknowledged."""
+        # A subprocess, because the file-size limit is process-wide.
+        code = """
+import os, resource, sys
+from aethergraph import DynamicGraph
+g = DynamicGraph.open_with_wal(sys.argv[1], num_vertices=100)
+g.insert_edge(0, 1)
+size = os.path.getsize(sys.argv[1])
+resource.setrlimit(resource.RLIMIT_FSIZE, (size, resource.RLIM_INFINITY))
+for expected in (OSError, RuntimeError):
+    try:
+        g.insert_edge(2, 3)
+    except expected as e:
+        print(type(e).__name__)
+assert g.acquire().num_edges == 1
+"""
+        wal = tmp_path / "graph.wal"
+        out = subprocess.run(
+            [sys.executable, "-c", code, str(wal)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert out.stdout.split() == ["OSError", "RuntimeError"]
+        g = DynamicGraph.open_with_wal(wal, num_vertices=100)
+        assert g.num_edges == 1
+        assert not g.has_edge(2, 3)
 
 
 class TestAcquireSnapshot:

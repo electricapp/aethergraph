@@ -126,6 +126,9 @@ pub fn advise_mmap_random(_addr: *const u8, _len: usize) {}
 /// mappings and to the large anonymous mappings the allocator returns for
 /// multi-megabyte arrays.
 ///
+/// Not for a file mapping read at random: the kernel checks this flag before
+/// `MADV_RANDOM`, so each cold fault would read 2 MiB.
+///
 /// Best-effort: it earns its keep under `transparent_hugepage=madvise`, does
 /// nothing under `never`, is redundant under `always`, and the errno on
 /// refusal is ignored.
@@ -142,8 +145,8 @@ pub fn advise_hugepage(addr: *const u8, len: usize) {
 pub fn advise_hugepage(_addr: *const u8, _len: usize) {}
 
 /// Run `load` with this thread's page placement interleaved across every
-/// online NUMA node, restoring the previous policy afterwards (also on
-/// unwind).
+/// NUMA node that has both CPUs and memory, restoring the previous policy
+/// afterwards (also on unwind).
 ///
 /// Sampling threads run on every socket and touch node offsets and edge
 /// lists with no locality worth preserving — the access pattern is random
@@ -161,79 +164,13 @@ pub fn advise_hugepage(_addr: *const u8, _len: usize) {}
 /// Best-effort: a refusal (no kernel support, seccomp, a cpuset that pins
 /// the process to one node) runs `load` with default placement. Returns
 /// `load`'s result and whether interleaving applied, for telemetry.
-#[cfg(all(target_os = "linux", feature = "numa"))]
+#[cfg(feature = "numa")]
 pub fn with_interleaved_placement<R>(load: impl FnOnce() -> R) -> (R, bool) {
-    const MPOL_INTERLEAVE: libc::c_int = 3;
-    const MASK_WORDS: usize = 16;
-    const MASK_BITS: libc::c_ulong = (MASK_WORDS * 64) as libc::c_ulong;
-
-    struct Restore {
-        mode: libc::c_int,
-        mask: [libc::c_ulong; MASK_WORDS],
-    }
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            // SAFETY: the mask outlives the call; set_mempolicy reads
-            // `MASK_BITS` bits from it and touches nothing else.
-            unsafe {
-                libc::syscall(
-                    libc::SYS_set_mempolicy,
-                    self.mode,
-                    self.mask.as_ptr(),
-                    MASK_BITS,
-                );
-            }
-        }
-    }
-
-    let nodes = aether_mem::numa::nodes_online();
-    // One node is not a placement decision.
-    if nodes.len() < 2 {
-        return (load(), false);
-    }
-    let mut saved = Restore {
-        mode: 0,
-        mask: [0; MASK_WORDS],
-    };
-    // SAFETY: both out-pointers are valid for the sizes passed; a null
-    // address with flags 0 asks for the calling thread's policy.
-    let got = unsafe {
-        libc::syscall(
-            libc::SYS_get_mempolicy,
-            &raw mut saved.mode,
-            saved.mask.as_mut_ptr(),
-            MASK_BITS,
-            std::ptr::null_mut::<libc::c_void>(),
-            0 as libc::c_ulong,
-        )
-    };
-    if got != 0 {
-        return (load(), false);
-    }
-    let mut mask = [0 as libc::c_ulong; MASK_WORDS];
-    for &n in &nodes {
-        let n = n as usize;
-        if n < MASK_WORDS * 64 {
-            mask[n / 64] |= 1 << (n % 64);
-        }
-    }
-    // SAFETY: as in `Restore::drop`.
-    let set = unsafe {
-        libc::syscall(
-            libc::SYS_set_mempolicy,
-            MPOL_INTERLEAVE,
-            mask.as_ptr(),
-            MASK_BITS,
-        )
-    };
-    if set != 0 {
-        return (load(), false);
-    }
-    let _restore = saved;
-    (load(), true)
+    let policy = aether_mem::numa::interleave_current_thread();
+    (load(), policy.is_some())
 }
 
-#[cfg(not(all(target_os = "linux", feature = "numa")))]
+#[cfg(not(feature = "numa"))]
 pub fn with_interleaved_placement<R>(load: impl FnOnce() -> R) -> (R, bool) {
     (load(), false)
 }

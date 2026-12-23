@@ -404,7 +404,7 @@ class TestNeighborLoaderFailureHandling:
             def __init__(self, *_args: object, **_kwargs: object) -> None:
                 self._stats = _FakeStats()
 
-            def submit(self, _batch_idx: int, _seeds: npt.NDArray[np.int64]) -> None:
+            def submit(self, *_: object) -> None:
                 return None
 
             def next_batch(self) -> None:
@@ -492,7 +492,7 @@ class TestSamplingConfigValidation:
         from aethergraph.pytorch import NeighborLoader
 
         with pytest.raises(ValueError, match="non-negative"):
-            NeighborLoader(small_graph, num_neighbors=[-1], batch_size=1)
+            NeighborLoader(small_graph, num_neighbors=[-5], batch_size=1)
 
     def test_invalid_max_degree(self) -> None:
         """Invalid max_degree should raise ValueError."""
@@ -511,34 +511,31 @@ class TestSamplingConfigValidation:
         with pytest.raises(ValueError, match="subgraph_type"):
             SamplingConfig(num_neighbors=[10], subgraph_type="unknown")
 
-    def test_to_rust_passes_advanced_fields(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Advanced config fields should be forwarded to Rust config."""
-        import aethergraph.sampler as sampler_module
+    def test_to_rust_passes_every_field(self) -> None:
+        """The Rust config reads back what the dataclass holds."""
+        from dataclasses import fields
+
         from aethergraph import SamplingConfig
 
-        captured: dict[str, object] = {}
-
-        class _FakeSamplingConfig:
-            def __init__(self, **kwargs: object) -> None:
-                captured.update(kwargs)
-
-        monkeypatch.setattr(sampler_module, "_SamplingConfig", _FakeSamplingConfig)
-
-        config = SamplingConfig(
-            num_neighbors=[4, 2],
-            replace=True,
-            seed=7,
-            max_degree=999,
-            cumulative=False,
-            weighted=True,
-            subgraph_type="induced",
-            track_edge_ids=False,
-        )
-        _ = config._to_rust()
-
-        assert captured["weighted"] is True
-        assert captured["subgraph_type"] == "induced"
-        assert captured["track_edge_ids"] is False
+        for config in (
+            SamplingConfig(
+                num_neighbors=[4, -1],
+                replace=True,
+                seed=7,
+                max_degree=999,
+                cumulative=True,
+                weighted=True,
+                subgraph_type="induced",
+                track_edge_ids=False,
+                disjoint=True,
+                deterministic=True,
+            ),
+            SamplingConfig(num_neighbors=[3], temporal_strategy="last", disjoint=True),
+        ):
+            rust = config._to_rust()
+            for field in fields(config):
+                if field.name != "telemetry":
+                    assert getattr(rust, field.name) == getattr(config, field.name), field.name
 
     def test_valid_config(self) -> None:
         """Valid config should not raise."""
@@ -568,7 +565,7 @@ class TestBoundaryParsing:
     """Parse-at-edge contracts for seeds and features."""
 
     def test_normalize_rejects_float_ids(self, small_graph: Graph) -> None:
-        from aethergraph.pytorch.loader import normalize_input_nodes
+        from aethergraph.pytorch._base import normalize_input_nodes
 
         with pytest.raises(ValueError, match="integer or bool"):
             normalize_input_nodes(
@@ -577,11 +574,11 @@ class TestBoundaryParsing:
             )
 
     def test_parse_features_rejects_float64(self, small_graph: Graph) -> None:
-        from aethergraph.pytorch.loader import _parse_features
+        from aethergraph.pytorch._base import parse_features
 
         bad = np.zeros((small_graph.num_nodes, 4), dtype=np.float64)
         with pytest.raises(ValueError, match="float32"):
-            _parse_features(bad, small_graph.num_nodes)
+            parse_features(bad, small_graph.num_nodes)
 
     def test_multi_worker_seed_content_stable(self, medium_graph: Graph) -> None:
         """Same seed + multi-worker → bit-identical ordered epoch stream."""
@@ -674,6 +671,109 @@ class TestLoaderModes:
         assert n_ids(replay) == second
 
 
+def _timed_graph() -> tuple[Graph, npt.NDArray[np.float64]]:
+    """A random graph of 60 nodes, and its edge times by edge ID."""
+    from aethergraph import Graph
+
+    rng = np.random.default_rng(1)
+    src, dst = rng.integers(0, 60, (2, 1500))
+    times = rng.random(1500) * 100
+    graph, order = Graph.from_edges_with_order(60, src, dst, timestamps=times)
+    return graph, times[order]
+
+
+class TestInputTime:
+    """Per-seed time bounds through the prefetch pipeline."""
+
+    @pytest.mark.parametrize("strategy", ["uniform", "last"])
+    @pytest.mark.parametrize("explicit_nodes", [True, False])
+    def test_no_seed_sees_an_edge_at_or_after_its_time(
+        self, strategy: str, explicit_nodes: bool
+    ) -> None:
+        import torch
+
+        from aethergraph.pytorch import NeighborLoader
+
+        graph, edge_times = _timed_graph()
+        inputs = np.array([7, 7, 31, 2, 50, 18, 9]) if explicit_nodes else None
+        bounds = torch.linspace(5, 95, len(inputs) if inputs is not None else 60)
+        loader = NeighborLoader(
+            graph,
+            [4, 4],
+            input_nodes=inputs,
+            input_time=bounds,
+            temporal_strategy=strategy,  # type: ignore[arg-type]
+            batch_size=3,
+            num_workers=3,
+            seed=4,
+        )
+        seen: list[int] = []
+        reached = 0
+        for batch in loader:
+            assert torch.equal(batch.seed_time, bounds[batch.input_id].double())
+            seed_of_edge = batch.batch[batch.edge_index[1]]
+            times = torch.from_numpy(edge_times[batch.e_id])
+            assert bool((times < batch.seed_time[seed_of_edge]).all())
+            reached += batch.edge_index.shape[1]
+            seen += batch.input_id.tolist()
+        assert reached > 0
+        assert sorted(seen) == list(range(len(bounds)))
+
+    def test_bad_input_time_is_reported_at_construction(self) -> None:
+        from aethergraph.pytorch import NeighborLoader
+
+        graph, _ = _timed_graph()
+        times = np.ones(3)
+        with pytest.raises(ValueError, match="temporal_strategy"):
+            NeighborLoader(graph, [2], input_nodes=[1, 2, 3], input_time=times)
+        for bad, reason in ((times[:2], "one time per input node"), (times * np.nan, "NaN")):
+            with pytest.raises(ValueError, match=reason):
+                NeighborLoader(
+                    graph,
+                    [2],
+                    input_nodes=[1, 2, 3],
+                    input_time=bad,
+                    temporal_strategy="last",
+                )
+
+
+@pytest.mark.parametrize("subgraph_type", ["induced", "bidirectional"])
+def test_batches_without_hop_order_report_no_hop_counts(
+    small_graph: Graph, subgraph_type: str
+) -> None:
+    """PyG's convention: a count would misplace `trim_to_layer`."""
+    from aethergraph.pytorch import NeighborLoader
+
+    batch = next(iter(NeighborLoader(small_graph, [3, 2], subgraph_type=subgraph_type)))  # type: ignore[arg-type]
+    assert "num_sampled_nodes" not in batch
+    assert "num_sampled_edges" not in batch
+
+
+def test_dynamic_graph_is_exported_once_per_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aethergraph import DynamicGraph
+    from aethergraph.pytorch import NeighborLoader
+
+    exports: list[Graph] = []
+    export = DynamicGraph.snapshot
+
+    def counted(self: DynamicGraph) -> Graph:
+        exports.append(export(self))
+        return exports[-1]
+
+    monkeypatch.setattr(DynamicGraph, "snapshot", counted)
+    dynamic = DynamicGraph.from_edges(10, np.arange(9), np.arange(1, 10))
+    loader = NeighborLoader(dynamic, [5], input_nodes=[0], shuffle=False)
+
+    def neighbors_of_zero() -> list[int]:
+        return sorted(next(iter(loader)).n_id.tolist())
+
+    assert neighbors_of_zero() == neighbors_of_zero() == [0, 1]
+    assert len(exports) == 1
+    dynamic.insert_edge(0, 7)
+    assert neighbors_of_zero() == neighbors_of_zero() == [0, 1, 7]
+    assert len(exports) == 2
+
+
 class TestRawLoader:
     """The `_core.NeighborLoader` pipeline contract."""
 
@@ -744,3 +844,90 @@ class TestRawLoader:
         consumer.join(timeout=10)
         assert not consumer.is_alive()
         assert results == [None]
+
+    def test_unseeded_pool_keeps_submission_order(self, medium_graph: Graph) -> None:
+        """Uneven batches on many workers still come back as submitted."""
+        from aethergraph._core import NeighborLoader, SamplingConfig
+
+        rng = np.random.default_rng(0)
+        batches = [
+            rng.integers(0, medium_graph.num_nodes, size=int(size), dtype=np.uint32)
+            for size in rng.choice([1, 8, 512], size=60)
+        ]
+        with NeighborLoader(medium_graph, SamplingConfig([10, 5]), 8, 6) as loader:
+            loader.submit_epoch(batches)
+            for i, seeds in enumerate(batches):
+                got = loader.next_batch()
+                assert got is not None and got[0] == i
+                np.testing.assert_array_equal(got[1].seeds, seeds)
+
+    def test_submit_takes_per_seed_times(self) -> None:
+        from aethergraph._core import CsrGraph, NeighborLoader, SamplingConfig, SamplingError
+
+        graph = CsrGraph.from_edges(
+            4, np.zeros(3, dtype=np.uint32), np.array([1, 2, 3], dtype=np.uint32)
+        )
+        graph.set_timestamps(np.array([1.0, 2.0, 3.0]))
+        cfg = SamplingConfig([-1], temporal_strategy="last")
+        with NeighborLoader(graph, cfg) as loader:
+            loader.submit(0, [0, 0], input_times=np.array([1.5, 2.5]))
+            loader.submit(1, [0, 0])
+            timed, untimed = loader.next(), loader.next()
+            assert timed is not None and untimed is not None
+            assert (timed.num_edges, untimed.num_edges) == (3, 6)
+            for bad in (np.array([1.0]), np.array([1.0, np.nan])):
+                with pytest.raises(SamplingError, match="input_times"):
+                    loader.submit(2, [0, 0], input_times=bad)
+        with (
+            NeighborLoader(graph, SamplingConfig([2])) as loader,
+            pytest.raises(SamplingError, match="temporal_strategy"),
+        ):
+            loader.submit(0, [0], input_times=np.array([1.0]))
+
+    def test_bad_construction_is_a_value_error(self, small_graph: Graph, tmp_path: Path) -> None:
+        from aethergraph._core import NeighborLoader, SamplingConfig, save_features
+
+        with pytest.raises(ValueError, match="prefetch_depth"):
+            NeighborLoader(small_graph, SamplingConfig([2]), 0)
+        with pytest.raises(ValueError, match="weights"):
+            NeighborLoader(small_graph, SamplingConfig([2], weighted=True))
+        path = tmp_path / "short.bin"
+        save_features(path, np.zeros((small_graph.num_nodes - 1, 4), dtype=np.float32))
+        with pytest.raises(ValueError, match="rows"):
+            NeighborLoader.with_features(small_graph, SamplingConfig([2]), path)
+
+    @pytest.mark.parametrize("blocked", ["loader.next()", "loader.submit_epoch([[0]] * 100)"])
+    def test_ctrl_c_interrupts_a_blocked_call(self, blocked: str) -> None:
+        import signal
+        import subprocess
+        import sys
+
+        # A parent that ignores SIGINT, as a background job does, hands that on.
+        script = f"""
+import signal
+import numpy as np
+from aethergraph._core import CsrGraph, NeighborLoader, SamplingConfig
+signal.signal(signal.SIGINT, signal.default_int_handler)
+graph = CsrGraph.from_edges(2, np.zeros(1, dtype=np.uint32), np.ones(1, dtype=np.uint32))
+loader = NeighborLoader(graph, SamplingConfig([1]))
+print("ready", flush=True)
+try:
+    {blocked}
+except KeyboardInterrupt:
+    print("interrupted", flush=True)
+"""
+        with subprocess.Popen(
+            [sys.executable, "-c", script], stdout=subprocess.PIPE, text=True
+        ) as child:
+            assert child.stdout is not None
+            assert child.stdout.readline() == "ready\n"
+            try:
+                child.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                child.send_signal(signal.SIGINT)
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                raise
+            assert child.stdout.read() == "interrupted\n"

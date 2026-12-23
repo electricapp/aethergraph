@@ -52,10 +52,11 @@ fn dequant_matches_cpu_on_a_whole_vector_round() {
 }
 
 #[test]
-fn dequant_matches_cpu_with_a_scalar_remainder() {
-    // 16 | 544, so the vector body runs one round and 32 codes fall to the
-    // scalar tail.
-    device_matches_cpu(3, 544);
+fn dequant_matches_cpu_when_a_round_is_partly_full() {
+    // Rows that end mid-round: the lanes past the end must write nothing.
+    for dim in [16, 128, 384, 544] {
+        device_matches_cpu(3, dim);
+    }
 }
 
 #[test]

@@ -49,14 +49,21 @@ jobs:
             curl build-essential pkg-config clang \
             libibverbs-dev libnuma-dev ca-certificates \
             python3 python3-dev
-      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: gpudirect-check
       - run: scripts/cu-syntax-check.sh
       - run: cargo clippy -p aether-stream --all-targets --features "rdma gpudirect" -- -D warnings
+      # Neither needs a device: NVRTC and ptxas come with the toolkit image.
+      - name: compile and assemble every CUDA unit
+        env:
+          AETHER_REQUIRE_CUDA_TOOLKIT: "1"
+        run: |
+          cargo test -p aether-stream --features "rdma gpudirect" --lib
+          cargo test -p aether-stream --features "rdma gpudirect" --test kernels -- every_unit
       - env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc -p aether-stream --no-deps --features "rdma gpudirect"
@@ -96,7 +103,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component clippy --component rustfmt --no-self-update
           rustup default stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.label }}
 
@@ -154,6 +161,11 @@ jobs:
             --features nvme-passthru -- -D warnings
           cargo test -p aethergraph-core --features nvme-passthru internal::nvme
 
+      # Lint only: nothing links libcufile, which the runners lack.
+      - name: gds type check
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo clippy -p aethergraph-core --all-targets --features gds -- -D warnings
+
       - name: compressed graph format + cold-tier tests
         run: |
           cargo clippy --workspace --all-targets --no-deps \
@@ -161,7 +173,13 @@ jobs:
           cargo test -p aethergraph-core succinct
           cargo test -p aethergraph-core compressed_graph
           cargo test -p aethergraph-core --features zstd-tier features::cold_tier
+          cargo test -p aethergraph-core --features zstd-tier --test cold_tier_memory
           cargo test -p aethergraph-core --features zstd-tier features::cache
+
+      - name: parquet import
+        run: |
+          cargo clippy -p aethergraph-core --all-targets --features parquet -- -D warnings
+          cargo test -p aethergraph-core --features parquet --lib parquet_import
 
       - name: shm shared-cache tests
         if: matrix.os == 'ubuntu-latest'
@@ -193,9 +211,9 @@ jobs:
             echo "Dispatch-vs-scalar equivalence tests ran against: ${isa:-scalar only}"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: mlx5dv compile check
+      - name: mlx5dv + efa compile check
         if: matrix.run_rdma
-        run: cargo check -p aether-stream --tests --features mlx5dv
+        run: cargo check -p aether-stream --tests --examples --features "mlx5dv efa"
 
       - name: cargo test --lib
         env:
@@ -263,7 +281,7 @@ jobs:
         run: |
           rustup toolchain install nightly --profile minimal --component miri --no-self-update
           rustup default nightly
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: miri
       - run: cargo +nightly miri test -p aether-graph --test miri_smoke
@@ -279,8 +297,8 @@ jobs:
             echo "## miri"
             echo ""
             echo "Ran \`aether-graph::tests::miri_smoke\` under \`cargo miri\` with"
-            echo "\`-Zmiri-strict-provenance\`. Covers Arena, Chunk, CTree, and"
-            echo "\`DynamicGraph::Writer\` paths end-to-end."
+            echo "\`-Zmiri-strict-provenance\`. Covers the arena, C-tree, compaction,"
+            echo "embedding index and \`DynamicGraph::Writer\` paths end-to-end."
           } >> "$GITHUB_STEP_SUMMARY"
 
   wal:
@@ -297,7 +315,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: wal
       - run: cargo test -p aether-graph --features wal
@@ -331,7 +349,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component clippy --no-self-update
           rustup default stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: numa
       - run: cargo clippy -p aethergraph-core --features numa --all-targets -- -D warnings
@@ -364,7 +382,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: uffd
       - name: Enable unprivileged userfaultfd
@@ -399,10 +417,10 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: perf
-      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       - name: Relax perf_event_paranoid (best effort)
@@ -464,11 +482,10 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: loom
-      - run: cargo test -p aether-graph --features loom --test loom_writer_guard
-      - run: cargo test -p aether-graph --features loom --test loom_pin_reclaim
+      - run: cargo test -p aether-graph --features loom --test loom_latest --release
       - run: cargo test -p aether-graph --features loom --test loom_read_gate --release
       - run: cargo test -p aether-mem --test loom_lockfree --release
         env:
@@ -479,7 +496,7 @@ jobs:
           {
             echo "## loom"
             echo ""
-            echo "Exhaustive interleaving checks of the writer-guard CAS, pin reclamation, the reader gate, and the free-list."
+            echo "Exhaustive interleaving checks of commit publication and release, the reader gate, and the free-list."
           } >> "$GITHUB_STEP_SUMMARY"
 
   supply-chain:
@@ -496,7 +513,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: supply-chain
       - name: Install cargo-deny + cargo-audit
@@ -505,7 +522,7 @@ jobs:
         run: cargo deny check
       - name: cargo audit
         # Mirror `[advisories.ignore]` in deny.toml — cargo-audit has no local config.
-        run: cargo audit --ignore RUSTSEC-2024-0436
+        run: cargo audit --ignore RUSTSEC-2026-0543
 
   unused-deps:
     name: Unused Dependencies
@@ -518,7 +535,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install cargo-machete
-        uses: taiki-e/install-action@4076c08d76dba979c11a7285295b0716c1d67908 # v2.87.15
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-machete
       - name: Check for unused dependencies
@@ -527,7 +544,7 @@ jobs:
   fuzz:
     name: cargo-fuzz short budget
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 12
     permissions:
       contents: read
     steps:
@@ -538,7 +555,7 @@ jobs:
         run: |
           rustup toolchain install nightly --profile minimal --no-self-update
           rustup default nightly
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: fuzz
       - run: cargo install cargo-fuzz --locked
@@ -554,9 +571,12 @@ jobs:
       - name: csr_loader_bytes (60s)
         working-directory: fuzz
         run: cargo +nightly fuzz run csr_loader_bytes -- -max_total_time=60
+      - name: compressed_loader_bytes (60s)
+        working-directory: fuzz
+        run: cargo +nightly fuzz run compressed_loader_bytes -- -max_total_time=60
 
   python:
-    name: python ${{ matrix.os }}
+    name: python ${{ matrix.python }} ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
@@ -565,6 +585,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+        python: ["3.14", "3.15"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -573,10 +594,11 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
-      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          python-version: ${{ matrix.python }}
           enable-cache: true
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: python-${{ matrix.os }}
       - name: Sync test deps
@@ -593,6 +615,8 @@ jobs:
           uv run --no-sync ruff format --check .
           uv run --no-sync ruff check .
       - name: mypy
+        # ray ships the types this needs, and has no 3.15 wheels.
+        if: matrix.python == '3.14'
         # Runs after the extension is built: the stubs are checked against a
         # real `_core`, so a `.pyi` that has drifted from the PyO3 surface
         # fails here rather than at a user's import.
@@ -629,10 +653,10 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
-      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: wheel-${{ matrix.level }}
       - name: Sync build deps
@@ -644,7 +668,7 @@ jobs:
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
           OUT_DIR: ${{ matrix.out_dir }}
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: aethergraph-wheel-${{ matrix.level }}
           path: python/${{ matrix.out_dir }}/*.whl
@@ -663,7 +687,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
-      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       - name: Provision free-threaded 3.14t venv
@@ -671,7 +695,7 @@ jobs:
           uv venv --python 3.14t "$RUNNER_TEMP/ft-venv"
           echo "$RUNNER_TEMP/ft-venv/bin" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=$RUNNER_TEMP/ft-venv" >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: wheel-freethreaded
       - name: Confirm free-threaded interpreter
@@ -695,7 +719,7 @@ jobs:
           uv pip install numpy
           uv pip install --no-index --find-links dist-ft --no-deps aethergraph
           python tests/free_threaded_smoke.py
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: aethergraph-wheel-cp314t
           path: python/dist-ft/*.whl
@@ -714,10 +738,10 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component llvm-tools --no-self-update
           rustup default stable
-      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: wheel-pgo
       - name: Install BOLT
@@ -732,7 +756,7 @@ jobs:
           fi
       - name: Build PGO wheel
         run: scripts/pgo-wheel.sh
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: aethergraph-wheel-x86-64-pgo
           path: python/dist-pgo/*.whl
@@ -753,10 +777,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: rdma-hw
       - name: Verify rxe module

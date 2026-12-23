@@ -9,76 +9,58 @@
 //! - Use io_uring (Linux) to issue many parallel async reads
 //! - Batched I/O hides NVMe latency, keeping GPU fed
 //!
-//! **io_uring Performance Tiers**:
-//! 1. SQPOLL: Kernel polls submission queue (reduced syscalls, check NEED_WAKEUP)
-//! 2. Standard io_uring: Batched async I/O
-//! 3. Tokio fallback: spawn_blocking for non-Linux platforms
-//!
-//! Note: We don't use O_DIRECT/IOPOLL for graph reads since adjacency lists are
-//! variable-sized, making buffer alignment complex. SQPOLL still provides benefits.
+//! Where io_uring is unavailable, positional reads on the blocking pool take
+//! over.
 
-use super::csr::{EdgeOffset, MAX_NODES, NodeId, alloc_hinted};
-use crate::internal::mmap::MAX_EDGES;
+use super::csr::NodeId;
+use crate::internal::mmap::CsrFile;
 use anyhow::{Context, Result};
-use rayon::prelude::*;
-use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 use tracing::{debug, trace};
 
 #[cfg(target_os = "linux")]
-use tracing::warn;
-
-#[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 
-/// Header size in the binary format (from mmap module)
-const HEADER_SIZE: usize = 32;
-/// Graph file magic (`AETH`).
-const GRAPH_MAGIC: u32 = 0x4145_5448;
-/// Supported graph file format version.
-const GRAPH_VERSION: u32 = 1;
+/// Longest single io_uring read. Linux moves at most 2 GiB less a page per
+/// read, so a longer neighbor list is split.
+#[cfg(target_os = "linux")]
+const MAX_READ_BYTES: usize = 1 << 30;
 
 /// Async CSR graph backed by NVMe storage with io_uring.
 ///
-/// The graph structure lives in a file on NVMe. We keep the file descriptor
-/// open and use io_uring with SQPOLL for parallel async reads.
+/// The offsets array is held in memory; neighbor lists stay in the file and
+/// are read on demand. Destinations are not range-checked: they are what the
+/// file holds.
 ///
-/// **io_uring Design (Linux)**:
-/// - SQPOLL: Kernel polls submission queue (only syscall if NEED_WAKEUP set)
-/// - Registered FDs: Pre-register file descriptor for faster access
-/// - Batch submission: Submit many reads at once for parallelism
+/// On Linux a batch is submitted to one io_uring together, through a
+/// registered descriptor.
 pub struct AsyncCsrGraph {
-    /// File descriptor for the graph file
-    file: Arc<File>,
-
-    /// Path to graph file (used for logging and debugging)
-
-    /// Number of nodes
-    num_nodes: usize,
-
-    /// Number of edges
-    num_edges: usize,
-
-    /// Byte offset where offsets array starts in file (reserved for future use)
-    _offsets_start: u64,
-
-    /// Byte offset where edges array starts in file
-    edges_start: u64,
-
-    /// Offsets array (we keep this in memory - it's small)
-    /// offsets[i] = index in edges array where node i's neighbors start
-    // Arc<Vec<_>> rather than Arc<[_]>: `Arc::from(Box<[T]>)` (the natural
-    // conversion path) allocates a fresh ArcInner with the whole slice copied
-    // inside, doubling peak memory for billion-node graphs (16 GB instead of
-    // 8 GB on a 1 B × u64 offsets array). `Arc::new(vec)` just wraps the
-    // existing heap allocation by reference, keeping the peak flat.
-    offsets: Arc<Vec<EdgeOffset>>,
+    graph: Arc<CsrFile>,
 
     /// Pool of io_uring handles for concurrent batch reads (Linux only)
     #[cfg(target_os = "linux")]
-    uring_pool: Option<Arc<crate::internal::uring::RingPool<crate::internal::uring::UringHandle>>>,
+    uring_pool: Option<AdjacencyRings>,
+}
+
+#[cfg(target_os = "linux")]
+type AdjacencyRings = crate::internal::uring::RingPool<
+    crate::internal::uring::UringHandle<crate::internal::uring::OneThread>,
+>;
+
+impl CsrFile {
+    /// A zeroed buffer for `node`'s neighbors and the file offset they are
+    /// read from. Empty for an out-of-range node.
+    fn neighbor_buffer(&self, node: NodeId) -> (Vec<NodeId>, u64) {
+        let idx = node as usize;
+        if idx >= self.num_nodes() {
+            return (Vec::new(), 0);
+        }
+        let (start, end) = (self.offsets[idx], self.offsets[idx + 1]);
+        let at = self.edges_start + start * size_of::<NodeId>() as u64;
+        (vec![0; (end - start) as usize], at)
+    }
 }
 
 impl AsyncCsrGraph {
@@ -97,202 +79,45 @@ impl AsyncCsrGraph {
 
     fn load_blocking(path: &Path) -> Result<Self> {
         debug!("Loading async graph from {}", path.display());
-
-        // Regular open, not O_DIRECT: variable-sized reads make alignment complex.
-        let std_file = File::open(path).context("failed to open graph file")?;
-
-        // Read header using pread
-        let mut header = [0u8; HEADER_SIZE];
-        std_file
-            .read_exact_at(&mut header, 0)
-            .context("failed to read header")?;
-
-        // Parse header
-        let magic = u32::from_le_bytes(header[0..4].try_into()?);
-        let version = u32::from_le_bytes(header[4..8].try_into()?);
-        anyhow::ensure!(
-            magic == GRAPH_MAGIC,
-            "invalid graph magic: expected {GRAPH_MAGIC:#x}, got {magic:#x}"
-        );
-        anyhow::ensure!(
-            version == GRAPH_VERSION,
-            "unsupported graph version: expected {GRAPH_VERSION}, got {version}"
-        );
-
-        let num_nodes_u64 = u64::from_le_bytes(header[8..16].try_into()?);
-        let num_edges_u64 = u64::from_le_bytes(header[16..24].try_into()?);
-        let _has_weights = u32::from_le_bytes(header[24..28].try_into()?) != 0;
-        anyhow::ensure!(
-            num_nodes_u64 <= MAX_NODES as u64,
-            "num_nodes {num_nodes_u64} exceeds maximum {MAX_NODES}"
-        );
-        anyhow::ensure!(
-            num_edges_u64 <= MAX_EDGES,
-            "num_edges {num_edges_u64} exceeds maximum {MAX_EDGES}"
-        );
-        let num_nodes =
-            usize::try_from(num_nodes_u64).context("num_nodes does not fit in usize")?;
-        let num_edges =
-            usize::try_from(num_edges_u64).context("num_edges does not fit in usize")?;
-
-        debug!("Graph metadata: nodes={}, edges={}", num_nodes, num_edges);
-
-        // Calculate offsets in file
-        let offsets_size = num_nodes
-            .checked_add(1)
-            .and_then(|n| n.checked_mul(std::mem::size_of::<EdgeOffset>()))
-            .ok_or_else(|| anyhow::anyhow!("offsets array size overflow"))?;
-        let offsets_start = HEADER_SIZE as u64;
-        let edges_start = offsets_start
-            .checked_add(offsets_size as u64)
-            .ok_or_else(|| anyhow::anyhow!("edges_start overflow"))?;
-        let min_edges_bytes = (num_edges as u64)
-            .checked_mul(std::mem::size_of::<NodeId>() as u64)
-            .ok_or_else(|| anyhow::anyhow!("edge byte size overflow"))?;
-        let min_file_size = edges_start
-            .checked_add(min_edges_bytes)
-            .ok_or_else(|| anyhow::anyhow!("minimum file size overflow"))?;
-        let file_size = std_file
-            .metadata()
-            .context("failed to stat graph file")?
-            .len();
-        anyhow::ensure!(
-            file_size >= min_file_size,
-            "graph file truncated: expected at least {min_file_size} bytes, got {file_size}"
-        );
-
-        // Read offsets array into memory. For billion-node graphs this is 8
-        // GB, so the allocation pattern matters — go from file straight into
-        // Vec<EdgeOffset> via a zero-copy &mut [u8] cast instead of a Vec<u8>
-        // + .collect() hop that would temporarily double the footprint.
-        //
-        // Correctness: file is LE by spec; EdgeOffset is u64. On both targets
-        // we support (x86_64 + aarch64) native byte order is LE so the bytes
-        // land in the right shape. A big-endian host would need a byte-swap
-        // pass here — asserted below so future ports don't silently miscorrupt.
-        const {
-            assert!(
-                cfg!(target_endian = "little"),
-                "graph file is little-endian"
-            );
-        };
-        let mut offsets: Vec<EdgeOffset> = alloc_hinted(num_nodes + 1);
-        {
-            let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut offsets[..]);
-            debug_assert_eq!(bytes.len(), offsets_size);
-            std_file
-                .read_exact_at(bytes, offsets_start)
-                .context("failed to read offsets")?;
-        }
-        anyhow::ensure!(
-            offsets.len() == num_nodes + 1,
-            "invalid offsets length: expected {}, got {}",
-            num_nodes + 1,
-            offsets.len()
-        );
-        anyhow::ensure!(offsets[0] == 0, "invalid offsets: offsets[0] must be 0");
-        // Parallel monotonic scan for billion-node loads (matches csr.rs).
-        let is_monotonic = offsets.par_windows(2).all(|w| w[0] <= w[1]);
-        anyhow::ensure!(
-            is_monotonic,
-            "invalid offsets: not monotonically increasing"
-        );
-        // With monotonic offsets and the tail equal to num_edges, every
-        // entry is <= num_edges, so no per-window upper-bound check is needed.
-        anyhow::ensure!(
-            offsets[num_nodes] == num_edges as u64,
-            "invalid offsets tail: offsets[last]={} != num_edges {}",
-            offsets[num_nodes],
-            num_edges
-        );
-        let offsets = Arc::new(offsets);
-
-        debug!(
-            "Loaded offsets array ({} MB in RAM)",
-            offsets_size as f64 / 1_000_000.0
-        );
-
-        let file_arc = Arc::new(std_file);
-
-        // Initialize io_uring (Linux only)
+        let graph = Arc::new(CsrFile::open(path)?);
         #[cfg(target_os = "linux")]
-        let uring_pool = Self::setup_uring(&file_arc)?;
-
+        let uring_pool = Self::setup_uring(&graph);
         Ok(Self {
-            file: file_arc,
-            num_nodes,
-            num_edges,
-            _offsets_start: offsets_start,
-            edges_start,
-            offsets,
+            graph,
             #[cfg(target_os = "linux")]
             uring_pool,
         })
     }
 
-    /// Setup io_uring with SQPOLL and registered file descriptors.
-    ///
-    /// Note: We use SQPOLL only (no IOPOLL) since we're not using O_DIRECT.
-    /// Variable-sized adjacency reads make buffer alignment complex, so we
-    /// use buffered I/O with SQPOLL for reduced syscalls.
-    /// Each ring is built on the thread that will own it, so it can take
-    /// the single-issuer setup — see
+    /// Lanes for concurrent batches to interleave across. Each ring is built
+    /// on the thread that will own it — see
     /// [`RingPool`](crate::internal::uring::RingPool).
+    ///
+    /// Reads go through the page cache: adjacency rows vary in length, and
+    /// O_DIRECT wants every offset and length aligned.
     #[cfg(target_os = "linux")]
-    fn setup_uring(
-        file: &Arc<File>,
-    ) -> Result<Option<Arc<crate::internal::uring::RingPool<crate::internal::uring::UringHandle>>>>
-    {
-        use crate::internal::uring::{DEFAULT_RING_ENTRIES, RingPool, UringHandle};
+    fn setup_uring(graph: &Arc<CsrFile>) -> Option<AdjacencyRings> {
+        use crate::internal::uring::{default_lanes, open_ring};
 
-        let pool_size = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(1, 4))
-            .unwrap_or(1);
-        let file = Arc::clone(file);
-        let pool = RingPool::new(pool_size, "aethergraph-adj-ring", move |idx| {
-            let mut handle = match UringHandle::new_thread_owned(DEFAULT_RING_ENTRIES) {
-                Ok(h) => h,
-                // Adjacency reads are buffered (variable-sized rows make
-                // O_DIRECT alignment impractical), so SQPOLL without IOPOLL
-                // is the fallback shape.
-                Err(e) => {
-                    debug!("thread-owned io_uring unavailable ({e}); trying SQPOLL");
-                    match UringHandle::new_sqpoll_only(DEFAULT_RING_ENTRIES, 1000) {
-                        Ok(h) => h,
-                        Err(e2) => {
-                            warn!("Failed to create io_uring handle {}: {}", idx, e2);
-                            return None;
-                        }
-                    }
-                }
-            };
-            if let Err(e) = handle.register_fd(&file) {
-                warn!("Failed to register FD on handle {}: {}", idx, e);
-            }
-            Some(handle)
-        });
-
-        let Some(pool) = pool else {
-            warn!("Failed to create any io_uring lane");
-            return Ok(None);
-        };
-        debug!("Initialized io_uring pool with {} handle(s)", pool.lanes());
-        Ok(Some(Arc::new(pool)))
+        let graph = Arc::clone(graph);
+        AdjacencyRings::new(default_lanes(), "aethergraph-adj-ring", move |_| {
+            open_ring(&graph.file)
+        })
     }
 
     /// Get number of nodes
     pub fn num_nodes(&self) -> usize {
-        self.num_nodes
+        self.graph.num_nodes()
     }
 
     /// Get number of edges
     pub fn num_edges(&self) -> usize {
-        self.num_edges
+        self.graph.offsets[self.num_nodes()] as usize
     }
 
     /// True when `batch_neighbors` uses the io_uring fast path, false when it
     /// falls back to tokio spawn_blocking pread (non-Linux, or when ring
-    /// setup failed e.g. under seccomp / missing CAP_SYS_ADMIN for SQPOLL).
+    /// setup failed e.g. under seccomp).
     /// Exposed so perf tests can confirm which path they actually exercised.
     pub fn io_uring_active(&self) -> bool {
         #[cfg(target_os = "linux")]
@@ -309,149 +134,73 @@ impl AsyncCsrGraph {
     #[inline]
     pub fn degree(&self, node: NodeId) -> usize {
         let idx = node as usize;
-        if idx >= self.num_nodes {
+        if idx >= self.num_nodes() {
             return 0;
         }
         // Offsets were proven monotone at load.
-        (self.offsets[idx + 1] - self.offsets[idx]) as usize
+        (self.graph.offsets[idx + 1] - self.graph.offsets[idx]) as usize
     }
 
-    /// Async read neighbors for a single node from NVMe.
-    ///
-    /// This uses io_uring on Linux for zero-copy async I/O.
-    /// On other platforms, falls back to tokio::fs.
+    /// Async read neighbors for a single node: a [`Self::batch_neighbors`]
+    /// of one.
     pub async fn neighbors(&self, node: NodeId) -> Result<Vec<NodeId>> {
-        let idx = node as usize;
-        if idx >= self.num_nodes {
-            return Ok(Vec::new());
-        }
-
-        let start_edge = self.offsets[idx] as usize;
-        let end_edge = self.offsets[idx + 1] as usize;
-        let num_neighbors = end_edge - start_edge;
-
-        if num_neighbors == 0 {
-            return Ok(Vec::new());
-        }
-
-        // Calculate byte offset in file where this node's edges start
-        let byte_offset = self.edges_start + (start_edge * std::mem::size_of::<NodeId>()) as u64;
-        let byte_size = num_neighbors * std::mem::size_of::<NodeId>();
-
-        trace!(
-            "Reading {} neighbors for node {} at offset {}",
-            num_neighbors, node, byte_offset
-        );
-
-        // Read from file asynchronously
-        let neighbors = self.read_edges_at(byte_offset, byte_size).await?;
-
-        Ok(neighbors)
+        let mut batch = self.batch_neighbors(&[node]).await?;
+        Ok(batch.pop().unwrap_or_default())
     }
 
-    /// **THE KEY FUNCTION**: Batch read neighbors for many nodes in parallel.
+    /// Batch read neighbors for many nodes in parallel, in input order.
+    /// Out-of-range nodes read as empty.
     ///
-    /// This is where io_uring shines - we issue many read requests simultaneously,
-    /// and io_uring completes them as fast as NVMe can serve them.
-    ///
-    /// This is 10-100x faster than reading sequentially because:
-    /// - NVMe has high parallelism (many internal channels)
-    /// - io_uring minimizes syscall overhead
-    /// - Reads happen concurrently while we're processing other data
+    /// On Linux the reads go to io_uring together, so the drive's internal
+    /// parallelism serves them at once; elsewhere, or without a ring, they
+    /// spread over the blocking pool.
     pub async fn batch_neighbors(&self, nodes: &[NodeId]) -> Result<Vec<Vec<NodeId>>> {
-        debug!(
-            "Batch reading neighbors for {} nodes via io_uring",
-            nodes.len()
-        );
-
+        debug!("Batch reading neighbors for {} nodes", nodes.len());
         #[cfg(target_os = "linux")]
-        {
-            self.batch_neighbors_io_uring(nodes).await
+        if let Some(pool) = &self.uring_pool {
+            return self.batch_neighbors_io_uring(pool, nodes).await;
         }
-
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.batch_neighbors_tokio(nodes).await
-        }
+        self.batch_neighbors_tokio(nodes).await
     }
 
-    /// io_uring implementation (Linux only) with proper SQPOLL handling.
+    /// io_uring implementation (Linux only).
     ///
-    /// Uses spawn_blocking since io_uring operations are blocking.
-    /// Properly checks NEED_WAKEUP flag before syscalls with SQPOLL.
+    /// Runs on the thread that owns the ring, so no tokio blocking-pool slot
+    /// is held and the ring keeps its single submitter.
     #[cfg(target_os = "linux")]
-    async fn batch_neighbors_io_uring(&self, nodes: &[NodeId]) -> Result<Vec<Vec<NodeId>>> {
-        // If io_uring isn't available, fall back to tokio
-        let Some(pool) = &self.uring_pool else {
-            return self.batch_neighbors_tokio(nodes).await;
-        };
-
-        // Clone what the lane thread needs to own.
-        let file = Arc::clone(&self.file);
+    async fn batch_neighbors_io_uring(
+        &self,
+        pool: &AdjacencyRings,
+        nodes: &[NodeId],
+    ) -> Result<Vec<Vec<NodeId>>> {
+        let graph = Arc::clone(&self.graph);
         let nodes = nodes.to_vec();
-        let offsets = self.offsets.clone();
-        let edges_start = self.edges_start;
-        let num_nodes = self.num_nodes;
-
-        // Runs on the thread that owns the ring, so no tokio blocking-pool
-        // slot is held and the ring keeps its single submitter.
-        let results = pool
-            .submit(move |handle| {
-                let fd = file.as_raw_fd();
-
-                // io_uring DMAs straight into each result Vec's typed backing —
-                // no byte-buffer temporaries and, on little-endian targets, no
-                // decode pass or second copy per node. The heap allocations
-                // behind the inner Vecs are address-stable even as the outer
-                // Vec grows, so the read pointers stay valid.
-                let mut results: Vec<Vec<NodeId>> = Vec::with_capacity(nodes.len());
-                let mut reads: Vec<(u64, *mut u8, usize)> = Vec::with_capacity(nodes.len());
-
-                for &node in nodes.iter() {
-                    let idx = node as usize;
-                    if idx >= num_nodes {
-                        results.push(Vec::new());
-                        continue;
-                    }
-
-                    let start_edge = offsets[idx] as usize;
-                    let end_edge = offsets[idx + 1] as usize;
-                    let num_neighbors = end_edge - start_edge;
-
-                    if num_neighbors == 0 {
-                        results.push(Vec::new());
-                        continue;
-                    }
-
-                    let byte_offset =
-                        edges_start + (start_edge * std::mem::size_of::<NodeId>()) as u64;
-                    let byte_size = num_neighbors * std::mem::size_of::<NodeId>();
-
-                    results.push(vec![0 as NodeId; num_neighbors]);
-                    let slot = results
-                        .last_mut()
-                        .expect("results is non-empty after the push above");
-                    let bytes: &mut [u8] = bytemuck::cast_slice_mut(slot.as_mut_slice());
-                    reads.push((byte_offset, bytes.as_mut_ptr(), byte_size));
-                }
-
-                if reads.is_empty() {
-                    return Ok(results);
-                }
-
+        pool.submit(move |handle| {
+            // io_uring DMAs straight into each result Vec's typed backing —
+            // no byte-buffer temporaries, decode pass or second copy. The
+            // heap allocations behind the inner Vecs are address-stable even
+            // as the outer Vec grows, so the read pointers stay valid.
+            let mut results: Vec<Vec<NodeId>> = Vec::with_capacity(nodes.len());
+            let mut reads: Vec<(u64, *mut u8, usize)> = Vec::with_capacity(nodes.len());
+            for &node in &nodes {
+                let (mut neighbors, at) = graph.neighbor_buffer(node);
+                reads.extend(split_read(at, &mut neighbors, MAX_READ_BYTES));
+                results.push(neighbors);
+            }
+            if !reads.is_empty() {
                 // SAFETY: each ptr in `reads` points into a result Vec's heap
                 // allocation, which lives until this closure returns;
-                // batch_read reaps every submitted completion before returning
-                // — on success AND on error.
-                unsafe { crate::internal::uring::batch_read(handle, fd, &reads)? };
-                trace!("Completed {} reads via io_uring", reads.len());
-
-                Ok::<_, anyhow::Error>(results)
-            })
-            .await
-            .context("io_uring lane thread stopped before answering")??;
-
-        Ok(results)
+                // batch_read reaps every submitted completion before
+                // returning — on success AND on error.
+                unsafe {
+                    crate::internal::uring::batch_read(handle, graph.file.as_raw_fd(), &reads)?;
+                };
+            }
+            trace!("Completed {} reads via io_uring", reads.len());
+            Ok(results)
+        })
+        .await
+        .context("io_uring lane thread stopped before answering")?
     }
 
     /// Tokio fallback implementation - still async but not io_uring.
@@ -461,62 +210,29 @@ impl AsyncCsrGraph {
     /// blocking-pool dispatch in front of every read, and for a 1000-node
     /// batch that overhead dominates whenever pages are cached.
     async fn batch_neighbors_tokio(&self, nodes: &[NodeId]) -> Result<Vec<Vec<NodeId>>> {
-        use tokio::task;
-
         trace!("Using tokio fallback for batch read (not io_uring)");
-
         if nodes.is_empty() {
             return Ok(Vec::new());
         }
-
         let parallelism = std::thread::available_parallelism()
             .map(std::num::NonZero::get)
             .unwrap_or(4)
             .min(nodes.len());
-        let chunk_len = nodes.len().div_ceil(parallelism);
-
         let tasks: Vec<_> = nodes
-            .chunks(chunk_len)
+            .chunks(nodes.len().div_ceil(parallelism))
             .map(|chunk| {
-                let chunk: Vec<NodeId> = chunk.to_vec();
-                let file = Arc::clone(&self.file);
-                let offsets = Arc::clone(&self.offsets);
-                let edges_start = self.edges_start;
-                let num_nodes = self.num_nodes;
-
-                task::spawn_blocking(move || {
-                    let mut out: Vec<Vec<NodeId>> = Vec::with_capacity(chunk.len());
-                    for &node in &chunk {
-                        let idx = node as usize;
-                        if idx >= num_nodes {
-                            out.push(Vec::new());
-                            continue;
-                        }
-
-                        let start_edge = offsets[idx] as usize;
-                        let end_edge = offsets[idx + 1] as usize;
-                        let num_neighbors = end_edge - start_edge;
-
-                        if num_neighbors == 0 {
-                            out.push(Vec::new());
-                            continue;
-                        }
-
-                        let byte_offset =
-                            edges_start + (start_edge * std::mem::size_of::<NodeId>()) as u64;
-
-                        // pread straight into the typed buffer: on
-                        // little-endian targets the bytes are already
-                        // native order, so no decode pass or copy.
-                        let mut neighbors = vec![0 as NodeId; num_neighbors];
-                        file.read_exact_at(
-                            bytemuck::cast_slice_mut(neighbors.as_mut_slice()),
-                            byte_offset,
-                        )
-                        .context("failed to read from file")?;
-                        out.push(neighbors);
-                    }
-                    Ok::<_, anyhow::Error>(out)
+                let chunk = chunk.to_vec();
+                let graph = Arc::clone(&self.graph);
+                tokio::task::spawn_blocking(move || {
+                    let read = |&node: &NodeId| {
+                        let (mut neighbors, at) = graph.neighbor_buffer(node);
+                        graph
+                            .file
+                            .read_exact_at(bytemuck::cast_slice_mut(&mut neighbors), at)
+                            .context("failed to read from file")?;
+                        Ok(neighbors)
+                    };
+                    chunk.iter().map(read).collect::<Result<Vec<_>>>()
                 })
             })
             .collect();
@@ -525,27 +241,23 @@ impl AsyncCsrGraph {
         for task in tasks {
             results.extend(task.await.context("blocking task failed")??);
         }
-
         Ok(results)
     }
+}
 
-    /// Helper: Read edges from file at given offset
-    async fn read_edges_at(&self, offset: u64, size: usize) -> Result<Vec<NodeId>> {
-        // Use blocking task since FileExt::read_exact_at is sync. The read
-        // lands straight in the typed buffer — no byte temp, no decode.
-        let file = Arc::clone(&self.file);
-        let neighbors = tokio::task::spawn_blocking(move || {
-            let mut buf = vec![0 as NodeId; size / std::mem::size_of::<NodeId>()];
-            file.read_exact_at(bytemuck::cast_slice_mut(buf.as_mut_slice()), offset)
-                .context("failed to read from file")?;
-            Ok::<_, anyhow::Error>(buf)
-        })
-        .await
-        .context("blocking task panicked")?
-        .context("read failed")?;
-
-        Ok(neighbors)
-    }
+/// The reads that fill `buf` from file offset `at`, each at most `max` bytes.
+#[cfg(any(target_os = "linux", test))]
+fn split_read(
+    mut at: u64,
+    buf: &mut [NodeId],
+    max: usize,
+) -> impl Iterator<Item = (u64, *mut u8, usize)> {
+    let bytes: &mut [u8] = bytemuck::cast_slice_mut(buf);
+    bytes.chunks_mut(max).map(move |piece| {
+        let read = (at, piece.as_mut_ptr(), piece.len());
+        at += piece.len() as u64;
+        read
+    })
 }
 
 #[cfg(test)]
@@ -608,5 +320,31 @@ mod tests {
         let batch = graph.batch_neighbors(&nodes).await.unwrap();
 
         assert_eq!(batch.len(), 100);
+    }
+
+    #[tokio::test]
+    async fn test_reads_match_the_graph_and_ignore_unknown_nodes() {
+        let temp_file = create_test_graph_file().await;
+        let want = crate::load_graph(temp_file.path()).unwrap();
+        let graph = AsyncCsrGraph::load(temp_file.path()).await.unwrap();
+        println!("io_uring active: {}", graph.io_uring_active());
+        assert_eq!((graph.num_nodes(), graph.num_edges()), (5, 8));
+        let batch = graph.batch_neighbors(&[3, 99, 0, 4]).await.unwrap();
+        for (got, node) in batch.iter().zip([3, 99, 0, 4]) {
+            assert_eq!(got, want.neighbors(node));
+            assert_eq!(graph.degree(node), got.len());
+            assert_eq!(&graph.neighbors(node).await.unwrap(), got);
+        }
+    }
+
+    #[test]
+    fn test_long_reads_split_into_adjacent_pieces() {
+        let mut buf = vec![0u32; 10];
+        let base = buf.as_mut_ptr() as usize;
+        let reads: Vec<_> = split_read(100, &mut buf, 16)
+            .map(|(at, ptr, len)| (at, ptr as usize - base, len))
+            .collect();
+        assert_eq!(reads, [(100, 0, 16), (116, 16, 16), (132, 32, 8)]);
+        assert_eq!(split_read(100, &mut [], 16).count(), 0);
     }
 }

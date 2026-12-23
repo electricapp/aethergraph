@@ -8,7 +8,7 @@
 #   - optional SoftRoCE (rdma_rxe) if --rxe is passed
 #   - optional NVIDIA driver + CUDA toolkit if --cuda is passed (g4dn/p3/p4)
 #   - optional mount of instance-store NVMe at /nvme if --nvme is passed
-#   - Rust 1.94.1 via rustup (minimal profile)
+#   - Rust 1.100.0 via rustup (minimal profile)
 #
 # Idempotent: re-running skips apt packages already installed and detects
 # an existing rustup toolchain. Safe to rerun after a base-AMI refresh.
@@ -31,7 +31,7 @@ WANT_EFA=0
 WANT_RXE=0
 WANT_CUDA=0
 WANT_NVME=0
-RUST_TOOLCHAIN=${RUST_TOOLCHAIN:-1.94.1}
+RUST_TOOLCHAIN=${RUST_TOOLCHAIN:-1.100.0}
 RXE_LINK=${RXE_LINK:-ens5}
 NVME_DEV=${NVME_DEV:-/dev/nvme1n1}
 NVME_MNT=${NVME_MNT:-/nvme}

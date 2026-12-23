@@ -8,6 +8,7 @@ Path-accepting APIs declare `str | os.PathLike[str]` since PyO3's
 `PathBuf` accepts anything implementing `__fspath__`.
 """
 
+import asyncio
 import os
 from collections.abc import Sequence
 from types import TracebackType
@@ -47,6 +48,9 @@ def _dlpack_capsule_from_cuda_ptr(
 ) -> Any: ...
 
 SeedArray: TypeAlias = npt.NDArray[np.int64] | npt.NDArray[np.uint32]
+# Node IDs: a 1-D integer array of any width and stride, or a sequence of ints.
+# Floats and bools raise ValueError, as does an ID past uint32.
+NodeIds: TypeAlias = npt.NDArray[np.integer[Any]] | Sequence[int]
 PathLike: TypeAlias = str | os.PathLike[str]
 
 # -- Exceptions --------------------------------------------------------------
@@ -67,7 +71,15 @@ class ArrowConversionError(Exception):
 
 class CsrGraph:
     """Compressed-Sparse-Row graph. The canonical Python type for static graphs
-    (re-exported as :class:`aethergraph.Graph`)."""
+    (re-exported as :class:`aethergraph.Graph`).
+
+    A row lists the nodes a node aggregates from: sampling expands seed ``u``
+    to the ``dst`` of every edge ``(u, dst)``. :class:`HeteroCsrGraph` and PyG
+    go the other way, from ``dst`` to ``src``. To sample a directed PyG
+    ``edge_index`` as PyG does, build from ``(edge_index[1],
+    edge_index[0])``.
+
+    Iterating a graph yields each node's neighbor array in turn."""
 
     @staticmethod
     def load(
@@ -82,20 +94,67 @@ class CsrGraph:
         `validation` sets what an mmap load proves before returning; an
         owned or compressed load reads every byte and always proves the
         whole structure (`validation` then only selects checksum
-        verification). A compressed file always decodes into owned
-        arrays, so ``storage="mmap"`` raises on one."""
+        verification). ``"header_only"`` reads nothing but the header and
+        the first and last offset. A compressed file always decodes into
+        owned arrays, so ``storage="mmap"`` raises on one."""
+
+    @staticmethod
+    def file_shape(path: PathLike) -> tuple[int, int]:
+        """``(num_nodes, num_edges)`` of a graph file, flat or compressed,
+        from its 32-byte header alone."""
 
     @staticmethod
     def from_edges(
         num_nodes: int,
-        src: npt.NDArray[np.uint32],
-        dst: npt.NDArray[np.uint32],
+        src: NodeIds,
+        dst: NodeIds,
         weights: npt.NDArray[np.float32] | None = ...,
-    ) -> CsrGraph: ...
+        *,
+        timestamps: npt.NDArray[np.float64] | None = ...,
+    ) -> CsrGraph:
+        """Build a graph from edges in any order. `weights` (finite,
+        non-negative) and `timestamps` (no NaN) are given in the same order
+        and move with their edges.
+
+        Edges are regrouped by source, so an edge's CSR position is not its
+        input index unless `src` was already sorted. For any other per-edge
+        array use `from_edges_with_order`."""
+
+    @staticmethod
+    def from_edges_with_order(
+        num_nodes: int,
+        src: NodeIds,
+        dst: NodeIds,
+        weights: npt.NDArray[np.float32] | None = ...,
+        *,
+        timestamps: npt.NDArray[np.float64] | None = ...,
+    ) -> tuple[CsrGraph, npt.NDArray[np.int64]]:
+        """`from_edges` plus `order`, where ``order[i]`` is the input index
+        of the edge at CSR position `i`. Sampled edge ids (`edge_ids`,
+        ``e_id``) are CSR positions, so input-order edge data reads as
+        ``edge_attr[order[e_id]]``."""
+
+    @staticmethod
+    def from_edge_text(
+        path: PathLike,
+        num_nodes: int,
+        *,
+        delimiter: str | None = ...,
+        skip_lines: int = ...,
+    ) -> CsrGraph:
+        """Build a graph from a text file of ``source destination`` lines;
+        further fields are ignored and ``#`` starts a comment. `delimiter`
+        is ``"tab"``, ``"comma"``, ``"space"`` (any whitespace) or a single
+        character, detected from the first data line when omitted.
+
+        Raises `ValueError` whose ``args`` hold one message per malformed
+        line, at most ten."""
+
     def save(self, path: PathLike, *, compressed: bool = False) -> None:
-        """Write the graph. `compressed` selects the succinct-coded format
-        (Elias-Fano offsets, StreamVByte edges), typically 2-4x smaller at
-        rest and readable by `load`."""
+        """Write the graph, with its weights and timestamps when it has
+        them. `compressed` selects the succinct-coded format (Elias-Fano
+        offsets, StreamVByte edges), readable by `load`. It is smallest when
+        each node's neighbors are in ascending order."""
 
     # The next 4 are #[getter]s — attribute access, no parens.
     @property
@@ -107,16 +166,19 @@ class CsrGraph:
     @property
     def has_timestamps(self) -> bool: ...
 
-    # Methods (take an argument).
+    # Methods (take an argument). A single-node accessor raises ValueError
+    # for a node that is not below num_nodes.
     def degree(self, node: int) -> int: ...
     def degrees(self) -> npt.NDArray[np.uint32]: ...
-    def degrees_of(self, nodes: npt.NDArray[np.uint32]) -> npt.NDArray[np.uint32]:
+    def degrees_of(self, nodes: NodeIds) -> npt.NDArray[np.uint32]:
         """Degrees of just these nodes, in input order (out-of-range → 0).
         Touches only the requested nodes, unlike `degrees()`."""
     def neighbors(self, node: int) -> npt.NDArray[np.uint32]: ...
-    def batch_neighbors(self, nodes: list[int]) -> list[npt.NDArray[np.uint32]]: ...
+    def batch_neighbors(self, nodes: NodeIds) -> list[npt.NDArray[np.uint32]]: ...
     def neighbor_weights(self, node: int) -> npt.NDArray[np.float32] | None: ...
-    def set_timestamps(self, timestamps: npt.NDArray[np.float64]) -> None: ...
+    def set_timestamps(self, timestamps: npt.NDArray[np.float64]) -> None:
+        """Attach timestamps given in CSR order, which is not the order edges
+        were passed to `from_edges`; that takes input-order `timestamps`."""
     def stats(self) -> dict[str, Any]: ...
     def reorder_rabbit(self) -> npt.NDArray[np.uint32]:
         """Rabbit Order permutation, ``perm[new_id] = old_id``. Deterministic.
@@ -127,9 +189,10 @@ class CsrGraph:
         self,
     ) -> tuple[npt.NDArray[np.uint32], npt.NDArray[np.uint32]]:
         """``(reorder_rabbit(), rabbit_partitions())`` from one pass."""
-    def permute(self, perm: npt.NDArray[np.uint32]) -> CsrGraph: ...
+    def permute(self, perm: NodeIds) -> CsrGraph: ...
     def __len__(self) -> int: ...
-    def __getitem__(self, node: int) -> npt.NDArray[np.uint32]: ...
+    def __getitem__(self, node: int) -> npt.NDArray[np.uint32]:
+        """The node's neighbors; `IndexError` past the last node."""
 
 # -- Free functions ----------------------------------------------------------
 
@@ -152,12 +215,15 @@ def save_features(
 class SamplingConfig:
     """Configuration for neighborhood sampling.
 
-    The constructor validates every field and raises ``ValueError`` on an
-    empty or negative ``num_neighbors``, a non-positive ``max_degree``, or an
-    unknown ``subgraph_type`` / ``temporal_strategy``. ``cumulative=False``
-    is PyG's semantics (each hop expands the previous hop's new nodes);
-    ``deterministic`` has no effect, since a fixed ``seed`` is already
-    bit-reproducible."""
+    A ``num_neighbors`` entry of -1 takes every neighbor once. The
+    constructor validates every field and raises ``ValueError`` on an empty
+    ``num_neighbors`` or an entry below -1, a non-positive ``max_degree``, an
+    unknown ``subgraph_type`` / ``temporal_strategy``, and combinations no
+    draw can honor: ``temporal_strategy`` with ``weighted``, or ``"last"``
+    with ``replace``. ``cumulative=False`` is PyG's semantics (each hop
+    expands the previous hop's new nodes); ``deterministic`` has no effect,
+    since a fixed ``seed`` is already bit-reproducible. As in PyG, temporal
+    sampling is always disjoint, and ``disjoint`` reads back as True."""
 
     def __init__(
         self,
@@ -226,8 +292,19 @@ class SampledSubgraph:
     stored) the two coincide. ``to_arrow()`` edge columns use the same
     orientation.
 
-    ``num_sampled_nodes_per_hop`` is ``[seed nodes, hop 1, ..., hop k]`` and
-    ``num_sampled_edges_per_hop`` has one entry per hop, as PyG expects."""
+    Nodes are ordered by stage, seeds first: ``num_sampled_nodes_per_hop`` is
+    ``[seed nodes, hop 1, ..., hop k]``. Directional edges are ordered by hop
+    the same way, with one ``num_sampled_edges_per_hop`` entry per hop. Both
+    are None for induced and bidirectional subgraphs, whose edges belong to
+    no hop. With disjoint sampling every input seed has its own node and
+    ``batch`` maps each node to its seed.
+
+    ``edge_ids`` index input-order edge data through the ``order`` of
+    `CsrGraph.from_edges_with_order`: ``edge_attr[order[edge_ids]]``."""
+
+    def __init__(self, inner: SampledSubgraph) -> None:
+        """The same subgraph as `inner`, sharing its arrays; samplers and
+        loaders are what make new ones."""
 
     # Counts.
     @property
@@ -253,11 +330,14 @@ class SampledSubgraph:
     @property
     def batch(self) -> npt.NDArray[np.int64] | None: ...
     @property
-    def num_sampled_nodes_per_hop(self) -> list[int]: ...
+    def num_sampled_nodes_per_hop(self) -> list[int] | None: ...
     @property
-    def num_sampled_edges_per_hop(self) -> list[int]: ...
+    def num_sampled_edges_per_hop(self) -> list[int] | None: ...
     def to_dict(self) -> dict[str, Any]: ...
-    def to_arrow(self) -> dict[str, Any]: ...
+    def to_arrow(self) -> dict[str, Any]:
+        """``pyarrow.RecordBatch`` per length: ``edges`` (``edge_src``,
+        ``edge_dst``, ``edge_id``), ``nodes`` and ``seeds``. Raises
+        `ArrowConversionError` when edge IDs were not tracked."""
     def __len__(self) -> int: ...
 
 class NeighborSampler:
@@ -265,9 +345,11 @@ class NeighborSampler:
 
     The constructor raises ``ValueError`` when ``weighted`` or
     ``temporal_strategy`` asks for edge data the graph lacks. ``sample``
-    raises ``SamplingError`` for a seed outside the graph, or for
-    ``input_times`` given without a temporal strategy or with a length other
-    than the seed count; ``input_times=None`` leaves every seed unbounded."""
+    raises ``SamplingError`` for a seed outside the graph, for
+    ``input_times`` given without a temporal strategy, holding a NaN or of a
+    length other than the seed count, and for a visited node whose edge
+    weights are negative, not finite, or all zero. ``input_times=None``
+    leaves every seed unbounded."""
 
     def __init__(self, graph: CsrGraph, config: SamplingConfig) -> None: ...
     def sample(
@@ -285,19 +367,28 @@ class ParallelBatchSampler:
     thread count, and repeated calls draw fresh samples."""
 
     def __init__(self, graph: CsrGraph, config: SamplingConfig) -> None: ...
-    def sample_batches(self, batches: list[Sequence[int] | SeedArray]) -> list[SampledSubgraph]: ...
+    def sample_batches(
+        self,
+        batches: list[Sequence[int] | SeedArray],
+        input_times: list[npt.NDArray[np.float64]] | None = None,
+    ) -> list[SampledSubgraph]: ...
 
 # -- DynamicGraph + writer guard --------------------------------------------
 
 class DynamicGraph:
-    """Lock-free dynamic graph supporting concurrent inserts + reads."""
+    """Lock-free dynamic graph supporting concurrent inserts + reads.
+
+    ``insert_edge*`` return once their edges are committed, and durable when
+    the graph has a WAL. They raise ``ValueError`` for a vertex out of range,
+    ``RuntimeError`` for a full arena or after an earlier commit failed, and
+    ``OSError`` when the WAL could not make the edges durable."""
 
     def __init__(self, num_vertices: int, arena_mb: int = 256) -> None: ...
     @staticmethod
     def from_edges(
         num_vertices: int,
-        src: npt.NDArray[np.uint32],
-        dst: npt.NDArray[np.uint32],
+        src: NodeIds,
+        dst: NodeIds,
         arena_mb: int = 256,
     ) -> DynamicGraph: ...
     @staticmethod
@@ -307,14 +398,20 @@ class DynamicGraph:
         arena_mb: int = 256,
     ) -> DynamicGraph:
         """Open a graph backed by an append-only write-ahead log. Existing
-        records at ``path`` are replayed before this returns; torn tails are
-        truncated."""
+        records at ``path`` are replayed before this returns, and an
+        unfinished commit at the end is cut off. Damage to records that were
+        already durable raises ``RuntimeError`` and leaves the file as is."""
     def insert_edge(self, src: int, dst: int) -> bool: ...
     def insert_edges(
         self,
-        src: npt.NDArray[np.uint32],
-        dst: npt.NDArray[np.uint32],
+        src: NodeIds,
+        dst: NodeIds,
     ) -> int: ...
+    def compact(self, arena_mb: int | None = None) -> None:
+        """Repack every neighbor list into a fresh arena, optionally of
+        another size. Needs the graph to itself: raises ``RuntimeError``,
+        changing nothing, while a GraphSnapshot is alive or another call is
+        running, or if the edges do not fit."""
     def degree(self, vertex: int) -> int: ...
     def has_edge(self, src: int, dst: int) -> bool: ...
     def neighbors(self, vertex: int) -> npt.NDArray[np.int64]: ...
@@ -332,7 +429,8 @@ class DynamicGraph:
     def arena_used(self) -> int: ...
     @property
     def arena_capacity(self) -> int: ...
-    def snapshot(self) -> CsrGraph: ...
+    def snapshot(self) -> CsrGraph:
+        """``acquire().to_static()``: a CSR copy of exactly one commit."""
     def acquire(self) -> GraphSnapshot:
         """Pin the latest committed snapshot. Immutable and strictly
         serializable; reads are lock-free while inserts continue. Holding
@@ -378,20 +476,22 @@ class PrefetchStats:
     def to_dict(self) -> dict[str, Any]: ...
 
 class NeighborLoader:
-    """Prefetching neighbor loader. Spawns `sampler_threads` worker
-    threads over an MPMC work queue (plus one feature-loader thread when
-    features are configured); bounded submission and result channels apply
-    backpressure both ways.
+    """Prefetching neighbor loader. Runs `sampler_threads` worker threads
+    (one more when features are configured) over one work queue; bounds on
+    queued seeds and on finished batches apply backpressure both ways.
 
-    With a config seed, results come back in submission order and each
-    batch reseeds from its position in that order, so any pool size yields
-    the same stream and one loader serves any number of epochs. Without a
-    seed, results arrive as workers finish; `next_batch()` reports each
-    one's `batch_idx`.
+    Results always come back in submission order, and each batch draws from
+    its position in that order, so any pool size yields the same stream and
+    one loader serves any number of epochs.
 
-    Every method is safe from any thread: `shutdown()` (or leaving a `with`
-    block) wakes threads blocked in `submit()` or `next*()`, and a worker
-    failure is raised by the next call rather than after a timeout."""
+    Blocking calls wait as long as the workers live. Every method is safe
+    from any thread: `shutdown()` (or leaving a `with` block) wakes threads
+    blocked in `submit()` or `next*()`, Ctrl-C interrupts them, and a worker
+    failure is raised at once, by every later call. In a forked child the
+    loader raises instead of waiting on threads that stayed in the parent.
+
+    Constructors raise `ValueError` for a `prefetch_depth` of 0, a config
+    the graph cannot satisfy, or a feature file without one row per node."""
 
     def __init__(
         self,
@@ -413,10 +513,25 @@ class NeighborLoader:
         graph_path: PathLike,
         config: SamplingConfig,
         prefetch_depth: int = 2,
+    ) -> NeighborLoader:
+        """Sample a graph file whose edges stay on disk (Linux; `OSError`
+        elsewhere). A given seed draws what an in-memory loader would."""
+    @staticmethod
+    def with_features_nvme(
+        graph_path: PathLike,
+        config: SamplingConfig,
+        feature_path: PathLike,
+        prefetch_depth: int = 2,
     ) -> NeighborLoader: ...
-    def submit(self, batch_idx: int, seeds: SeedArray | list[int]) -> None:
+    def submit(
+        self,
+        batch_idx: int,
+        seeds: SeedArray | list[int],
+        input_times: npt.NDArray[np.float64] | None = None,
+    ) -> None:
         """`batch_idx` is echoed back by `next_batch()`; any value is
-        accepted, repeats and gaps included."""
+        accepted, repeats and gaps included. `input_times` bounds each seed
+        in time under a temporal config."""
     def submit_epoch(self, batches: list[Any]) -> None: ...
     def next(self) -> SampledSubgraph | None: ...
     def try_next(self) -> SampledSubgraph | None: ...
@@ -428,9 +543,20 @@ class NeighborLoader:
     ) -> tuple[int, SampledSubgraph, npt.NDArray[np.float32] | None] | None:
         """`(batch_idx, subgraph, features)`, or None after `shutdown()`."""
 
-    # The two methods below only exist on wheels built with the `gpudirect`
-    # Cargo feature. Default builds raise AttributeError on access. Callers
-    # gate their usage on the module-level `HAS_GPUDIRECT` constant.
+    # The methods below only exist on wheels built with the `gpudirect` Cargo
+    # feature. Default builds raise AttributeError on access. Callers gate
+    # their usage on the module-level `HAS_GPUDIRECT` constant.
+    @staticmethod
+    def with_rdma(
+        graph: CsrGraph,
+        config: SamplingConfig,
+        features: RdmaFeatures,
+        prefetch_depth: int = 2,
+        sampler_threads: int = 1,
+    ) -> NeighborLoader:
+        """Gather features over an open connection, on the worker threads.
+        Any number of loaders may share it, over any graph its table covers;
+        `ValueError` when it lacks rows for some of `graph`'s nodes."""
     @staticmethod
     def with_rdma_features(
         graph: CsrGraph,
@@ -441,7 +567,8 @@ class NeighborLoader:
         prefetch_depth: int = 2,
         gid_index: int = 1,
         sampler_threads: int = 1,
-    ) -> NeighborLoader: ...
+    ) -> NeighborLoader:
+        """`with_rdma` over a connection of its own."""
     def next_batch_gpu(self) -> tuple[int, SampledSubgraph, Any] | None:
         """`(batch_idx, subgraph, capsule)`: the capsule is a DLPack tensor
         owning its VRAM, for `torch.from_dlpack`. None after `shutdown()`."""
@@ -462,6 +589,29 @@ class NeighborLoader:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None: ...
+
+class RdmaFeatures:
+    """A connection to a remote feature table, gathering rows into VRAM over
+    GPUDirect RDMA.
+
+    Connecting opens the NIC, registers VRAM and compiles the GPU kernel, so
+    keep one for as long as its server is in use. Gathers take turns. A
+    connection that fails a gather may stay failed; connect again.
+
+    Present only when `HAS_GPUDIRECT` is True."""
+
+    def __init__(
+        self,
+        server_addr: str,
+        gpu_id: int = 0,
+        max_batch_nodes: int = 65536,
+        gid_index: int = 1,
+    ) -> None: ...
+    @property
+    def feature_dim(self) -> int: ...
+    def gather(self, nodes: NodeIds) -> Any:
+        """DLPack capsule of a float32 ``[len(nodes), feature_dim]`` tensor
+        owning its VRAM, for `torch.from_dlpack`."""
 
 # -- Metrics rollup ----------------------------------------------------------
 
@@ -494,11 +644,15 @@ class FeatureStore:
         """Demand-page the store from disk with at most `budget_pages`
         pages resident, instead of mapping it and letting the kernel choose.
         `budget_pages` must be at least 2, since one row can straddle a page
-        boundary. `degrees` (one per node) makes eviction degree-weighted so
-        hub nodes outlive leaves.
+        boundary. `degrees` (one per node, else ValueError) makes eviction
+        degree-weighted so hub nodes outlive leaves.
 
         Open the store in the process that reads it: a paged store opened
         before a fork raises in the child rather than reading zeros.
+
+        `get` returns a copied row and `features()` raises ValueError: a page
+        can fail to load after a view is handed out, and only a copy can
+        report that.
 
         Linux only; raises OSError where the kernel withholds userfaultfd,
         and `load` is the fallback."""
@@ -508,7 +662,7 @@ class FeatureStore:
     @property
     def feature_dim(self) -> int: ...
     def get(self, node: int) -> npt.NDArray[np.float32]: ...
-    def get_batch(self, nodes: npt.NDArray[np.int64]) -> npt.NDArray[np.float32]: ...
+    def get_batch(self, nodes: NodeIds) -> npt.NDArray[np.float32]: ...
     def features(self) -> npt.NDArray[np.float32]: ...
     def telemetry(self) -> FeatureLoadTelemetry | None: ...
     def pager_stats(self) -> tuple[int, int] | None:
@@ -519,16 +673,17 @@ class SharedFeatureStore:
     """A feature store held once in shared memory and mapped by many
     processes.
 
-    The owner publishes a feature file into a sealed memfd and serves the
+    The owner copies a feature file into a sealed memfd and serves the
     descriptor on a Unix socket; each worker attaches and maps the same
-    physical pages read-only, so N workers cost one copy of the matrix and
-    attaching is a mmap rather than a read.
+    physical pages read-only. Processes that load one file with
+    `FeatureStore.load` share its page-cache pages already; what this adds is
+    that memory pressure cannot drop them and nothing can change them.
 
     Linux only — present only when `HAS_SHARED_STORE` is True."""
 
     @staticmethod
     def publish(path: PathLike) -> SharedFeatureStore:
-        """Copy a feature file's payload into a fresh sealed shared region."""
+        """Copy a feature file into a fresh sealed shared region."""
 
     @staticmethod
     def attach(socket_path: PathLike) -> SharedFeatureStore:
@@ -546,7 +701,7 @@ class SharedFeatureStore:
     def feature_dim(self) -> int: ...
     @property
     def shared_bytes(self) -> int: ...
-    def get_batch(self, nodes: npt.NDArray[np.int64]) -> npt.NDArray[np.float32]: ...
+    def get_batch(self, nodes: NodeIds) -> npt.NDArray[np.float32]: ...
 
 class PerfCounters:
     """Hardware performance counters around a block of work.
@@ -607,12 +762,16 @@ class FeatureLoadTelemetry:
 # -- Hetero graph ------------------------------------------------------------
 
 class HeteroCsrGraph:
-    """Heterogeneous CSR graph: multiple node + edge types."""
+    """Heterogeneous CSR graph: multiple node + edge types.
+
+    Sampling follows PyG: a seed of type ``dst`` expands to the ``src`` of
+    every ``(src, rel, dst)`` edge into it. :class:`CsrGraph` expands the same
+    ``(src, dst)`` pair the other way, from ``src`` to ``dst``."""
 
     @staticmethod
     def from_edge_arrays(
         node_types: dict[str, int],
-        edge_types: list[tuple[str, str, str, npt.NDArray[np.uint32], npt.NDArray[np.uint32]]],
+        edge_types: Sequence[tuple[str, str, str, NodeIds, NodeIds]],
     ) -> HeteroCsrGraph: ...
     def node_types(self) -> list[str]: ...
     def edge_types(self) -> list[tuple[str, str, str]]: ...
@@ -626,7 +785,7 @@ class HeteroSamplingConfig:
 
     ``num_neighbors[(src, rel, dst)]`` is, per hop, how many ``src`` nodes
     with an edge into each expanded ``dst`` node to draw — PyG's meaning.
-    Edge types left out draw nothing. ``max_degree`` has no effect: every
+    -1 takes them all. Edge types left out draw nothing. ``max_degree`` has no effect: every
     heterogeneous draw is uniform over the whole in-neighborhood."""
 
     def __init__(
@@ -677,6 +836,14 @@ class HeteroSampledSubgraph:
     def nodes(self, node_type: str) -> npt.NDArray[np.int64]: ...
     def nodes_u32(self, node_type: str) -> npt.NDArray[np.uint32]: ...
     def edge_index_local(self, src: str, rel: str, dst: str) -> npt.NDArray[np.int64]: ...
+    def edge_ids(self, src: str, rel: str, dst: str) -> npt.NDArray[np.int64]:
+        """Position of each sampled edge among the edge type's edges grouped
+        by destination. For a graph built from ``(src, dst)`` arrays, position
+        ``p`` is input edge ``np.argsort(dst, kind="stable")[p]``."""
+    def num_sampled_nodes_per_hop(self, node_type: str) -> list[int]:
+        """``[seed nodes, hop 1, ..., hop k]``, as PyG's ``num_sampled_nodes``."""
+    def num_sampled_edges_per_hop(self, src: str, rel: str, dst: str) -> list[int]:
+        """One entry per hop, as PyG's ``num_sampled_edges``."""
 
 class HeteroNeighborSampler:
     """Heterogeneous neighborhood sampler. ``sample`` raises
@@ -690,10 +857,9 @@ class HeteroNeighborSampler:
     ) -> HeteroSampledSubgraph: ...
 
 class HeteroNeighborLoader:
-    """Prefetching heterogeneous neighbor loader. Spawns `sampler_threads`
-    worker threads over an MPMC work queue — the same pipeline, ordering,
-    and shutdown contract as `NeighborLoader`. Every submitted batch is
-    rooted at the `seed_type` fixed at construction."""
+    """Prefetching heterogeneous neighbor loader: the same pipeline,
+    ordering, and shutdown contract as `NeighborLoader`. Every submitted
+    batch is rooted at the `seed_type` fixed at construction."""
 
     def __init__(
         self,
@@ -720,6 +886,9 @@ class HeteroNeighborLoader:
     ) -> None: ...
 
 # -- FeatureCache (async) ----------------------------------------------------
+#
+# The async methods here and on AsyncFeatureStore start at the call and return
+# a Future of the running loop, so they need one: call them inside a coroutine.
 
 class FeatureCacheConfig:
     """Configuration for the tiered feature cache."""
@@ -733,10 +902,13 @@ class FeatureCacheConfig:
         cold_store_path: PathLike | None = None,
         cold_level: int = 12,
     ) -> None:
-        """`cold_store_path` points at an AETHFEAT file to compress into a
+        """`nvme_path` is required; omitting it raises `ValueError`.
+
+        `cold_store_path` points at an AETHFEAT file to compress into a
         resident backing tier, making the cache a complete feature source:
         a node in no other tier is served from its zstd block instead of
-        raising. Requires a build with the `zstd-tier` feature."""
+        raising. It suits sparse features; dense float embeddings barely
+        compress. Requires a build with the `zstd-tier` feature."""
 
     @property
     def gpu_capacity(self) -> int: ...
@@ -745,7 +917,7 @@ class FeatureCacheConfig:
     @property
     def feature_dim(self) -> int: ...
     @property
-    def nvme_path(self) -> str | None: ...
+    def nvme_path(self) -> str: ...
     @property
     def cold_store_path(self) -> str | None: ...
     @property
@@ -755,14 +927,21 @@ class FeatureCache:
     """Tiered (GPU/CPU/NVMe) feature cache. Async API."""
 
     @staticmethod
-    async def create(config: FeatureCacheConfig) -> FeatureCache: ...
-    async def get(self, node: int) -> npt.NDArray[np.float32]: ...
-    async def get_batch(self, nodes: list[int]) -> npt.NDArray[np.float32]: ...
-    async def insert(self, node: int, features: npt.NDArray[np.float32]) -> None:
-        """`features` must hold exactly `feature_dim` values; any other
-        length raises before anything is written."""
+    def create(config: FeatureCacheConfig) -> asyncio.Future[FeatureCache]: ...
+    def get(self, node: int) -> asyncio.Future[npt.NDArray[np.float32]]: ...
+    def get_batch(self, nodes: NodeIds) -> asyncio.Future[npt.NDArray[np.float32]]: ...
+    def insert(
+        self, node: int, features: npt.NDArray[np.float32] | Sequence[float]
+    ) -> asyncio.Future[None]:
+        """Store a row, replacing any the node already has.
+
+        `features` must hold exactly `feature_dim` values; any other length
+        raises before anything is written. Once this completes, every later
+        read returns the new row; an overlapping read returns the old row or
+        the new one, never a mix."""
     def stats(self) -> dict[str, int | float]: ...
-    def print_stats(self) -> None: ...
+    def print_stats(self) -> None:
+        """Print hit rates and tier occupancy to `sys.stdout`."""
 
 # -- AsyncFeatureStore -------------------------------------------------------
 
@@ -770,11 +949,11 @@ class AsyncFeatureStore:
     """Async, io_uring-accelerated feature lookup (Linux fastest)."""
 
     @staticmethod
-    async def load(path: PathLike, telemetry: bool = False) -> AsyncFeatureStore: ...
+    def load(path: PathLike, telemetry: bool = False) -> asyncio.Future[AsyncFeatureStore]: ...
     @property
     def num_nodes(self) -> int: ...
     @property
     def feature_dim(self) -> int: ...
-    async def get(self, node: int) -> npt.NDArray[np.float32]: ...
-    async def get_batch(self, nodes: list[int]) -> npt.NDArray[np.float32]: ...
+    def get(self, node: int) -> asyncio.Future[npt.NDArray[np.float32]]: ...
+    def get_batch(self, nodes: NodeIds) -> asyncio.Future[npt.NDArray[np.float32]]: ...
     def telemetry(self) -> FeatureLoadTelemetry | None: ...

@@ -12,7 +12,7 @@ use aether_stream::rdma::control::{
     RdmaAdvertisement, connect_with_qp, serve_control_plane_with_qp,
 };
 use aether_stream::rdma::ffi::*;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -94,6 +94,10 @@ fn start_server() -> (String, RdmaAdvertisement) {
     (bind_addr, adv)
 }
 
+fn client_context() -> RdmaContext {
+    RdmaContext::open(16, ROCE_V2_GID_INDEX).expect("client open")
+}
+
 /// Client: connect, skip sending anything, close immediately. Server must
 /// not panic and must keep accepting.
 #[test]
@@ -108,7 +112,7 @@ fn server_survives_client_immediate_close() {
     }
 
     // Well-formed client should still succeed.
-    let client_ctx = RdmaContext::open(64, ROCE_V2_GID_INDEX).expect("client open");
+    let client_ctx = client_context();
     let (got, _qp) = connect_with_qp(&addr, &client_ctx).expect("good client");
     assert_eq!(got.base_addr(), adv.base_addr);
     assert_eq!(got.rkey(), adv.rkey);
@@ -134,7 +138,7 @@ fn server_rejects_oversized_length_prefix() {
         drop(s);
     }
 
-    let client_ctx = RdmaContext::open(64, ROCE_V2_GID_INDEX).expect("client open");
+    let client_ctx = client_context();
     let (got, _qp) = connect_with_qp(&addr, &client_ctx).expect("good client after bad");
     assert_eq!(got.base_addr(), adv.base_addr);
 }
@@ -161,7 +165,7 @@ fn server_survives_truncated_body() {
     // since the server's accept loop is per-connection. We just move on and
     // attempt a good handshake — it should succeed even while the bad
     // connections are still timing out in the server's handler for them.
-    let client_ctx = RdmaContext::open(64, ROCE_V2_GID_INDEX).expect("client open");
+    let client_ctx = client_context();
     let (got, _qp) = connect_with_qp(&addr, &client_ctx).expect("good client");
     assert_eq!(got.base_addr(), adv.base_addr);
     let elapsed = start_bad.elapsed();
@@ -192,24 +196,61 @@ fn server_rejects_malformed_client_hello_json() {
         drop(s);
     }
 
-    let client_ctx = RdmaContext::open(64, ROCE_V2_GID_INDEX).expect("client open");
+    let client_ctx = client_context();
     let (got, _qp) = connect_with_qp(&addr, &client_ctx).expect("good client");
     assert_eq!(got.base_addr(), adv.base_addr);
 }
 
 /// Happy path: 10 sequential good clients all complete a QP exchange.
-/// Guards that the server's `active_qps` Vec growth doesn't stall or skip
-/// hellos.
+/// Guards that releasing one client's QP as the next arrives doesn't stall
+/// or skip hellos.
 #[test]
 fn server_handles_many_sequential_clients() {
     skip_if_no_rdma!();
     let (addr, adv) = start_server();
 
     for i in 0..10 {
-        let client_ctx = RdmaContext::open(64, ROCE_V2_GID_INDEX).expect("client open");
+        let client_ctx = client_context();
         let (got, _qp) =
             connect_with_qp(&addr, &client_ctx).unwrap_or_else(|e| panic!("client {i}: {e}"));
         assert_eq!(got.base_addr(), adv.base_addr);
         assert_eq!(got.rkey(), adv.rkey);
     }
+}
+
+fn send_frame(conn: &mut TcpStream, msg: &serde_json::Value) {
+    let body = serde_json::to_vec(msg).unwrap();
+    conn.write_all(&(body.len() as u32).to_le_bytes()).unwrap();
+    conn.write_all(&body).unwrap();
+}
+
+fn recv_frame(conn: &mut TcpStream) -> serde_json::Value {
+    let mut len = [0u8; 4];
+    conn.read_exact(&mut len).unwrap();
+    let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
+    conn.read_exact(&mut body).unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+/// A client whose endpoint the server cannot reach is told why, and the next
+/// good client still gets in.
+#[test]
+fn server_tells_a_client_why_it_cannot_connect() {
+    skip_if_no_rdma!();
+    let (addr, adv) = start_server();
+    let mut conn = TcpStream::connect(&addr).expect("connect");
+    assert!(recv_frame(&mut conn)["server_endpoint"].is_object());
+    let endpoint = serde_json::json!({
+        "qpn": 7, "lid": 0, "gid": vec![0u8; 16], "psn": 0, "mtu": 3, "read_depth": 16,
+    });
+    send_frame(
+        &mut conn,
+        &serde_json::json!({ "client_endpoint": endpoint }),
+    );
+    let ack = recv_frame(&mut conn);
+    let refusal = ack["Err"].as_str().unwrap_or_else(|| panic!("{ack}"));
+    assert!(refusal.contains("all-zero GID"), "{refusal}");
+
+    let (got, _qp) = connect_with_qp(&addr, &client_context()).expect("good client");
+    assert_eq!(got.base_addr(), adv.base_addr);
 }

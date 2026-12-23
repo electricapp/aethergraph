@@ -8,15 +8,10 @@ fn persistent_drain_counts_posted_work() {
         eprintln!("skipping: no CUDA device");
         return;
     };
-    let mut worker = PersistentWorker::new(&ctx, 64).unwrap();
-    worker.start().unwrap();
+    let mut worker = PersistentWorker::launch(&ctx, 64).unwrap();
     let n = 16u64;
     for i in 0..n {
-        assert!(
-            worker
-                .post(PersistentWork::new(PersistentWorkKind::Gather, i, 1))
-                .unwrap()
-        );
+        assert!(worker.post(PersistentWork::new(PersistentWorkKind::Gather, i, 1)));
     }
     let completed = worker.stop_and_join().unwrap();
     assert_eq!(completed, n);
@@ -30,15 +25,11 @@ fn persistent_drain_wraps_the_ring() {
         eprintln!("skipping: no CUDA device");
         return;
     };
-    let mut worker = PersistentWorker::new(&ctx, 8).unwrap();
-    worker.start().unwrap();
+    let mut worker = PersistentWorker::launch(&ctx, 8).unwrap();
     let n = 1000u64;
     let deadline = Instant::now() + Duration::from_secs(30);
     for i in 0..n {
-        while !worker
-            .post(PersistentWork::new(PersistentWorkKind::Complete, i, 1))
-            .unwrap()
-        {
+        while !worker.post(PersistentWork::new(PersistentWorkKind::Complete, i, 1)) {
             assert!(Instant::now() < deadline, "ring never drained");
             std::hint::spin_loop();
         }
@@ -55,14 +46,9 @@ fn dropping_a_running_worker_joins_the_kernel() {
         return;
     };
     {
-        let mut worker = PersistentWorker::new(&ctx, 16).unwrap();
-        worker.start().unwrap();
+        let mut worker = PersistentWorker::launch(&ctx, 16).unwrap();
         for i in 0..4u64 {
-            assert!(
-                worker
-                    .post(PersistentWork::new(PersistentWorkKind::Validate, i, 1))
-                    .unwrap()
-            );
+            assert!(worker.post(PersistentWork::new(PersistentWorkKind::Validate, i, 1)));
         }
     }
     ctx.synchronize().unwrap();

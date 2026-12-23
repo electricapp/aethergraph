@@ -1,23 +1,61 @@
 //! Succinct integer sequence codecs backing the compressed CSR format.
 //!
-//! The version-2 graph file (see `internal::compressed_graph`) stores the
+//! The compressed graph file (see `internal::compressed_graph`) stores the
 //! two CSR arrays through these codecs:
 //!
 //! - [`EliasFano`] stores a monotone sequence in ~`2 + ceil(log2(u/n))`
 //!   bits per element — the encoding for the offsets array, which is a
 //!   prefix-sum and therefore always monotone.
 //! - [`StreamVByte`] delta-encodes a sequence into a control stream plus a
-//!   byte stream, decoded sequentially at GB/s — the encoding for the
-//!   edges array, where sorted neighbor lists delta down to mostly
-//!   single-byte values.
+//!   byte stream — the encoding for the edges array, where a step to a
+//!   nearby neighbor, up or down, takes one or two bytes.
 //!
 //! Both are pure integer algorithms with no platform or hardware
-//! dependency; they run and are tested everywhere. Each type also defines
-//! its own little-endian wire format ([`EliasFano::write_into`] /
-//! [`EliasFano::read_from`], and the [`StreamVByte`] equivalents) so the
-//! file format has exactly one serializer per codec.
+//! dependency; they run and are tested everywhere, and decode in parallel
+//! chunks. Each type also defines its own little-endian wire format
+//! ([`EliasFano::write_into`] / [`EliasFano::read_from`], and the
+//! [`StreamVByte`] equivalents) so the file format has exactly one
+//! serializer per codec.
 
-use anyhow::Context;
+use anyhow::{Context, Result, ensure};
+use rayon::prelude::*;
+use std::borrow::Cow;
+use std::io::Write;
+
+/// Run `work` over `tasks`, on rayon only when there is more than one.
+fn run_tasks<T: Send, R: Send>(tasks: Vec<T>, work: impl Fn(T) -> R + Send + Sync) -> Vec<R> {
+    if tasks.len() > 1 {
+        tasks.into_par_iter().map(work).collect()
+    } else {
+        tasks.into_iter().map(work).collect()
+    }
+}
+
+/// A run of `u64` words, native or still little-endian file bytes.
+pub(crate) trait Words: Sync {
+    fn count(&self) -> usize;
+    fn word(&self, i: usize) -> u64;
+}
+
+impl Words for [u64] {
+    fn count(&self) -> usize {
+        self.len()
+    }
+    #[inline(always)]
+    fn word(&self, i: usize) -> u64 {
+        self[i]
+    }
+}
+
+impl Words for [[u8; 8]] {
+    fn count(&self) -> usize {
+        self.len()
+    }
+    #[inline(always)]
+    fn word(&self, i: usize) -> u64 {
+        u64::from_le_bytes(self[i])
+    }
+}
 
 /// Elias-Fano encoding of a monotone non-decreasing `u64` sequence.
 ///
@@ -129,25 +167,12 @@ impl EliasFano {
         if i >= self.len {
             return None;
         }
-        // Find the (i+1)-th set bit in `high`; its position minus i is the
-        // high part. `select` scans word by word — bounded by the high
-        // array, which is O(n/64) words for the whole sequence but here we
-        // stop at the (i+1)-th bit.
-        let set_pos = self.select(i);
-        let high_part = (set_pos - i) as u64;
-        let low_part = if self.low_bits == 0 {
-            0
-        } else {
-            self.read_low(i)
-        };
-        Some((high_part << self.low_bits) | low_part)
+        // The position of the (i+1)-th set bit minus i is the high part.
+        let high_part = (self.select(i) - i) as u64;
+        Some((high_part << self.low_bits) | read_low(self.low.as_slice(), self.low_bits, i))
     }
 
     /// Decode every element into a freshly allocated vector.
-    ///
-    /// Sequential: one pass over the high-bits words plus one low-bits
-    /// read per element — O(n + words), unlike a loop over [`Self::get`]
-    /// whose per-call select would make full decode quadratic.
     pub fn to_vec(&self) -> Vec<u64> {
         let mut out = vec![0; self.len];
         self.decode_into(&mut out);
@@ -161,32 +186,18 @@ impl EliasFano {
     /// Panics if `out.len() != self.len()`.
     pub fn decode_into(&self, out: &mut [u64]) {
         assert_eq!(out.len(), self.len, "decode target length");
-        self.for_each(|i, v| out[i] = v);
+        self.view()
+            .decode_into(out)
+            .expect("encode and read_from only build decodable sequences");
     }
 
-    /// Visit `(index, value)` for every element in order.
-    fn for_each(&self, mut visit: impl FnMut(usize, u64)) {
-        let mut i = 0usize;
-        if self.len == 0 {
-            return;
-        }
-        for (word_idx, &word) in self.high.iter().enumerate() {
-            let mut w = word;
-            while w != 0 {
-                let set_pos = word_idx * 64 + w.trailing_zeros() as usize;
-                w &= w - 1;
-                let high_part = (set_pos - i) as u64;
-                let low_part = if self.low_bits == 0 {
-                    0
-                } else {
-                    self.read_low(i)
-                };
-                visit(i, (high_part << self.low_bits) | low_part);
-                i += 1;
-                if i == self.len {
-                    return;
-                }
-            }
+    fn view(&self) -> EliasFanoView<'_, [u64]> {
+        EliasFanoView {
+            len: self.len,
+            low_bits: self.low_bits,
+            universe: self.universe,
+            low: &self.low,
+            high: &self.high,
         }
     }
 
@@ -200,17 +211,19 @@ impl EliasFano {
     /// `len u64 | universe u64 | low_bits u32 | low word count u64 |
     /// low words | high word count u64 | high words`.
     pub fn write_into(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&(self.len as u64).to_le_bytes());
-        out.extend_from_slice(&self.universe.to_le_bytes());
-        out.extend_from_slice(&self.low_bits.to_le_bytes());
-        out.extend_from_slice(&(self.low.len() as u64).to_le_bytes());
-        for w in &self.low {
-            out.extend_from_slice(&w.to_le_bytes());
+        self.write_to(out).expect("writing to a Vec cannot fail");
+    }
+
+    /// [`Self::write_into`] for any byte sink.
+    pub(crate) fn write_to(&self, out: &mut impl Write) -> std::io::Result<()> {
+        out.write_all(&(self.len as u64).to_le_bytes())?;
+        out.write_all(&self.universe.to_le_bytes())?;
+        out.write_all(&self.low_bits.to_le_bytes())?;
+        for words in [&self.low, &self.high] {
+            out.write_all(&(words.len() as u64).to_le_bytes())?;
+            out.write_all(words_as_le_bytes(words))?;
         }
-        out.extend_from_slice(&(self.high.len() as u64).to_le_bytes());
-        for w in &self.high {
-            out.extend_from_slice(&w.to_le_bytes());
-        }
+        Ok(())
     }
 
     /// Parse one serialized sequence from the front of `bytes`, returning
@@ -222,80 +235,20 @@ impl EliasFano {
     /// returned value is therefore a sorted sequence bounded by
     /// [`Self::universe`], and [`Self::to_vec`] / [`Self::get`] run without
     /// further checks. One O(len) pass verifies the ordering.
-    pub fn read_from(bytes: &[u8]) -> anyhow::Result<(Self, usize)> {
-        let mut r = ByteReader::new(bytes);
-        let len = usize::try_from(r.u64()?).context("EF len")?;
-        let universe = r.u64()?;
-        let low_bits = r.u32()?;
-        anyhow::ensure!(low_bits < 64, "EF low_bits {low_bits} out of range");
-        let low = r.u64_vec().context("EF low words")?;
-        let high = r.u64_vec().context("EF high words")?;
-
-        let expect_low_words = len
-            .checked_mul(low_bits as usize)
-            .context("EF low array size overflows")?
-            .div_ceil(64);
-        anyhow::ensure!(
-            low.len() >= expect_low_words,
-            "EF low array truncated: {} words, need {expect_low_words}",
-            low.len()
-        );
-        let ones: usize = high.iter().map(|w| w.count_ones() as usize).sum();
-        anyhow::ensure!(
-            ones == len,
-            "EF high array has {ones} set bits for {len} elements"
-        );
-        if len == 0 {
-            anyhow::ensure!(universe == 0, "EF empty sequence with universe {universe}");
-        }
-
-        let ef = Self {
-            len,
-            low_bits,
-            low,
-            high,
-            universe,
-        };
-        // Set-bit positions strictly increase, so high parts never decrease;
-        // order can only break between equal high parts, through the low
-        // bits. A high part above `universe >> low_bits` would overflow the
-        // shift below, so it is rejected before any value is formed.
-        let max_high = universe >> low_bits;
-        let mut prev: Option<(u64, u64)> = None;
-        let mut bad: Option<String> = None;
-        let mut i = 0usize;
-        'words: for (word_idx, &word) in ef.high.iter().enumerate() {
-            let mut w = word;
-            while w != 0 {
-                let high_part = (word_idx * 64 + w.trailing_zeros() as usize - i) as u64;
-                w &= w - 1;
-                let low_part = if low_bits == 0 { 0 } else { ef.read_low(i) };
-                if high_part > max_high {
-                    bad = Some(format!("EF element {i} exceeds universe {universe}"));
-                    break 'words;
-                }
-                if let Some((ph, pl)) = prev
-                    && ph == high_part
-                    && low_part < pl
-                {
-                    bad = Some(format!("EF sequence decreases at element {i}"));
-                    break 'words;
-                }
-                prev = Some((high_part, low_part));
-                i += 1;
-            }
-        }
-        if let Some(msg) = bad {
-            anyhow::bail!(msg);
-        }
-        if let Some((h, l)) = prev {
-            let last = (h << low_bits) | l;
-            anyhow::ensure!(
-                last == universe,
-                "EF last element {last} disagrees with universe {universe}"
-            );
-        }
-        Ok((ef, r.consumed()))
+    pub fn read_from(bytes: &[u8]) -> Result<(Self, usize)> {
+        let (view, consumed) = EliasFanoView::read_from(bytes)?;
+        view.decode_into(&mut vec![0; view.len])?;
+        let owned = |words: &[[u8; 8]]| words.iter().map(|w| u64::from_le_bytes(*w)).collect();
+        Ok((
+            Self {
+                len: view.len,
+                low_bits: view.low_bits,
+                low: owned(view.low),
+                high: owned(view.high),
+                universe: view.universe,
+            },
+            consumed,
+        ))
     }
 
     /// Position of the `(rank+1)`-th set bit in `high`.
@@ -315,23 +268,174 @@ impl EliasFano {
         }
         unreachable!("select rank {rank} exceeds stored ones")
     }
+}
 
-    /// Read the `low_bits`-wide low part of element `i`.
-    fn read_low(&self, i: usize) -> u64 {
-        let bit = i * self.low_bits as usize;
-        let word = bit / 64;
-        let off = bit % 64;
-        let lb = self.low_bits as usize;
-        let low_mask = if lb == 64 { u64::MAX } else { (1u64 << lb) - 1 };
-        if off + lb <= 64 {
-            (self.low[word] >> off) & low_mask
-        } else {
-            // Spans two words.
-            let low = self.low[word] >> off;
-            let high = self.low[word + 1] << (64 - off);
-            (low | high) & low_mask
-        }
+/// An Elias-Fano sequence borrowing its words, usually from file bytes.
+/// Its size fields agree with its words and it holds exactly `len` set
+/// bits; [`Self::decode_into`] proves the ordering.
+pub(crate) struct EliasFanoView<'a, W: ?Sized> {
+    len: usize,
+    low_bits: u32,
+    universe: u64,
+    low: &'a W,
+    high: &'a W,
+}
+
+impl<'a> EliasFanoView<'a, [[u8; 8]]> {
+    /// Parse the record at the front of `bytes`, returning it and the
+    /// number of bytes it occupies.
+    pub(crate) fn read_from(bytes: &'a [u8]) -> Result<(Self, usize)> {
+        let mut r = ByteReader::new(bytes);
+        let len = usize::try_from(r.u64()?).context("EF len")?;
+        let universe = r.u64()?;
+        let low_bits = r.u32()?;
+        ensure!(low_bits < 64, "EF low_bits {low_bits} out of range");
+        let low = r.words().context("EF low words")?;
+        let high = r.words().context("EF high words")?;
+
+        let expect_low_words = len
+            .checked_mul(low_bits as usize)
+            .context("EF low array size overflows")?
+            .div_ceil(64);
+        ensure!(
+            low.len() >= expect_low_words,
+            "EF low array truncated: {} words, need {expect_low_words}",
+            low.len()
+        );
+        let ones: usize = high
+            .iter()
+            .map(|w| u64::from_le_bytes(*w).count_ones() as usize)
+            .sum();
+        ensure!(
+            ones == len,
+            "EF high array has {ones} set bits for {len} elements"
+        );
+        Ok((
+            Self {
+                len,
+                low_bits,
+                universe,
+                low,
+                high,
+            },
+            r.consumed(),
+        ))
     }
+}
+
+impl<W: Words + ?Sized> EliasFanoView<'_, W> {
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Decode every element into `out`, which holds exactly `len`
+    /// elements. Errors unless the sequence is non-decreasing and ends at
+    /// its declared universe.
+    pub(crate) fn decode_into(&self, out: &mut [u64]) -> Result<()> {
+        /// High-bits words per task: at least 32K elements in an encoded
+        /// sequence, whose high array is about half ones.
+        const TASK_WORDS: usize = 1024;
+
+        // Each task's first element index is the number of set bits before
+        // it, so tasks decode independently into disjoint output slices.
+        let mut tasks = Vec::with_capacity(self.high.count().div_ceil(TASK_WORDS));
+        let mut rest = out;
+        let mut start = 0;
+        for first_word in (0..self.high.count()).step_by(TASK_WORDS) {
+            let words = first_word..(first_word + TASK_WORDS).min(self.high.count());
+            let ones: usize = words
+                .clone()
+                .map(|w| self.high.word(w).count_ones() as usize)
+                .sum();
+            let (head, tail) = std::mem::take(&mut rest).split_at_mut(ones);
+            tasks.push((words, start, head));
+            rest = tail;
+            start += ones;
+        }
+        // Each task yields its first and last value, for the seams.
+        let ends: Vec<Result<Option<(u64, u64)>>> = run_tasks(tasks, |(words, start, out)| {
+            self.decode_words(words, start, out)?;
+            Ok(out.first().copied().zip(out.last().copied()))
+        });
+
+        let mut prev = 0;
+        for end in ends {
+            if let Some((first, last)) = end? {
+                ensure!(
+                    prev <= first,
+                    "EF sequence decreases between {prev} and {first}"
+                );
+                prev = last;
+            }
+        }
+        ensure!(
+            prev == self.universe,
+            "EF last element {prev} disagrees with universe {}",
+            self.universe
+        );
+        Ok(())
+    }
+
+    /// Decode the elements whose set bits lie in `words`; the first of them
+    /// is element `start`, and `out` holds one slot per set bit.
+    fn decode_words(
+        &self,
+        words: std::ops::Range<usize>,
+        start: usize,
+        out: &mut [u64],
+    ) -> Result<()> {
+        // A high part past this would overflow the shift below.
+        let max_high = self.universe >> self.low_bits;
+        let mut prev = 0;
+        let mut k = 0;
+        for word_idx in words {
+            let mut w = self.high.word(word_idx);
+            while w != 0 {
+                let i = start + k;
+                let high_part = (word_idx * 64 + w.trailing_zeros() as usize - i) as u64;
+                w &= w - 1;
+                ensure!(
+                    high_part <= max_high,
+                    "EF element {i} exceeds universe {}",
+                    self.universe
+                );
+                let v = (high_part << self.low_bits) | read_low(self.low, self.low_bits, i);
+                ensure!(prev <= v, "EF sequence decreases at element {i}");
+                out[k] = v;
+                prev = v;
+                k += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Read the `low_bits`-wide low part of element `i`.
+#[inline(always)]
+fn read_low<W: Words + ?Sized>(low: &W, low_bits: u32, i: usize) -> u64 {
+    if low_bits == 0 {
+        return 0;
+    }
+    let bit = i * low_bits as usize;
+    let (word, off) = (bit / 64, (bit % 64) as u32);
+    let mask = (1u64 << low_bits) - 1;
+    let value = low.word(word) >> off;
+    if off + low_bits <= 64 {
+        value & mask
+    } else {
+        (value | (low.word(word + 1) << (64 - off))) & mask
+    }
+}
+
+/// View words as their little-endian serialization.
+fn words_as_le_bytes(words: &[u64]) -> &[u8] {
+    const {
+        assert!(
+            cfg!(target_endian = "little"),
+            "graph files are little-endian"
+        );
+    };
+    bytemuck::cast_slice(words)
 }
 
 /// Little-endian bit packer used to build the Elias-Fano low array.
@@ -370,55 +474,175 @@ impl BitWriter {
     }
 }
 
+/// Data bytes a full control byte (four tags) calls for.
+const GROUP_BYTES: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut tags = 0;
+    while tags < 256 {
+        table[tags] = (4 + (tags & 3) + ((tags >> 2) & 3) + ((tags >> 4) & 3) + (tags >> 6)) as u8;
+        tags += 1;
+    }
+    table
+};
+
+/// Data bytes called for by control bytes whose four tags are all in use.
+fn full_group_bytes(control: &[u8]) -> usize {
+    control
+        .iter()
+        .map(|&tags| usize::from(GROUP_BYTES[usize::from(tags)]))
+        .sum()
+}
+
 /// StreamVByte codec: delta-encode a `u32` sequence into a control stream
 /// (2 bits per value = byte length 1–4) and a data stream (that many
-/// little-endian bytes). Sorted inputs delta down to mostly 1-byte
-/// values, and the split-stream layout is what a SIMD decoder (SSSE3
-/// `pshufb` / NEON `tbl`) shuffles at GB/s. The scalar decoder here is
-/// the portable reference the SIMD path must match.
+/// little-endian bytes). Deltas run across the whole sequence and are
+/// zigzag-coded, so a value costs by its distance from the one before it.
+///
+/// The control stream covers exactly `len - 1` deltas and the data stream
+/// holds exactly the bytes its tags call for. Streams parsed from a file
+/// borrow its bytes.
 #[derive(Debug, Clone, Default)]
-pub struct StreamVByte {
+pub struct StreamVByte<'a> {
     /// Number of encoded values.
     len: usize,
     /// First value; deltas are relative to it (0 when empty).
     first: u32,
     /// Two control bits per delta, packed four to a byte.
-    control: Vec<u8>,
+    control: Cow<'a, [u8]>,
     /// Variable-length little-endian delta bytes.
-    data: Vec<u8>,
+    data: Cow<'a, [u8]>,
 }
 
-impl StreamVByte {
-    /// Delta-encode `values`. Deltas are wrapping (`v.wrapping_sub(prev)`),
-    /// so any `u32` sequence round-trips exactly through [`Self::decode`]'s
-    /// wrapping running sum; sorted input is where the encoding gains,
-    /// because forward deltas are small. A backward step encodes as a
-    /// large wrapping delta (4 bytes) — correct, merely uncompressed.
+/// Control bytes per task: 64K deltas.
+const TASK_GROUPS: usize = 1 << 14;
+
+impl StreamVByte<'static> {
+    /// Delta-encode `values`. Deltas are wrapping, so any `u32` sequence
+    /// round-trips exactly through [`Self::decode`]'s wrapping running sum.
     pub fn encode_deltas(values: &[u32]) -> Self {
-        if values.is_empty() {
+        let Some((&first, rest)) = values.split_first() else {
             return Self::default();
+        };
+        // Tag positions depend only on the delta's index, so tasks of whole
+        // control bytes encode independently and concatenate.
+        let deltas = TASK_GROUPS * 4;
+        let tasks: Vec<_> = rest
+            .chunks(deltas)
+            .enumerate()
+            .map(|(c, chunk)| (values[c * deltas], chunk))
+            .collect();
+        let parts = run_tasks(tasks, |(prev, chunk)| encode_groups(prev, chunk));
+        let data_len = parts.iter().map(|(_, data)| data.len()).sum();
+        let mut control = Vec::with_capacity(rest.len().div_ceil(4));
+        let mut data = Vec::with_capacity(data_len);
+        for (c, d) in parts {
+            control.extend_from_slice(&c);
+            data.extend_from_slice(&d);
         }
-        let first = values[0];
-        let n_deltas = values.len() - 1;
-        let mut control = vec![0u8; n_deltas.div_ceil(4)];
-        let mut data = Vec::with_capacity(n_deltas);
-
-        let mut prev = first;
-        for (i, &v) in values[1..].iter().enumerate() {
-            let delta = v.wrapping_sub(prev);
-            let (nbytes, tag) = svb_len(delta);
-            let le = delta.to_le_bytes();
-            data.extend_from_slice(&le[..nbytes]);
-            control[i / 4] |= tag << ((i % 4) * 2);
-            prev = v;
-        }
-
         Self {
             len: values.len(),
             first,
+            control: Cow::Owned(control),
+            data: Cow::Owned(data),
+        }
+    }
+}
+
+/// A wrapping difference with its sign moved to the low bit, so a small
+/// step is a small number in either direction.
+#[inline]
+fn zigzag(delta: u32) -> u32 {
+    (delta << 1) ^ (delta as i32 >> 31) as u32
+}
+
+/// Undoes [`zigzag`].
+#[inline(always)]
+fn unzigzag(coded: u32) -> u32 {
+    (coded >> 1) ^ (coded & 1).wrapping_neg()
+}
+
+/// Control and data bytes of `values`, whose predecessor is `prev`.
+fn encode_groups(mut prev: u32, values: &[u32]) -> (Vec<u8>, Vec<u8>) {
+    let mut control = Vec::with_capacity(values.len().div_ceil(4));
+    let mut data = Vec::with_capacity(values.len() * 4);
+    for group in values.chunks(4) {
+        let mut tags = 0;
+        for (k, &v) in group.iter().enumerate() {
+            let delta = zigzag(v.wrapping_sub(prev));
+            let (nbytes, tag) = svb_len(delta);
+            let end = data.len() + nbytes;
+            data.extend_from_slice(&delta.to_le_bytes());
+            data.truncate(end);
+            tags |= tag << (k * 2);
+            prev = v;
+        }
+        control.push(tags);
+    }
+    (control, data)
+}
+
+/// Decode `out.len()` deltas onto the running sum `acc`, returning the
+/// final sum. `data` starts at the first delta's bytes and may extend past
+/// the last one's.
+fn decode_groups(control: &[u8], data: &[u8], out: &mut [u32], mut acc: u32) -> u32 {
+    let mut pos = 0;
+    for (&tags, group) in control.iter().zip(out.chunks_mut(4)) {
+        for (k, slot) in group.iter_mut().enumerate() {
+            let nbytes = usize::from((tags >> (k * 2)) & 3) + 1;
+            acc = acc.wrapping_add(unzigzag(load_delta(&data[pos..], nbytes)));
+            *slot = acc;
+            pos += nbytes;
+        }
+    }
+    acc
+}
+
+/// The little-endian value in the first `nbytes` (1–4) of `data`.
+#[inline(always)]
+fn load_delta(data: &[u8], nbytes: usize) -> u32 {
+    if let Some(word) = data.first_chunk() {
+        return u32::from_le_bytes(*word) & (u32::MAX >> (32 - 8 * nbytes));
+    }
+    let mut word = [0; 4];
+    word[..nbytes].copy_from_slice(&data[..nbytes]);
+    u32::from_le_bytes(word)
+}
+
+impl<'a> StreamVByte<'a> {
+    /// Assemble a sequence from its streams. Errors unless `control` covers
+    /// exactly `len - 1` deltas and `data` holds exactly the bytes its tags
+    /// call for.
+    pub fn from_parts(
+        first: u32,
+        control: impl Into<Cow<'a, [u8]>>,
+        data: impl Into<Cow<'a, [u8]>>,
+        len: usize,
+    ) -> Result<Self> {
+        let (control, data) = (control.into(), data.into());
+        let n_deltas = len.saturating_sub(1);
+        ensure!(
+            control.len() == n_deltas.div_ceil(4),
+            "SVB control stream is {} bytes for {n_deltas} deltas",
+            control.len()
+        );
+        let (full, last) = control.split_at(n_deltas / 4);
+        let mut need: usize = run_tasks(full.chunks(TASK_GROUPS).collect(), full_group_bytes)
+            .into_iter()
+            .sum();
+        for k in 0..n_deltas % 4 {
+            need += usize::from((last[0] >> (k * 2)) & 3) + 1;
+        }
+        ensure!(
+            data.len() == need,
+            "SVB data stream is {} bytes, control tags call for {need}",
+            data.len()
+        );
+        Ok(Self {
+            len,
+            first,
             control,
             data,
-        }
+        })
     }
 
     /// First value of the encoded sequence.
@@ -446,14 +670,12 @@ impl StreamVByte {
         self.len == 0
     }
 
-    /// Total heap bytes of the control and data streams.
+    /// Total bytes of the control and data streams.
     pub fn heap_bytes(&self) -> usize {
         self.control.len() + self.data.len()
     }
 
-    /// Decode the full sequence back. The scalar reference decoder;
-    /// walks the control stream two bits at a time, reads that many data
-    /// bytes, and running-sums the deltas back to absolute values.
+    /// Decode the full sequence back.
     pub fn decode(&self) -> Vec<u32> {
         let mut out = vec![0; self.len];
         self.decode_into(&mut out);
@@ -471,117 +693,128 @@ impl StreamVByte {
             return;
         };
         *first = self.first;
-        let mut acc = self.first;
-        let mut pos = 0usize;
-        for (i, slot) in rest.iter_mut().enumerate() {
-            let tag = (self.control[i / 4] >> ((i % 4) * 2)) & 0b11;
-            let nbytes = tag as usize + 1;
-            let mut buf = [0u8; 4];
-            buf[..nbytes].copy_from_slice(&self.data[pos..pos + nbytes]);
-            acc = acc.wrapping_add(u32::from_le_bytes(buf));
-            *slot = acc;
-            pos += nbytes;
-        }
-    }
-}
 
-impl StreamVByte {
+        // Summing a task's tags gives where the next task's data starts.
+        let sizes = run_tasks(self.control.chunks(TASK_GROUPS).collect(), full_group_bytes);
+        let mut tasks = Vec::with_capacity(sizes.len());
+        let mut pos = 0;
+        for ((control, out), size) in self
+            .control
+            .chunks(TASK_GROUPS)
+            .zip(rest.chunks_mut(TASK_GROUPS * 4))
+            .zip(sizes)
+        {
+            tasks.push((control, &self.data[pos..], out));
+            pos += size;
+        }
+        if let [(control, data, out)] = &mut tasks[..] {
+            decode_groups(control, data, out, self.first);
+            return;
+        }
+        // Tasks decode relative to zero, then shift by the sum before them.
+        let sums: Vec<u32> = tasks
+            .par_iter_mut()
+            .map(|(control, data, out)| decode_groups(control, data, out, 0))
+            .collect();
+        let mut next = self.first;
+        let bases: Vec<u32> = sums
+            .into_iter()
+            .map(|sum| {
+                let base = next;
+                next = base.wrapping_add(sum);
+                base
+            })
+            .collect();
+        tasks
+            .par_iter_mut()
+            .zip(bases)
+            .for_each(|((_, _, out), base)| {
+                for v in out.iter_mut() {
+                    *v = v.wrapping_add(base);
+                }
+            });
+    }
+
     /// Serialize into `out` as little-endian:
     /// `len u64 | first u32 | control byte count u64 | control bytes |
     /// data byte count u64 | data bytes`.
     pub fn write_into(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&(self.len as u64).to_le_bytes());
-        out.extend_from_slice(&self.first.to_le_bytes());
-        out.extend_from_slice(&(self.control.len() as u64).to_le_bytes());
-        out.extend_from_slice(&self.control);
-        out.extend_from_slice(&(self.data.len() as u64).to_le_bytes());
-        out.extend_from_slice(&self.data);
+        self.write_to(out).expect("writing to a Vec cannot fail");
+    }
+
+    /// [`Self::write_into`] for any byte sink.
+    pub(crate) fn write_to(&self, out: &mut impl Write) -> std::io::Result<()> {
+        out.write_all(&(self.len as u64).to_le_bytes())?;
+        out.write_all(&self.first.to_le_bytes())?;
+        for stream in [&self.control, &self.data] {
+            out.write_all(&(stream.len() as u64).to_le_bytes())?;
+            out.write_all(stream)?;
+        }
+        Ok(())
     }
 
     /// Parse one serialized sequence from the front of `bytes`, returning
-    /// it and the number of bytes consumed. Validates that the control
-    /// stream covers `len - 1` deltas and that the data stream holds
-    /// exactly the bytes the control tags call for, so [`Self::decode`]
-    /// can run unchecked.
-    pub fn read_from(bytes: &[u8]) -> anyhow::Result<(Self, usize)> {
+    /// it and the number of bytes consumed. The streams borrow `bytes` and
+    /// are checked as in [`Self::from_parts`].
+    pub fn read_from(bytes: &'a [u8]) -> Result<(Self, usize)> {
         let mut r = ByteReader::new(bytes);
         let len = usize::try_from(r.u64()?).context("SVB len")?;
         let first = r.u32()?;
-        let control = r.byte_vec().context("SVB control stream")?;
-        let data = r.byte_vec().context("SVB data stream")?;
-
-        let n_deltas = len.saturating_sub(1);
-        anyhow::ensure!(
-            control.len() == n_deltas.div_ceil(4),
-            "SVB control stream is {} bytes for {n_deltas} deltas",
-            control.len()
-        );
-        let need: usize = (0..n_deltas)
-            .map(|i| (((control[i / 4] >> ((i % 4) * 2)) & 0b11) as usize) + 1)
-            .sum();
-        anyhow::ensure!(
-            data.len() == need,
-            "SVB data stream is {} bytes, control tags call for {need}",
-            data.len()
-        );
-
-        Ok((
-            Self {
-                len,
-                first,
-                control,
-                data,
-            },
-            r.consumed(),
-        ))
+        let control = r.sized_bytes().context("SVB control stream")?;
+        let data = r.sized_bytes().context("SVB data stream")?;
+        Ok((Self::from_parts(first, control, data, len)?, r.consumed()))
     }
 }
 
-/// Bounds-checked little-endian cursor for the codec wire formats.
-struct ByteReader<'a> {
+/// Bounds-checked little-endian cursor for the graph file formats.
+pub(crate) struct ByteReader<'a> {
     bytes: &'a [u8],
     pos: usize,
 }
 
 impl<'a> ByteReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, pos: 0 }
     }
 
-    fn take(&mut self, n: usize) -> anyhow::Result<&'a [u8]> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self
             .pos
             .checked_add(n)
             .filter(|&e| e <= self.bytes.len())
-            .ok_or_else(|| anyhow::anyhow!("truncated: need {n} bytes at {}", self.pos))?;
+            .with_context(|| format!("file truncated: need {n} bytes at {}", self.pos))?;
         let s = &self.bytes[self.pos..end];
         self.pos = end;
         Ok(s)
     }
 
-    fn u32(&mut self) -> anyhow::Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4")))
+    /// The next `N` bytes as an array.
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        Ok(*self.take(N)?.first_chunk().expect("take returns N bytes"))
     }
 
-    fn u64(&mut self) -> anyhow::Result<u64> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8")))
+    pub(crate) fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.array()?))
     }
 
-    fn byte_vec(&mut self) -> anyhow::Result<Vec<u8>> {
+    pub(crate) fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.array()?))
+    }
+
+    /// A `u64` byte count, then that many bytes.
+    fn sized_bytes(&mut self) -> Result<&'a [u8]> {
         let n = usize::try_from(self.u64()?).context("length prefix")?;
-        Ok(self.take(n)?.to_vec())
+        self.take(n)
     }
 
-    fn u64_vec(&mut self) -> anyhow::Result<Vec<u64>> {
+    /// A `u64` word count, then that many little-endian words.
+    fn words(&mut self) -> Result<&'a [[u8; 8]]> {
         let n = usize::try_from(self.u64()?).context("length prefix")?;
         let raw = self.take(n.checked_mul(8).context("word count overflow")?)?;
-        Ok(raw
-            .chunks_exact(8)
-            .map(|c| u64::from_le_bytes(c.try_into().expect("8")))
-            .collect())
+        Ok(raw.as_chunks().0)
     }
 
-    fn consumed(&self) -> usize {
+    pub(crate) fn consumed(&self) -> usize {
         self.pos
     }
 }
@@ -685,8 +918,8 @@ mod tests {
 
     #[test]
     fn streamvbyte_round_trips_non_monotone() {
-        // Wrapping deltas make arbitrary sequences exact — backward steps
-        // and large jumps included.
+        // Wrapping deltas make arbitrary sequences exact, large jumps
+        // included.
         let cases: Vec<Vec<u32>> = vec![
             vec![5, 3],
             vec![10, 0, u32::MAX, 1, 2, 1],
@@ -699,6 +932,18 @@ mod tests {
             let svb = StreamVByte::encode_deltas(&values);
             assert_eq!(svb.decode(), values, "round-trip for {values:?}");
         }
+    }
+
+    #[test]
+    fn streamvbyte_costs_a_step_the_same_either_way() {
+        let up: Vec<u32> = (0..10_000).map(|i| i * 100).collect();
+        let down: Vec<u32> = up.iter().rev().copied().collect();
+        let (up, down) = (
+            StreamVByte::encode_deltas(&up),
+            StreamVByte::encode_deltas(&down),
+        );
+        assert_eq!(up.data().len(), 9_999);
+        assert_eq!(down.data().len(), 9_999);
     }
 
     #[test]

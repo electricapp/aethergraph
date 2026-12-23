@@ -185,6 +185,56 @@ fn release_many_splice_races_acquire() {
     });
 }
 
+/// A batched acquire walks several links before its one CAS, so a peer can
+/// move the list under the walk. The tag must reject every such chain: no
+/// index is leased twice, and the list ends whole.
+#[test]
+fn acquire_many_walk_races_pop_and_push() {
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(3);
+    builder.check(|| {
+        let fl = Arc::new(FreeList::new(3));
+        let leased = Arc::new((0..3).map(|_| AtomicBool::new(false)).collect::<Vec<_>>());
+
+        let batch = {
+            let (fl, leased) = (Arc::clone(&fl), Arc::clone(&leased));
+            thread::spawn(move || {
+                let mut out = Vec::new();
+                fl.acquire_many(2, &mut out);
+                for &i in &out {
+                    let was_leased = leased[i].swap(true, Ordering::AcqRel);
+                    assert!(!was_leased, "slot {i} leased to two owners at once");
+                }
+                for &i in &out {
+                    leased[i].store(false, Ordering::Release);
+                }
+                fl.release_many(&out);
+            })
+        };
+        let single = {
+            let (fl, leased) = (Arc::clone(&fl), Arc::clone(&leased));
+            thread::spawn(move || {
+                for _ in 0..2 {
+                    // At most two of the three slots are held elsewhere.
+                    let i = fl.acquire().expect("a slot is free");
+                    let was_leased = leased[i].swap(true, Ordering::AcqRel);
+                    assert!(!was_leased, "slot {i} leased to two owners at once");
+                    leased[i].store(false, Ordering::Release);
+                    fl.release(i);
+                }
+            })
+        };
+        batch.join().unwrap();
+        single.join().unwrap();
+
+        let mut all = Vec::new();
+        assert_eq!(fl.acquire_many(4, &mut all), 3);
+        all.sort_unstable();
+        assert_eq!(all, vec![0, 1, 2]);
+        fl.release_many(&all);
+    });
+}
+
 /// One payload cell per slot. `Sync` because the free-list lease protocol
 /// guarantees one holder at a time — exactly the property loom verifies.
 struct SlotPayload(UnsafeCell<u64>);

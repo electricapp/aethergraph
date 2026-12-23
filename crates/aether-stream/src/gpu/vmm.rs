@@ -16,6 +16,8 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, sys};
 
+use super::driver::{bind, check};
+
 /// A growable device allocation over a reserved virtual range.
 ///
 /// Reserve `max_bytes` of address space up front; [`Self::grow_to`]
@@ -35,12 +37,6 @@ pub struct GrowableVram {
     chunks: Vec<(sys::CUmemGenericAllocationHandle, sys::CUdeviceptr, usize)>,
 }
 
-// SAFETY: the reservation and handles are owned for the struct's lifetime;
-// the CUDA context is thread-safe after creation.
-unsafe impl Send for GrowableVram {}
-// SAFETY: see the Send impl above.
-unsafe impl Sync for GrowableVram {}
-
 impl GrowableVram {
     /// Reserve `max_bytes` (rounded up to allocation granularity) of device
     /// virtual address space on `device`. No physical VRAM is used yet.
@@ -50,8 +46,7 @@ impl GrowableVram {
         max_bytes: usize,
     ) -> io::Result<Self> {
         // Every raw driver call below acts on the thread's current context.
-        ctx.bind_to_thread()
-            .map_err(|e| io::Error::other(format!("binding the CUDA context: {e}")))?;
+        bind(ctx)?;
         let rdma_capable = ctx
             .attribute(
                 sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED,
@@ -68,7 +63,7 @@ impl GrowableVram {
                 sys::CUmemAllocationGranularity_flags::CU_MEM_ALLOC_GRANULARITY_MINIMUM,
             )
         };
-        cuda_ok(res, "cuMemGetAllocationGranularity")?;
+        check(res, "cuMemGetAllocationGranularity")?;
         if granularity == 0 {
             return Err(io::Error::other("zero allocation granularity"));
         }
@@ -78,7 +73,7 @@ impl GrowableVram {
         // SAFETY: reserve `reserved` bytes of VA; addr=0 lets the driver
         // choose the base, alignment=0 uses the default.
         let res = unsafe { sys::cuMemAddressReserve(&mut base, reserved, 0, 0, 0) };
-        cuda_ok(res, "cuMemAddressReserve")?;
+        check(res, "cuMemAddressReserve")?;
 
         Ok(Self {
             ctx: ctx.clone(),
@@ -146,20 +141,18 @@ impl GrowableVram {
         }
         let add = target - self.committed;
 
-        self.ctx
-            .bind_to_thread()
-            .map_err(|e| io::Error::other(format!("binding the CUDA context: {e}")))?;
+        bind(&self.ctx)?;
         let prop = alloc_prop(self.device, self.rdma_capable);
         let mut handle: sys::CUmemGenericAllocationHandle = 0;
         // SAFETY: `prop` is initialized; `handle` is a valid out-pointer.
         let res = unsafe { sys::cuMemCreate(&mut handle, add, &prop, 0) };
-        cuda_ok(res, "cuMemCreate")?;
+        check(res, "cuMemCreate")?;
 
         let map_at = self.base + self.committed as u64;
         // SAFETY: `[map_at, map_at+add)` is inside the reservation and not
         // yet mapped; `handle` is a fresh physical allocation of `add`.
         let res = unsafe { sys::cuMemMap(map_at, add, 0, handle, 0) };
-        if let Err(e) = cuda_ok(res, "cuMemMap") {
+        if let Err(e) = check(res, "cuMemMap") {
             // SAFETY: `handle` was just created and never mapped.
             unsafe { sys::cuMemRelease(handle) };
             return Err(e);
@@ -173,7 +166,7 @@ impl GrowableVram {
         // SAFETY: the range was just mapped; `desc` is a single valid
         // access descriptor.
         let res = unsafe { sys::cuMemSetAccess(map_at, add, &desc, 1) };
-        if let Err(e) = cuda_ok(res, "cuMemSetAccess") {
+        if let Err(e) = check(res, "cuMemSetAccess") {
             // The chunk is mapped but not yet recorded, so `Drop` would
             // not reach it: unwind it here or the physical memory leaks
             // and the next grow_to maps over a range still held, since
@@ -196,8 +189,8 @@ impl Drop for GrowableVram {
     fn drop(&mut self) {
         // The unmaps and releases act on the dropping thread's current
         // context, which need not be ours.
-        if let Err(e) = self.ctx.bind_to_thread() {
-            tracing::warn!(error = %e, "cannot bind the CUDA context; leaking the VRAM reservation");
+        if let Err(e) = bind(&self.ctx) {
+            tracing::warn!(error = %e, "leaking the VRAM reservation");
             return;
         }
         for &(handle, at, size) in &self.chunks {
@@ -241,12 +234,4 @@ fn mem_location(device: sys::CUdevice) -> sys::CUmemLocation {
 
 fn round_up(value: usize, granularity: usize) -> usize {
     value.div_ceil(granularity) * granularity
-}
-
-fn cuda_ok(res: sys::CUresult, what: &str) -> io::Result<()> {
-    if res == sys::CUresult::CUDA_SUCCESS {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!("{what} failed: {res:?}")))
-    }
 }

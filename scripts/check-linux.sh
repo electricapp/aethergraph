@@ -79,7 +79,7 @@ vm_stage() { # vm_stage <ci-job-label> <cargo-cmd...>
 # Feature matrix from ci.yml's rust job.
 MATRIX_FEATURES="rdma"
 # Keep in step with the feature table in README.md.
-CORE_FEATURES="io-uring nvme-passthru uffd shm perf numa zstd-tier"
+CORE_FEATURES="io-uring nvme-passthru uffd shm perf numa zstd-tier gds parquet"
 
 if [ "$RUN_HOST" = 1 ]; then
   echo "### host gates (rust macos/ubuntu-stable-default rows)"
@@ -193,8 +193,8 @@ if [ "$RUN_VM" = 1 ]; then
     echo "### vm gates (header-dependent CI jobs)"
     vm_stage "rust:xdp_bpf compile check" \
       cargo check -p aether-stream --tests --features xdp_bpf
-    vm_stage "rust:mlx5dv compile check" \
-      cargo check -p aether-stream --tests --features mlx5dv
+    vm_stage "rust:mlx5dv + efa compile check" \
+      cargo check -p aether-stream --tests --examples --features "mlx5dv efa"
     vm_stage "cargo check (rdma + gpudirect) [clippy]" \
       cargo clippy -p aether-stream --all-targets --features "rdma gpudirect" -- -D warnings
     vm_stage "cargo check (rdma + gpudirect) [rustdoc]" \

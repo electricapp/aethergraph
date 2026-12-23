@@ -15,14 +15,22 @@ pub enum SchedTaskRole {
     Other,
 }
 
-/// Per-role dispatch decision.
+/// Per-role dispatch decision, as `sched_ext_aether.c` carries it out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchedDecision {
+    /// Runs with a slice that never expires, so only a task that can run on
+    /// no other CPU interrupts it.
     pub never_preempt: bool,
+    /// Placed on an idle CPU of this node when there is one.
     pub preferred_numa_node: Option<u32>,
 }
 
 /// Intended sched_ext policy, independent of BPF loader details.
+///
+/// The BPF side knows CPUs, not nodes. Attaching means publishing, as CPU
+/// number + 1, the node's CPUs in `nic_numa_cpus` and the one SQPOLL holds
+/// (picked from them) in `sqpoll_cpu`, and each thread's
+/// [`bpf_role_tag`](Self::bpf_role_tag) in `task_role`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchedExtPolicy {
     pub nic_local_numa_node: u32,

@@ -38,15 +38,11 @@ extern "C" __global__ void dequant_block_i8_rows(
         const float* row_scales = scales + (long long)row * blocks_per_row;
         float* dst = output + (long long)row * feature_dim;
 
-        int done = 0;
-        // Vector body, 512 codes per round. Needs both rows 16B-aligned,
-        // which holds when feature_dim is a multiple of 16.
+        // 16 codes per lane. Needs both rows 16B-aligned, which holds when
+        // feature_dim is a multiple of 16; lanes past the row's end sit out,
+        // so a row shorter than a full round still vectorizes.
         if ((feature_dim & 15) == 0) {
-            const int per_round = 32 * 16;
-            const int rounds = feature_dim / per_round;
-            const int lane_off = lane * 16;
-            for (int r = 0; r < rounds; ++r) {
-                const int base = r * per_round + lane_off;
+            for (int base = lane * 16; base < feature_dim; base += 32 * 16) {
                 const uint4 packed = ld_cs_v4u32((const unsigned int*)(row_codes + base));
                 // One scale for all 16: AETHER_QUANT_BLOCK is a multiple of
                 // 16 and `base` is 16-aligned.
@@ -62,14 +58,12 @@ extern "C" __global__ void dequant_block_i8_rows(
                     st_cs_v4f32(dst + base + w * 4, v);
                 }
             }
-            done = rounds * per_round;
-        }
-
-        // Scalar remainder, and the whole row when feature_dim % 16 != 0.
-        for (int e = done + lane; e < feature_dim; e += 32) {
-            const float scale = row_scales[e / AETHER_QUANT_BLOCK];
-            const int q = (int)(signed char)row_codes[e];
-            st_cs_f32(dst + e, (float)q * scale);
+        } else {
+            for (int e = lane; e < feature_dim; e += 32) {
+                const float scale = row_scales[e / AETHER_QUANT_BLOCK];
+                const int q = (int)(signed char)row_codes[e];
+                st_cs_f32(dst + e, (float)q * scale);
+            }
         }
     }
 }

@@ -3,11 +3,8 @@
 The Rust ``CsrGraph`` IS the public Python API. This module exists only to
 preserve the historical import path ``from aethergraph import Graph``.
 
-The previous Python wrapper (manual property forwarders, an attached
-``features`` numpy attribute, etc.) was removed because it duplicated state
-already on the Rust side and drifted from it. The ``features`` and
-``feature_path`` state that used to live on ``Graph`` is now a constructor
-argument on the loaders that consume it
+Node features are not part of a ``Graph``: ``features`` and ``feature_path`` are
+constructor arguments of the loaders that consume them
 (:class:`aethergraph.pytorch.NeighborLoader`, :class:`aethergraph.Sampler`).
 
 Example:

@@ -8,38 +8,34 @@
 //! `driver_qp_type = SRD`). Completions come off an `ibv_cq_ex` via the
 //! builder API.
 //!
-//! Callers pick up an `SrdContext`, create an `SrdQp`, transition it
-//! RESET → INIT → RTR → RTS, exchange endpoints (GID + QPN + QKEY)
-//! with the peer, and post RDMA READs via `SrdQp::post_rdma_read`. The
-//! actual post-and-complete dance is wrapped to a single FFI crossing by
-//! the C shim in `csrc/ibv_shim.c` (`aether_ibv_post_rdma_read_srd` +
-//! `aether_ibv_poll_cq_ex_one`) so Rust never chases `ibv_qp_ex`'s
+//! Callers pick up an `SrdContext`, create an `SrdQp` on it, exchange
+//! endpoints (GID + QPN + QKEY) with the peer, and post RDMA READs. The
+//! builder calls behind a post or a poll are wrapped to a single FFI crossing
+//! by the C shim in `csrc/ibv_shim.c`, so Rust never chases `ibv_qp_ex`'s
 //! function-pointer builder at the FFI boundary.
 //!
 //! Every verbs object holds an `Arc` to what it was created on (QP → CQ →
 //! device), so teardown runs child-before-parent however handles drop.
 
-#![cfg(all(target_os = "linux", feature = "efa"))]
-
-use super::context::RegisteredMr;
-use super::control::{handshake_deadline, recv_msg, send_msg};
+use super::context::{RegisteredMr, verb_error};
 use super::efa_ffi::*;
 use super::ffi::{
     IBV_ACCESS_LOCAL_WRITE, IBV_QP_PKEY_INDEX, IBV_QP_PORT, IBV_QP_QKEY, IBV_QP_SQ_PSN,
-    IBV_QP_STATE, IBV_QPS_ERR, IBV_QPS_INIT, IBV_QPS_RTR, IBV_QPS_RTS, IBV_SEND_SIGNALED,
-    IBV_WC_SUCCESS, IbvAhAttr, IbvContext, IbvGid, IbvGlobalRoute, IbvPd, IbvQp, IbvQpAttr,
-    IbvQpCap,
+    IBV_QP_STATE, IBV_QPS_ERR, IBV_QPS_INIT, IBV_QPS_RTR, IBV_QPS_RTS, IBV_WC_SUCCESS, IbvAhAttr,
+    IbvContext, IbvDevice, IbvGid, IbvGlobalRoute, IbvPd, IbvQp, IbvQpAttr, IbvQpCap,
 };
-use super::layout::RemoteTable;
-use super::qp::next_wr_generation;
+use super::layout::{RemoteTable, RowState};
+use super::retry::Backoff;
+use super::session;
 use crate::feature_table::FeatureSchema;
 use serde::{Deserialize, Serialize};
 use std::alloc::Layout;
-use std::ffi::CStr;
+use std::collections::HashMap;
 use std::io;
-use std::net::{TcpListener, TcpStream};
-use std::ptr::{self, NonNull};
-use std::sync::Arc;
+use std::net::TcpStream;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 /// Default SRD QP capabilities. `max_send_sge` is capped at 2 on current
@@ -65,9 +61,6 @@ pub const DEFAULT_SRD_QKEY: u32 = 0x1111_1111;
 /// Wall-clock bound on draining one posted batch before the QP is forced
 /// into the error state to flush it.
 const DRAIN_DEADLINE: Duration = Duration::from_secs(30);
-
-/// Rounds of torn-row re-reads before a gather gives up.
-const MAX_RETRIES: usize = 8;
 
 /// Everything a peer needs to address us: GID + QPN + QKEY. Exchange these
 /// out-of-band (TCP control plane) before posting reads. The peer creates
@@ -97,6 +90,25 @@ pub struct SrdAdvertisement {
     pub schema: FeatureSchema,
     /// Server's SRD endpoint (GID + QPN + QKEY).
     pub endpoint: SrdEndpoint,
+}
+
+/// An advertisement plus the control connection behind it. The server answers
+/// this client's READs for as long as the connection stays open.
+#[derive(Debug)]
+pub struct SrdSession {
+    pub advertisement: SrdAdvertisement,
+    _conn: Option<TcpStream>,
+}
+
+/// For an application that carries the advertisement itself and keeps the
+/// server's address handle for this client alive by its own means.
+impl From<SrdAdvertisement> for SrdSession {
+    fn from(advertisement: SrdAdvertisement) -> Self {
+        Self {
+            advertisement,
+            _conn: None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -155,86 +167,118 @@ impl Drop for SrdCq {
     }
 }
 
-/// EFA device context. Opens the first visible EFA device (`rdmap*` or
-/// `efa_*` depending on kernel naming) and allocates a PD + extended CQ.
+/// The verbs device list, freed on drop.
+struct DeviceList {
+    list: *mut *mut IbvDevice,
+    len: usize,
+}
+
+impl DeviceList {
+    fn get() -> io::Result<Self> {
+        let mut n: i32 = 0;
+        // SAFETY: ibverbs FFI; `n` is a valid out-param.
+        let list = unsafe { super::ffi::ibv_get_device_list(&mut n) };
+        if list.is_null() {
+            return Err(verb_error("ibv_get_device_list"));
+        }
+        Ok(Self {
+            list,
+            len: usize::try_from(n).unwrap_or(0),
+        })
+    }
+
+    /// Open device `index` if it is an EFA device that can RDMA READ.
+    fn open(&self, index: usize) -> io::Result<*mut IbvContext> {
+        if index >= self.len {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("device {index} of {}", self.len),
+            ));
+        }
+        // SAFETY: `index < len`, so the slot is in-bounds of the live list.
+        let slot = unsafe { self.list.add(index) };
+        // SAFETY: as above; every slot below `len` holds a device pointer.
+        let dev = unsafe { *slot };
+        // SAFETY: `dev` is a valid device pointer from the live list.
+        let context = unsafe { super::ffi::ibv_open_device(dev) };
+        if context.is_null() {
+            return Err(verb_error("ibv_open_device"));
+        }
+        let mut attr = EfadvDeviceAttr::default();
+        // SAFETY: `context` is open; `attr` is a valid out-param of the size
+        // passed. Non-EFA devices return an error.
+        let rc =
+            unsafe { efadv_query_device(context, &mut attr, size_of::<EfadvDeviceAttr>() as u32) };
+        if rc != 0 || attr.device_caps & EFADV_DEVICE_ATTR_CAPS_RDMA_READ == 0 {
+            // SAFETY: opened above and handed to nobody.
+            unsafe { super::ffi::ibv_close_device(context) };
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("device {index} is not an EFA device with RDMA_READ capability"),
+            ));
+        }
+        Ok(context)
+    }
+}
+
+impl Drop for DeviceList {
+    fn drop(&mut self) {
+        // SAFETY: returned by `ibv_get_device_list` and not yet freed.
+        unsafe { super::ffi::ibv_free_device_list(self.list) };
+    }
+}
+
+/// An opened EFA device with a PD and an extended CQ.
 pub struct SrdContext {
     dev: Arc<SrdDevice>,
     cq: Arc<SrdCq>,
+    cq_depth: u32,
     port_gid: IbvGid,
     gid_index: u8,
 }
 
 impl SrdContext {
-    /// Open the first EFA device (by index 0) and allocate a PD + extended CQ.
-    /// The CQ is sized to `cq_size` CQEs, WITH `IBV_WC_EX_WITH_BYTE_LEN` so
-    /// completions carry a byte count.
-    pub fn open(cq_size: u32, gid_index: u8) -> io::Result<Self> {
-        let mut n: i32 = 0;
-        // SAFETY: ibverbs FFI; `n` is a valid out-param.
-        let list = unsafe { super::ffi::ibv_get_device_list(&mut n) };
-        if list.is_null() || n <= 0 {
-            if !list.is_null() {
-                // SAFETY: `list` is non-null and not yet freed.
-                unsafe { super::ffi::ibv_free_device_list(list) };
+    /// Indices of the EFA devices on this host that can RDMA READ, for
+    /// [`Self::open_on_device`]. Multi-NIC instances have several; having none
+    /// is an error, so the list is never empty.
+    pub fn devices() -> io::Result<Vec<usize>> {
+        let list = DeviceList::get()?;
+        let mut capable = Vec::new();
+        for index in 0..list.len {
+            if let Ok(context) = list.open(index) {
+                // SAFETY: just opened, with nothing created on it.
+                unsafe { super::ffi::ibv_close_device(context) };
+                capable.push(index);
             }
-            return Err(io::Error::new(io::ErrorKind::NotFound, "no RDMA devices"));
         }
-        // Pick the first EFA-capable device. `efadv_query_device` returns
-        // non-zero on non-EFA HCAs, so we probe and skip.
-        let mut context: *mut IbvContext = ptr::null_mut();
-        let mut picked_name = String::new();
-        for i in 0..n as isize {
-            // SAFETY: `i < n`; `list` is non-null per the check above.
-            let dev_slot = unsafe { list.offset(i) };
-            // SAFETY: `dev_slot` is in-bounds; the list is non-null.
-            let dev = unsafe { *dev_slot };
-            // SAFETY: `dev` is a valid device pointer from the list.
-            let ctx = unsafe { super::ffi::ibv_open_device(dev) };
-            if ctx.is_null() {
-                continue;
-            }
-            let mut efa_attr = EfadvDeviceAttr::default();
-            // SAFETY: `ctx` is open; `efa_attr` is a valid out-param of the
-            // size passed.
-            let rc = unsafe {
-                efadv_query_device(
-                    ctx,
-                    &mut efa_attr,
-                    std::mem::size_of::<EfadvDeviceAttr>() as u32,
-                )
-            };
-            if rc == 0 && (efa_attr.device_caps & EFADV_DEVICE_ATTR_CAPS_RDMA_READ) != 0 {
-                context = ctx;
-                // SAFETY: `dev` is a valid device pointer from the list.
-                let name_ptr = unsafe { super::ffi::ibv_get_device_name(dev) };
-                if !name_ptr.is_null() {
-                    // SAFETY: `name_ptr` is a NUL-terminated string owned by
-                    // ibverbs, valid for the list's lifetime.
-                    picked_name = unsafe { CStr::from_ptr(name_ptr) }
-                        .to_string_lossy()
-                        .into_owned();
-                }
-                break;
-            }
-            // SAFETY: `ctx` was opened above and is not the picked device.
-            unsafe { super::ffi::ibv_close_device(ctx) };
-        }
-        // SAFETY: `list` is non-null and not yet freed.
-        unsafe { super::ffi::ibv_free_device_list(list) };
-        if context.is_null() {
+        if capable.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "no EFA device with RDMA_READ capability",
             ));
         }
-        tracing::debug!(device = %picked_name, "opened EFA device");
+        Ok(capable)
+    }
+
+    /// Open the first EFA device; see [`Self::open_on_device`].
+    pub fn open(cq_size: u32, gid_index: u8) -> io::Result<Self> {
+        Self::open_on_device(cq_size, gid_index, Self::devices()?[0])
+    }
+
+    /// Open EFA device `device_index` and allocate a PD + extended CQ.
+    /// The CQ is sized to `cq_size` CQEs, WITH `IBV_WC_EX_WITH_BYTE_LEN` so
+    /// completions carry a byte count.
+    pub fn open_on_device(cq_size: u32, gid_index: u8, device_index: usize) -> io::Result<Self> {
+        let context = DeviceList::get()?.open(device_index)?;
+        tracing::debug!(device_index, "opened EFA device");
 
         // SAFETY: `context` is the just-opened device context.
         let pd = unsafe { super::ffi::ibv_alloc_pd(context) };
         if pd.is_null() {
+            let err = verb_error("ibv_alloc_pd");
             // SAFETY: `context` is non-null and not yet closed.
             unsafe { super::ffi::ibv_close_device(context) };
-            return Err(io::Error::other("ibv_alloc_pd"));
+            return Err(err);
         }
         // From here every early return unwinds through the RAII owners.
         let dev = Arc::new(SrdDevice { context, pd });
@@ -245,7 +289,7 @@ impl SrdContext {
         // SAFETY: `context` is open; `cq_attr` is initialized above.
         let cq_ex = unsafe { ibv_create_cq_ex(context, &mut cq_attr) };
         if cq_ex.is_null() {
-            return Err(io::Error::other("ibv_create_cq_ex"));
+            return Err(verb_error("ibv_create_cq_ex"));
         }
         let cq = Arc::new(SrdCq {
             cq_ex,
@@ -265,6 +309,7 @@ impl SrdContext {
         Ok(Self {
             dev,
             cq,
+            cq_depth: cq_size,
             port_gid,
             gid_index,
         })
@@ -325,14 +370,9 @@ impl SrdContext {
     ///   Ok(None) if the CQ was empty,
     ///   Err(_) on hard failure.
     pub fn poll_one(&self) -> io::Result<Option<AetherCqeSnapshot>> {
-        let mut out = AetherCqeSnapshot::default();
-        // SAFETY: the CQ is alive; `out` is a valid out-param.
-        let rc = unsafe { aether_ibv_poll_cq_ex_one(self.cq.cq_ex, &mut out) };
-        match rc {
-            0 => Ok(Some(out)),
-            libc::ENOENT => Ok(None),
-            other => Err(io::Error::other(format!("poll_cq_ex rc={other}"))),
-        }
+        let mut out = [AetherCqeSnapshot::default()];
+        let got = self.poll_many(&mut out)?;
+        Ok((got == 1).then_some(out[0]))
     }
 
     /// Drain up to `out.len()` CQEs in one FFI crossing.
@@ -423,25 +463,38 @@ impl Drop for SrdAddressHandle {
 // SRD queue pair
 // ---------------------------------------------------------------------------
 
-/// SRD QP. Transitions `to_init` → `to_rtr` → `to_rts` before use.
+/// An SRD QP, ready to send: SRD is connectionless, so nothing about reaching
+/// that state depends on a peer.
 pub struct SrdQp {
     qp: *mut IbvQp,
     qp_ex: *mut IbvQpEx,
     qkey: u32,
+    max_send_wr: u32,
+    /// Whether to post many READs per provider transaction. Cleared once the
+    /// provider refuses a batch whose READs it then takes one by one.
+    batches: AtomicBool,
     // Released after `Drop::drop` destroys the QP.
-    _cq: Arc<SrdCq>,
+    cq: Arc<SrdCq>,
     _dev: Arc<SrdDevice>,
 }
 
-// SAFETY: ibverbs QP/QpEx handles are thread-safe after creation;
-// posting from a single worker thread is the established invariant.
+// SAFETY: ibverbs QP/QpEx handles are thread-safe after creation; the provider
+// holds the send-queue lock across each builder transaction.
 unsafe impl Send for SrdQp {}
 // SAFETY: see Send impl above.
 unsafe impl Sync for SrdQp {}
 
+/// Where a batch of READs goes: the peer, and its MR's key.
+struct SrdTarget<'a> {
+    ah: &'a SrdAddressHandle,
+    qpn: u32,
+    qkey: u32,
+    rkey: u32,
+}
+
 impl SrdQp {
     /// Create an SRD QP on the given context, using the extended-QP init path
-    /// so we can post RDMA READ via the builder API.
+    /// so we can post RDMA READ via the builder API, and bring it to RTS.
     pub fn create(ctx: &SrdContext, cap: &IbvQpCap) -> io::Result<Self> {
         Self::create_with_qkey(ctx, cap, DEFAULT_SRD_QKEY)
     }
@@ -475,10 +528,7 @@ impl SrdQp {
             )
         };
         if qp.is_null() {
-            return Err(io::Error::other(format!(
-                "efadv_create_qp_ex failed: {}",
-                io::Error::last_os_error()
-            )));
+            return Err(verb_error("efadv_create_qp_ex"));
         }
         // SAFETY: `qp` is the just-created QP.
         let qp_ex = unsafe { aether_ibv_qp_to_qp_ex(qp) };
@@ -487,13 +537,17 @@ impl SrdQp {
             unsafe { super::ffi::ibv_destroy_qp(qp) };
             return Err(io::Error::other("ibv_qp_to_qp_ex failed"));
         }
-        Ok(Self {
+        let this = Self {
             qp,
             qp_ex,
             qkey,
-            _cq: ctx.cq.clone(),
+            max_send_wr: cap.max_send_wr,
+            batches: AtomicBool::new(true),
+            cq: ctx.cq.clone(),
             _dev: ctx.dev.clone(),
-        })
+        };
+        this.bring_up()?;
+        Ok(this)
     }
 
     /// QP number — ship to the peer so they can target us.
@@ -526,7 +580,7 @@ impl SrdQp {
 
     /// Run the full RESET → INIT → RTR → RTS state machine. SRD's RTS needs
     /// only the send-queue PSN; no timeout/retry_cnt knobs exist on SRD.
-    pub fn bring_up(&self) -> io::Result<()> {
+    fn bring_up(&self) -> io::Result<()> {
         // INIT — needs PKEY_INDEX + PORT + QKEY.
         // SAFETY: zeroed init of POD struct is sound.
         let mut attr: IbvQpAttr = unsafe { std::mem::zeroed() };
@@ -578,7 +632,7 @@ impl SrdQp {
     }
 
     /// Post a single signaled RDMA READ on this SRD QP, addressed by the
-    /// peer's AH + QPN + QKEY. Returns after `ibv_wr_complete` succeeds —
+    /// peer's AH + QPN + QKEY. Returns once the provider has taken it —
     /// the caller must still drain the CQ to observe the result.
     pub fn post_rdma_read(
         &self,
@@ -589,28 +643,84 @@ impl SrdQp {
         local: &LocalBuf,
         remote: RemoteBuf,
     ) -> io::Result<()> {
-        // SAFETY: `self.qp_ex` and `ah` are live; the NIC bounds the local
-        // write by the lkey's MR, whose memory the (unsafe) registration
-        // vouched for.
-        let rc = unsafe {
-            aether_ibv_post_rdma_read_srd(
-                self.qp_ex,
-                wr_id,
-                IBV_SEND_SIGNALED,
-                remote.rkey,
-                remote.addr,
-                ah.as_ptr(),
-                remote_qpn,
-                remote_qkey,
-                local.lkey,
-                local.addr,
-                remote.len,
-            )
+        let to = SrdTarget {
+            ah,
+            qpn: remote_qpn,
+            qkey: remote_qkey,
+            rkey: remote.rkey,
         };
-        if rc != 0 {
-            return Err(io::Error::other(format!("post_rdma_read_srd rc={rc}")));
+        let read = AetherSrdRead {
+            remote_addr: remote.addr,
+            local_addr: local.addr,
+            length: remote.len,
+            _pad: 0,
+        };
+        match self.post_reads(&to, wr_id, local.lkey, &[read]) {
+            (_, Some(e)) => Err(e),
+            (_, None) => Ok(()),
         }
-        Ok(())
+    }
+
+    /// Post `reads`, READ `i` carrying `base_wr_id + i`. Returns how many are
+    /// in flight — each yields one completion to drain — and the provider's
+    /// refusal, if it stopped short.
+    fn post_reads(
+        &self,
+        to: &SrdTarget<'_>,
+        base_wr_id: u64,
+        lkey: u32,
+        reads: &[AetherSrdRead],
+    ) -> (usize, Option<io::Error>) {
+        let refused = |rc: i32| {
+            let err = io::Error::from_raw_os_error(rc);
+            io::Error::new(err.kind(), format!("SRD READ post failed: {err}"))
+        };
+        if reads.len() > 1 && self.batches.load(Ordering::Relaxed) {
+            match self.transact(to, base_wr_id, lkey, reads) {
+                0 => return (reads.len(), None),
+                // Nothing of the batch is in flight; try its READs singly.
+                rc => tracing::debug!(rc, n = reads.len(), "SRD batch post refused"),
+            }
+        }
+        for (i, read) in reads.iter().enumerate() {
+            let wr_id = base_wr_id.wrapping_add(i as u64);
+            let rc = self.transact(to, wr_id, lkey, std::slice::from_ref(read));
+            if rc != 0 {
+                return (i, Some(refused(rc)));
+            }
+        }
+        if reads.len() > 1 {
+            // Each READ was acceptable alone, so batching is what it refused.
+            self.batches.store(false, Ordering::Relaxed);
+        }
+        (reads.len(), None)
+    }
+
+    /// One provider transaction: all of `reads` or, on a nonzero errno, none.
+    fn transact(
+        &self,
+        to: &SrdTarget<'_>,
+        base_wr_id: u64,
+        lkey: u32,
+        reads: &[AetherSrdRead],
+    ) -> i32 {
+        let n = u32::try_from(reads.len()).expect("bounded by the send queue");
+        // SAFETY: the QP and AH are live and `reads` holds `n` entries; the NIC
+        // bounds each local write by the lkey's MR, whose memory the (unsafe)
+        // registration vouched for.
+        unsafe {
+            aether_ibv_post_rdma_reads_srd_batch(
+                self.qp_ex,
+                to.ah.as_ptr(),
+                to.qpn,
+                to.qkey,
+                to.rkey,
+                lkey,
+                base_wr_id,
+                reads.as_ptr(),
+                n,
+            )
+        }
     }
 }
 
@@ -666,70 +776,42 @@ pub struct RemoteBuf {
 ///      `REMOTE_ERROR_UNKNOWN_PEER` on the client's completion).
 ///   3. Reply with the advertisement.
 ///
-/// Each handshake is bounded as a whole, so a stalled client holds the
-/// single-threaded accept loop for at most that long. Blocks forever; run
-/// in a dedicated thread. Address handles accumulate per connected client
-/// for the server's lifetime — they're small and the EFA device supports
-/// 64k+ peers.
+/// Handshakes run one at a time, each bounded as a whole. Clients behind one
+/// GID share an address handle, which lives until the last of them closes its
+/// control connection. Blocks forever; run in a dedicated thread.
 pub fn serve_srd_control_plane(
     bind_addr: &str,
     adv: &SrdAdvertisement,
     ctx: &SrdContext,
 ) -> io::Result<()> {
-    let listener = TcpListener::bind(bind_addr)?;
-    tracing::info!(addr = bind_addr, "SRD control plane listening");
-    let adv_payload =
-        serde_json::to_vec(adv).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    // Hold peer AHs so the underlying EFA peer entries stay valid across
-    // many reads. Grows monotonically with connected clients.
-    let mut peer_ahs: Vec<SrdAddressHandle> = Vec::new();
-    for conn in listener.incoming() {
-        let mut conn = match conn {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(error = %e, "accept failed");
-                continue;
+    let mut peers: HashMap<[u8; 16], Weak<SrdAddressHandle>> = HashMap::new();
+    session::serve(bind_addr, "SRD control plane", |conn, deadline| {
+        let SrdEndpoint { gid, .. } = session::recv(conn, deadline)?;
+        peers.retain(|_, ah| ah.strong_count() > 0);
+        let ah = match peers.get(&gid).and_then(Weak::upgrade) {
+            Some(ah) => ah,
+            None => {
+                let ah = Arc::new(SrdAddressHandle::create(ctx, &gid)?);
+                peers.insert(gid, Arc::downgrade(&ah));
+                ah
             }
         };
-        let peer = conn.peer_addr().ok();
-        let deadline = handshake_deadline();
-        // 1. Receive client endpoint.
-        let client_ep: SrdEndpoint = match recv_msg(&mut conn, deadline).and_then(|buf| {
-            serde_json::from_slice(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-        }) {
-            Ok(ep) => ep,
-            Err(e) => {
-                tracing::warn!(?peer, error = %e, "recv client endpoint");
-                continue;
-            }
-        };
-        // 2. Create AH for the client — this populates the EFA peer table.
-        match SrdAddressHandle::create(ctx, &client_ep.gid) {
-            Ok(ah) => peer_ahs.push(ah),
-            Err(e) => {
-                tracing::warn!(?peer, error = %e, "server-side AH create");
-                continue;
-            }
-        }
-        // 3. Send advertisement.
-        if let Err(e) = send_msg(&mut conn, &adv_payload, deadline) {
-            tracing::warn!(?peer, error = %e, "send advertisement");
-        }
-    }
-    Ok(())
+        session::send(conn, adv, deadline)?;
+        Ok(Some(ah))
+    })
 }
 
 /// Connect to a SRD server: send our local endpoint, then receive the
-/// advertisement. Caller is expected to have an `SrdQp` already brought up
-/// so the endpoint it ships is valid. The exchange is bounded as a whole.
-pub fn exchange_srd_endpoints(addr: &str, local: &SrdEndpoint) -> io::Result<SrdAdvertisement> {
+/// advertisement. The exchange is bounded as a whole. Keep the returned session
+/// for as long as the endpoint is reading.
+pub fn exchange_srd_endpoints(addr: &str, local: &SrdEndpoint) -> io::Result<SrdSession> {
     let mut conn = TcpStream::connect(addr)?;
-    let deadline = handshake_deadline();
-    let local_buf =
-        serde_json::to_vec(local).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    send_msg(&mut conn, &local_buf, deadline)?;
-    let buf = recv_msg(&mut conn, deadline)?;
-    serde_json::from_slice(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    let deadline = session::handshake_deadline();
+    session::send(&mut conn, local, deadline)?;
+    Ok(SrdSession {
+        advertisement: session::recv(&mut conn, deadline)?,
+        _conn: Some(conn),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -742,6 +824,8 @@ pub fn exchange_srd_endpoints(addr: &str, local: &SrdEndpoint) -> io::Result<Srd
 struct DmaBuffer {
     ptr: NonNull<u8>,
     layout: Layout,
+    /// The NIC may still write here: never free it.
+    leaked: bool,
 }
 
 // SAFETY: the buffer is uniquely owned; access is gated by `&`/`&mut`
@@ -758,7 +842,11 @@ impl DmaBuffer {
         let raw = unsafe { std::alloc::alloc_zeroed(layout) };
         let ptr = NonNull::new(raw)
             .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "DMA buffer allocation"))?;
-        Ok(Self { ptr, layout })
+        Ok(Self {
+            ptr,
+            layout,
+            leaked: false,
+        })
     }
 
     fn as_ptr(&self) -> *mut u8 {
@@ -768,60 +856,48 @@ impl DmaBuffer {
 
 impl Drop for DmaBuffer {
     fn drop(&mut self) {
+        if self.leaked {
+            return;
+        }
         // SAFETY: allocated in `zeroed` with this layout.
         unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
     }
 }
 
-/// Which of the two staging regions a READ lands in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Snapshot {
-    First,
-    Second,
+/// Next per-batch tag for the high half of a READ's `wr_id`: never 0, which
+/// marks no batch.
+fn next_generation(g: u32) -> u32 {
+    g.checked_add(1).unwrap_or(1)
 }
 
 /// Gather features from a remote SRD server into a locally-registered MR.
 ///
 /// The client holds its own `SrdContext` + `SrdQp` (brought to RTS), a
 /// locally-allocated + registered destination buffer, and an AH aimed at
-/// the server's GID. Every row is READ twice into two staging regions — the
-/// second only after the first has fully completed — and accepted only when
-/// both snapshots agree on an even version and on every payload byte, the
-/// RDMA reader contract in `feature_table.rs`; torn rows are re-read.
-/// `gather` takes `&mut self`, so no read of [`Self::dst_slice`] can overlap
-/// the NIC writing it.
+/// the server's GID. Every row is READ once and accepted by its stamp, the
+/// RDMA reader contract in `feature_table.rs`; a torn one is read again.
+/// `gather` lends out the rows it validated, so they can be neither read
+/// before a gather succeeded nor held while the NIC overwrites them.
 ///
 /// If a drain cannot account for every posted READ, the QP is forced into
 /// the error state and the client refuses further work; should even that
 /// fail, the destination buffer is leaked rather than freed under the NIC.
 pub struct SrdFeatureClient {
     // Drop order: the QP stops DMA, the MR deregisters, then the buffer it
-    // covered is freed.
+    // covered is freed. The session goes last: the server answers until then.
     qp: SrdQp,
     dst_mr: RegisteredMr,
-    dst: Option<DmaBuffer>,
+    dst: DmaBuffer,
     ah: SrdAddressHandle,
     ctx: SrdContext,
-    adv: SrdAdvertisement,
+    session: SrdSession,
     table: RemoteTable,
-    /// Rows per staging region.
+    /// Rows the destination buffer holds.
     max_inflight: usize,
     /// Tags each post's `wr_id`s so its completions are told from any other's.
     generation: u32,
     /// Set once the QP has been forced into the error state.
     failed: bool,
-    /// Set when a drain could not prove the NIC finished; the buffer leaks.
-    poisoned: bool,
-}
-
-impl Drop for SrdFeatureClient {
-    fn drop(&mut self) {
-        if self.poisoned
-            && let Some(buf) = self.dst.take()
-        {
-            std::mem::forget(buf);
-        }
-    }
 }
 
 impl SrdFeatureClient {
@@ -829,10 +905,22 @@ impl SrdFeatureClient {
     /// so the server can register us as a known EFA peer (required —
     /// otherwise the server's incoming RDMA READ handler rejects us with
     /// `REMOTE_ERROR_UNKNOWN_PEER`), then receive the advertisement and
-    /// build two destination regions of `max_inflight` slots each.
+    /// build a destination buffer of `max_inflight` slots.
     ///
     /// `gid_index`: which GID slot to use locally (typically 0 on EFA).
     pub fn connect(addr: &str, gid_index: u8, max_inflight: usize) -> io::Result<Self> {
+        let device = SrdContext::devices()?[0];
+        Self::connect_on_device(addr, gid_index, max_inflight, device)
+    }
+
+    /// [`Self::connect`] through the EFA device at `device_index`, one of
+    /// [`SrdContext::devices`].
+    pub fn connect_on_device(
+        addr: &str,
+        gid_index: u8,
+        max_inflight: usize,
+        device_index: usize,
+    ) -> io::Result<Self> {
         let depth = u32::try_from(max_inflight)
             .ok()
             .filter(|&d| d > 0)
@@ -843,7 +931,7 @@ impl SrdFeatureClient {
                 )
             })?;
         // Every READ is signaled and at most `max_inflight` are outstanding.
-        let ctx = SrdContext::open(depth.max(16), gid_index)?;
+        let ctx = SrdContext::open_on_device(depth.max(16), gid_index, device_index)?;
         let cap = IbvQpCap {
             max_send_wr: depth.max(64),
             max_recv_wr: 1,
@@ -852,57 +940,55 @@ impl SrdFeatureClient {
             max_inline_data: 0,
         };
         let qp = SrdQp::create(&ctx, &cap)?;
-        qp.bring_up()?;
         let local_ep = qp.endpoint(&ctx);
-        let adv = exchange_srd_endpoints(addr, &local_ep)?;
+        let session = exchange_srd_endpoints(addr, &local_ep)?;
+        let remote_qkey = session.advertisement.endpoint.qkey;
         // Sanity: server advertises a qkey we can match. If not, the QP we
         // already brought up has the wrong qkey and we can't talk to this
         // server — caller must rebuild with a matching qkey.
-        if adv.endpoint.qkey != local_ep.qkey {
+        if remote_qkey != local_ep.qkey {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
                     "qkey mismatch: local {:#x} vs server {:#x}",
-                    local_ep.qkey, adv.endpoint.qkey
+                    local_ep.qkey, remote_qkey
                 ),
             ));
         }
-        Self::finish_connect(ctx, qp, adv, max_inflight)
+        Self::from_components(ctx, qp, session, max_inflight)
     }
 
-    /// Build a client against a pre-fetched advertisement — useful for tests
-    /// or applications that own the TCP exchange themselves. Expected usage:
-    /// create ctx + qp + bring_up + exchange endpoints manually, then hand
-    /// the pieces here to finalize.
+    /// Build a client from a QP and session the application set up itself.
+    ///
+    /// `qp` must have been created on `ctx`, and both its send queue and
+    /// `ctx`'s CQ must hold `max_inflight` READs: every one is signaled, and a
+    /// completion lost to a shallow CQ would never be drained.
     pub fn from_components(
         ctx: SrdContext,
         qp: SrdQp,
-        adv: SrdAdvertisement,
+        session: impl Into<SrdSession>,
         max_inflight: usize,
     ) -> io::Result<Self> {
-        Self::finish_connect(ctx, qp, adv, max_inflight)
-    }
-
-    fn finish_connect(
-        ctx: SrdContext,
-        qp: SrdQp,
-        adv: SrdAdvertisement,
-        max_inflight: usize,
-    ) -> io::Result<Self> {
+        let session = session.into();
+        let adv = &session.advertisement;
         let table = RemoteTable::parse(adv.base_addr, adv.rkey, &adv.schema)?;
-        if max_inflight == 0 || u32::try_from(max_inflight).is_err() {
+        if !Arc::ptr_eq(&qp.cq, &ctx.cq) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("max_inflight {max_inflight} must be in 1..=u32::MAX"),
+                "the SRD QP completes on another context's CQ",
+            ));
+        }
+        let depth = qp.max_send_wr.min(ctx.cq_depth);
+        if max_inflight == 0 || max_inflight > depth as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("max_inflight {max_inflight} must be in 1..={depth} for this QP and CQ"),
             ));
         }
         let ah = SrdAddressHandle::create(&ctx, &adv.endpoint.gid)?;
 
-        // Two regions of `max_inflight` slots at the table's stride — one
-        // per snapshot — in one allocation under one MR.
         let dst_len = max_inflight
             .checked_mul(table.geometry().stride())
-            .and_then(|b| b.checked_mul(2))
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -911,28 +997,27 @@ impl SrdFeatureClient {
             })?;
         let dst = DmaBuffer::zeroed(dst_len)?;
         // SAFETY: `dst` is owned by the client, freed only after the MR
-        // deregisters (field order) and never while poisoned; the NIC writes
-        // it only inside `gather`, which holds `&mut self`.
+        // deregisters (field order) and never once `leaked`; the NIC writes it
+        // only inside `gather`, which holds `&mut self`.
         let dst_mr = unsafe { ctx.reg_mr(dst.as_ptr(), dst_len, IBV_ACCESS_LOCAL_WRITE) }?;
 
         Ok(Self {
             qp,
             dst_mr,
-            dst: Some(dst),
+            dst,
             ah,
             ctx,
-            adv,
+            session,
             table,
             max_inflight,
             generation: 0,
             failed: false,
-            poisoned: false,
         })
     }
 
     /// Remote schema — caller needs it to parse the returned slot bytes.
     pub fn schema(&self) -> &FeatureSchema {
-        &self.adv.schema
+        &self.session.advertisement.schema
     }
 
     /// The remote table, as parsed from the advertisement.
@@ -940,23 +1025,12 @@ impl SrdFeatureClient {
         &self.table
     }
 
-    fn region_ptr(&self, snap: Snapshot) -> *mut u8 {
-        let base = self.dst.as_ref().expect("present until drop").as_ptr();
-        let region = self.max_inflight * self.table.geometry().stride();
-        match snap {
-            Snapshot::First => base,
-            // In bounds: the buffer holds two regions.
-            Snapshot::Second => base.wrapping_add(region),
-        }
-    }
-
-    /// The validated rows of the last successful `gather`, back to back at
-    /// the table's slot stride: row `i` of that call at `i * slot_size`.
-    pub fn dst_slice(&self) -> &[u8] {
-        let len = self.max_inflight * self.table.geometry().stride();
-        // SAFETY: the first region is `len` bytes inside the owned buffer;
-        // no READ is in flight outside `gather`, which `&self` excludes.
-        unsafe { std::slice::from_raw_parts(self.region_ptr(Snapshot::First), len) }
+    /// The buffer's first `n` slots, back to back at the table's stride.
+    fn rows(&self, n: usize) -> &[u8] {
+        let len = n.min(self.max_inflight) * self.table.geometry().stride();
+        // SAFETY: the owned buffer holds `max_inflight` strides; no READ is in
+        // flight outside `gather`, which drains its own before looking here.
+        unsafe { std::slice::from_raw_parts(self.dst.as_ptr(), len) }
     }
 
     /// Remote slot addresses for `nodes`, each checked against the table.
@@ -977,58 +1051,44 @@ impl SrdFeatureClient {
             .collect()
     }
 
-    /// Post one READ per row in `rows` into `snap`'s region. Returns how
+    /// Post one READ per row in `rows`, row `i` into slot `i`. Returns how
     /// many were accepted — each yields one completion to drain — and the
     /// provider's refusal, if it stopped short.
-    fn post_snapshot(
-        &mut self,
-        remote: &[u64],
-        rows: &[usize],
-        snap: Snapshot,
-    ) -> (usize, Option<io::Error>) {
+    fn post_rows(&mut self, remote: &[u64], rows: &[usize]) -> (usize, Option<io::Error>) {
         if rows.is_empty() {
             return (0, None);
         }
         let stride = self.table.geometry().stride();
-        let region = self.region_ptr(snap) as u64;
+        let base = self.dst.as_ptr() as u64;
         let reads: Vec<AetherSrdRead> = rows
             .iter()
             .map(|&i| AetherSrdRead {
                 remote_addr: remote[i],
-                local_addr: region + (i * stride) as u64,
+                local_addr: base + (i * stride) as u64,
                 length: self.table.geometry().live_len(),
                 _pad: 0,
             })
             .collect();
-        self.generation = next_wr_generation(self.generation);
-        let mut posted = 0u32;
-        // SAFETY: the QP and AH are live; `reads` holds `reads.len()`
-        // entries (≤ max_inflight, which fits u32); every local range is a
-        // slot inside the registered buffer and every remote one a slot the
-        // table vouched for.
-        let rc = unsafe {
-            aether_ibv_post_rdma_reads_srd_batch(
-                self.qp.qp_ex_ptr(),
-                self.ah.as_ptr(),
-                self.adv.endpoint.qpn,
-                self.adv.endpoint.qkey,
-                self.table.rkey(),
-                self.dst_mr.lkey(),
-                u64::from(self.generation) << 32,
-                reads.as_ptr(),
-                reads.len() as u32,
-                &mut posted,
-            )
+        self.generation = next_generation(self.generation);
+        let peer = &self.session.advertisement.endpoint;
+        let to = SrdTarget {
+            ah: &self.ah,
+            qpn: peer.qpn,
+            qkey: peer.qkey,
+            rkey: self.table.rkey(),
         };
-        let err = (rc != 0).then(|| io::Error::other(format!("post_rdma_reads_srd_batch rc={rc}")));
-        (posted as usize, err)
+        // Every local range is a slot inside the registered buffer, and every
+        // remote one a slot the table vouched for.
+        let base_wr_id = u64::from(self.generation) << 32;
+        self.qp
+            .post_reads(&to, base_wr_id, self.dst_mr.lkey(), &reads)
     }
 
     /// Reap exactly `posted` completions of the last post. Every READ is
     /// signaled, so the count is exact; completions tagged with another
     /// generation are strays and are not counted. Past the deadline the QP
     /// is forced into the error state, which flushes what is left; if even
-    /// that leaves READs unaccounted for, the client is poisoned.
+    /// that leaves READs unaccounted for, the buffer is leaked.
     fn drain(&mut self, posted: usize) -> io::Result<()> {
         if posted == 0 {
             return Ok(());
@@ -1043,7 +1103,7 @@ impl SrdFeatureClient {
             let got = match self.ctx.poll_many(&mut batch) {
                 Ok(n) => n,
                 Err(e) => {
-                    self.poisoned = true;
+                    self.dst.leaked = true;
                     self.failed = true;
                     return Err(io::Error::other(format!("SRD CQ poll failed: {e}")));
                 }
@@ -1064,7 +1124,7 @@ impl SrdFeatureClient {
             if got == 0 {
                 if Instant::now() >= deadline {
                     if forced {
-                        self.poisoned = true;
+                        self.dst.leaked = true;
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             format!("SRD gather reaped {reaped}/{posted} even after flushing"),
@@ -1092,75 +1152,115 @@ impl SrdFeatureClient {
         first_err.map_or(Ok(()), Err)
     }
 
-    /// Post then drain one snapshot of `rows`, draining whatever was
-    /// accepted even when the post stopped short.
-    fn read_snapshot(&mut self, remote: &[u64], rows: &[usize], snap: Snapshot) -> io::Result<()> {
-        let (posted, post_err) = self.post_snapshot(remote, rows, snap);
-        let drained = self.drain(posted);
-        match post_err {
-            Some(e) => Err(e),
-            None => drained,
+    /// Drop the rows of `work` that arrived whole, leaving those to read
+    /// again. A row nothing has been written to fails the gather: its features
+    /// do not exist, however often it is read.
+    fn retain_contended(&self, work: &mut Work<'_>) -> io::Result<()> {
+        let g = self.table.geometry();
+        let slots = self.rows(work.nodes.len());
+        let mut unwritten = None;
+        work.rows
+            .retain(|&i| match g.classify(&slots[i * g.stride()..]) {
+                RowState::Stable => false,
+                RowState::Contended => true,
+                RowState::Unwritten => {
+                    unwritten.get_or_insert(work.nodes[i]);
+                    true
+                }
+            });
+        match unwritten {
+            Some(node) => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("node {node} has no features: nothing has been written to its row"),
+            )),
+            None => Ok(()),
         }
     }
 
-    /// Rows among `rows` whose two snapshots disagree or show no stable
-    /// published version.
-    fn torn_rows(&self, rows: &[usize]) -> Vec<usize> {
-        let g = self.table.geometry();
-        let stride = g.stride();
-        let region = self.max_inflight * stride;
-        let payload = g.feature_offset()..g.feature_offset() + g.feature_dim() * 4;
-        // SAFETY: the first region lies in the owned buffer, and no READ is
-        // in flight (every post was drained before this is called).
-        let s1 = unsafe { std::slice::from_raw_parts(self.region_ptr(Snapshot::First), region) };
-        // SAFETY: as above, for the second region.
-        let s2 = unsafe { std::slice::from_raw_parts(self.region_ptr(Snapshot::Second), region) };
-        let version = |slot: &[u8], at: usize| {
-            u64::from_le_bytes(slot[at..at + 8].try_into().expect("8 bytes"))
-        };
-        rows.iter()
-            .copied()
-            .filter(|&i| {
-                let a = &s1[i * stride..(i + 1) * stride];
-                let b = &s2[i * stride..(i + 1) * stride];
-                let v = version(a, 0);
-                let consistent = v == version(a, g.tail_offset())
-                    && v == version(b, 0)
-                    && v == version(b, g.tail_offset())
-                    && aethergraph_core::cpu_seqlock_accept(v, v);
-                !(consistent && a[payload.clone()] == b[payload.clone()])
-            })
-            .collect()
+    /// Read the `nodes` slots from the server and return them back to back at
+    /// the table's slot stride: row `i` at `i * slot_size`, version and stamp
+    /// included.
+    ///
+    /// Every node id is checked before anything is posted. Rows a writer holds
+    /// are re-read with backoff for up to a second; a row never written fails
+    /// at once with [`io::ErrorKind::NotFound`], naming the node.
+    pub fn gather(&mut self, nodes: &[usize]) -> io::Result<&[u8]> {
+        gather_shards(std::slice::from_mut(self), &[nodes])?;
+        Ok(self.rows(nodes.len()))
     }
+}
 
-    /// Read the `nodes` slots from the server, landing them back-to-back in
-    /// the local destination buffer ([`Self::dst_slice`]). Returns once every
-    /// row has two agreeing snapshots, or errors after `MAX_RETRIES` rounds
-    /// of re-reading torn rows. Every node id is checked before anything is
-    /// posted.
-    pub fn gather(&mut self, nodes: &[usize]) -> io::Result<()> {
-        if self.failed {
+/// One shard's share of a gather.
+struct Work<'n> {
+    nodes: &'n [usize],
+    /// Remote slot address of each node.
+    remote: Vec<u64>,
+    /// Indices into `nodes` not yet validated.
+    rows: Vec<usize>,
+}
+
+/// Read `slices[s]` through `shards[s]`, re-reading contended rows. Posting is non-blocking, so every shard's DMA
+/// runs concurrently from the calling thread.
+fn gather_shards(shards: &mut [SrdFeatureClient], slices: &[&[usize]]) -> io::Result<()> {
+    if let Some(i) = shards.iter().position(|s| s.failed) {
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            format!("SRD shard {i}'s QP failed on an earlier gather; reconnect"),
+        ));
+    }
+    let mut work: Vec<Work<'_>> = shards
+        .iter()
+        .zip(slices)
+        .map(|(shard, &nodes)| {
+            Ok(Work {
+                nodes,
+                remote: shard.remote_addrs(nodes)?,
+                rows: (0..nodes.len()).collect(),
+            })
+        })
+        .collect::<io::Result<_>>()?;
+
+    let mut backoff = Backoff::start();
+    loop {
+        read_pending(shards, &work)?;
+        for (shard, work) in shards.iter().zip(&mut work) {
+            shard.retain_contended(work)?;
+        }
+        let Some((first, contended)) = work
+            .iter()
+            .find_map(|w| w.rows.first().map(|&i| w.nodes[i]))
+            .map(|node| (node, work.iter().map(|w| w.rows.len()).sum::<usize>()))
+        else {
+            return Ok(());
+        };
+        if !backoff.wait() {
             return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "SRD QP failed on an earlier gather; reconnect",
+                io::ErrorKind::TimedOut,
+                format!("{contended} rows still being written, node {first} among them"),
             ));
         }
-        let remote = self.remote_addrs(nodes)?;
-        let mut rows: Vec<usize> = (0..nodes.len()).collect();
-        for _ in 0..=MAX_RETRIES {
-            // Snapshot 2 is posted only after snapshot 1 fully completed.
-            self.read_snapshot(&remote, &rows, Snapshot::First)?;
-            self.read_snapshot(&remote, &rows, Snapshot::Second)?;
-            rows = self.torn_rows(&rows);
-            if rows.is_empty() {
-                return Ok(());
-            }
-        }
-        Err(io::Error::other(format!(
-            "{} rows still torn after {MAX_RETRIES} re-reads",
-            rows.len()
-        )))
     }
+}
+
+/// Post each shard's pending rows, then drain every shard that posted
+/// anything — even after a post error, the READs other shards (and a
+/// short-stopped shard) put on the wire must be reaped.
+fn read_pending(shards: &mut [SrdFeatureClient], work: &[Work<'_>]) -> io::Result<()> {
+    let mut first_err: Option<io::Error> = None;
+    let mut posted = vec![0usize; shards.len()];
+    for ((shard, work), posted) in shards.iter_mut().zip(work).zip(&mut posted) {
+        let (n, err) = shard.post_rows(&work.remote, &work.rows);
+        *posted = n;
+        if let Some(e) = err {
+            first_err.get_or_insert(e);
+        }
+    }
+    for (shard, n) in shards.iter_mut().zip(posted) {
+        if let Err(e) = shard.drain(n) {
+            first_err.get_or_insert(e);
+        }
+    }
+    first_err.map_or(Ok(()), Err)
 }
 
 // ---------------------------------------------------------------------------
@@ -1172,10 +1272,12 @@ impl SrdFeatureClient {
 
 /// Multi-QP SRD pool. Each shard is an independent `SrdFeatureClient`
 /// (its own context, QP, AH, MR) assembled via its own TCP + bidirectional
-/// endpoint exchange with the server. `gather(nodes)` splits `nodes` evenly
-/// across shards, then runs each snapshot phase as post-everywhere then
-/// drain-everywhere on the calling thread, so all shards' DMA is on the wire
-/// concurrently.
+/// endpoint exchange with the server. Shards take the host's EFA devices in
+/// turn, so a multi-NIC instance reads through all of them. `gather(nodes)`
+/// splits `nodes` evenly across shards, posts everywhere, then drains
+/// everywhere, on the calling thread — no per-gather
+/// OS thread spawn/join, which costs tens of microseconds and is on the order
+/// of the gather itself.
 pub struct SrdShardedFeatureClient {
     shards: Vec<SrdFeatureClient>,
     max_inflight_per_shard: usize,
@@ -1196,14 +1298,17 @@ impl SrdShardedFeatureClient {
                 "num_shards must be > 0",
             ));
         }
-        let mut shards = Vec::with_capacity(num_shards);
-        for _ in 0..num_shards {
-            shards.push(SrdFeatureClient::connect(
-                addr,
-                gid_index,
-                max_inflight_per_shard,
-            )?);
-        }
+        let devices = SrdContext::devices()?;
+        let shards = (0..num_shards)
+            .map(|i| {
+                SrdFeatureClient::connect_on_device(
+                    addr,
+                    gid_index,
+                    max_inflight_per_shard,
+                    devices[i % devices.len()],
+                )
+            })
+            .collect::<io::Result<_>>()?;
         Ok(Self {
             shards,
             max_inflight_per_shard,
@@ -1218,54 +1323,10 @@ impl SrdShardedFeatureClient {
         self.shards[0].schema()
     }
 
-    /// Read `shard_idx`'s piece of the last gather. The logical result of a
-    /// gather is the concatenation of `shard_dst(0)..shard_dst(N-1)` in
-    /// shard order, matching how `gather` sliced the node list.
-    pub fn shard_dst(&self, shard_idx: usize) -> &[u8] {
-        self.shards[shard_idx].dst_slice()
-    }
-
-    /// Post `snap` for each shard's pending rows, then drain every shard
-    /// that posted anything — even after a post error, the READs other
-    /// shards (and a short-stopped shard) put on the wire must be reaped.
-    fn read_snapshot_all(
-        &mut self,
-        remote: &[Vec<u64>],
-        rows: &[Vec<usize>],
-        snap: Snapshot,
-    ) -> io::Result<()> {
-        let mut first_err: Option<io::Error> = None;
-        let mut posted = vec![0usize; self.shards.len()];
-        for (s, shard) in self.shards.iter_mut().enumerate() {
-            let (n, err) = shard.post_snapshot(&remote[s], &rows[s], snap);
-            posted[s] = n;
-            if let Some(e) = err {
-                first_err.get_or_insert(e);
-            }
-        }
-        for (shard, &n) in self.shards.iter_mut().zip(&posted) {
-            if let Err(e) = shard.drain(n) {
-                first_err.get_or_insert(e);
-            }
-        }
-        first_err.map_or(Ok(()), Err)
-    }
-
-    /// Split `nodes` evenly across shards and read every shard's slice with
-    /// the two-snapshot protocol, re-reading torn rows. Posting is
-    /// non-blocking, so all shards' DMA runs concurrently from the calling
-    /// thread — no per-gather OS thread spawn/join, which costs tens of
-    /// microseconds and is on the order of the gather itself.
-    pub fn gather(&mut self, nodes: &[usize]) -> io::Result<()> {
-        if nodes.is_empty() {
-            return Ok(());
-        }
-        if let Some(i) = self.shards.iter().position(|s| s.failed) {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                format!("SRD shard {i} failed on an earlier gather; reconnect"),
-            ));
-        }
+    /// Split `nodes` evenly across shards, read every slice, and return the
+    /// rows as one block per shard, in node order: concatenated, they are what
+    /// [`SrdFeatureClient::gather`] returns for `nodes`.
+    pub fn gather(&mut self, nodes: &[usize]) -> io::Result<Vec<&[u8]>> {
         let n = self.shards.len();
         let chunk = nodes.len().div_ceil(n);
         if chunk > self.max_inflight_per_shard {
@@ -1283,27 +1344,24 @@ impl SrdShardedFeatureClient {
                 &nodes[start..(start + chunk).min(nodes.len())]
             })
             .collect();
-        let remote: Vec<Vec<u64>> = self
+        gather_shards(&mut self.shards, &slices)?;
+        Ok(self
             .shards
             .iter()
             .zip(&slices)
-            .map(|(shard, slice)| shard.remote_addrs(slice))
-            .collect::<io::Result<_>>()?;
+            .map(|(shard, slice)| shard.rows(slice.len()))
+            .collect())
+    }
+}
 
-        let mut rows: Vec<Vec<usize>> = slices.iter().map(|s| (0..s.len()).collect()).collect();
-        for _ in 0..=MAX_RETRIES {
-            self.read_snapshot_all(&remote, &rows, Snapshot::First)?;
-            self.read_snapshot_all(&remote, &rows, Snapshot::Second)?;
-            for (shard, pending) in self.shards.iter().zip(rows.iter_mut()) {
-                *pending = shard.torn_rows(pending);
-            }
-            if rows.iter().all(Vec::is_empty) {
-                return Ok(());
-            }
-        }
-        let torn: usize = rows.iter().map(Vec::len).sum();
-        Err(io::Error::other(format!(
-            "{torn} rows still torn after {MAX_RETRIES} re-reads"
-        )))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generations_never_reach_the_untagged_value() {
+        assert_eq!(next_generation(0), 1);
+        assert_eq!(next_generation(u32::MAX - 1), u32::MAX);
+        assert_eq!(next_generation(u32::MAX), 1);
     }
 }

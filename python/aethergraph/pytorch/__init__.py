@@ -6,9 +6,9 @@ Usage:
     >>> from aethergraph.pytorch import NeighborLoader
     >>>
     >>> graph = Graph.load("graph.bin")
-    >>> graph.load_features("features.bin")  # optional
-    >>>
-    >>> loader = NeighborLoader(graph, num_neighbors=[15, 10], batch_size=128)
+    >>> loader = NeighborLoader(
+    ...     graph, num_neighbors=[15, 10], batch_size=128, feature_path="features.bin"
+    ... )
     >>> for data in loader:
     ...     out = model(data.x, data.edge_index)
 """

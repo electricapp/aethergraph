@@ -8,53 +8,38 @@
 //! ownership to numpy without memcpy. The only per-element work is the
 //! u32→i64 widening required by PyTorch.
 
-use aethergraph_core::Graph;
-use aethergraph_core::graph::NodeId;
 use aethergraph_core::graph::hetero::{EdgeTypeId, HeteroGraph, NodeTypeId};
-use aethergraph_core::loader::HeteroNeighborLoader;
-use aethergraph_core::loader::hetero_sampler::{
-    HeteroNeighborSampler, HeteroSampledSubgraph, HeteroSamplingConfig,
+use aethergraph_core::{
+    EdgeList, HeteroFanout, HeteroNeighborLoader, HeteroNeighborSampler, HeteroSampledSubgraph,
+    HeteroSamplingConfig, PrefetchWork,
 };
-use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1};
+use numpy::{PyArray1, PyArray2, PyArrayMethods};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::error::sampling_error;
+use crate::compute;
+use crate::error::{NodeIds, sampling_error};
+use crate::prefetch::{build_error, loader_options};
+use crate::sampler::{config_error, fanout_to_py, parse_fanout};
 
 // ---------------------------------------------------------------------------
 // HeteroCsrGraph
 // ---------------------------------------------------------------------------
 
 /// (src_type, edge_type, dst_type, src_ids, dst_ids) — one COO edge bundle.
-type EdgeArrayTuple<'py> = (
-    String,
-    String,
-    String,
-    PyReadonlyArray1<'py, u32>,
-    PyReadonlyArray1<'py, u32>,
-);
+type EdgeArrays = (String, String, String, NodeIds, NodeIds);
 
 #[pyclass(name = "HeteroCsrGraph")]
 pub struct PyHeteroCsrGraph {
     pub(crate) inner: Arc<HeteroGraph>,
 }
 
-/// One edge type's parsed COO arrays, awaiting its CSR build.
-struct EdgeBundle {
-    src_type: String,
-    rel: String,
-    dst_type: String,
-    num_src: usize,
-    num_dst: usize,
-    src: Vec<NodeId>,
-    dst: Vec<NodeId>,
-}
-
 #[pymethods]
 impl PyHeteroCsrGraph {
-    /// Build from per-edge-type COO arrays.
+    /// Build from per-edge-type COO arrays, any integer dtype.
     ///
     /// Raises:
     ///     ValueError: Mismatched array lengths, an unknown node type, an
@@ -64,75 +49,33 @@ impl PyHeteroCsrGraph {
     fn from_edge_arrays(
         py: Python<'_>,
         node_types: &Bound<'_, PyDict>,
-        edge_types: Vec<EdgeArrayTuple<'_>>,
+        edge_types: Vec<EdgeArrays>,
     ) -> PyResult<Self> {
-        let mut nt_vec: Vec<(String, usize)> = Vec::with_capacity(node_types.len());
-        for (key, value) in node_types.iter() {
-            let name: String = key.extract()?;
-            let count: usize = value.extract()?;
-            nt_vec.push((name, count));
-        }
+        let node_types = node_types
+            .iter()
+            .map(|(name, count)| Ok((name.extract()?, count.extract()?)))
+            .collect::<PyResult<Vec<(String, usize)>>>()?;
+        let edge_types: Vec<_> = edge_types
+            .into_iter()
+            .map(|(src_type, rel, dst_type, src, dst)| {
+                (src_type, rel, dst_type, src.into_vec(), dst.into_vec())
+            })
+            .collect();
 
-        let nt_counts: HashMap<String, usize> = nt_vec.iter().cloned().collect();
-        let mut bundles: Vec<EdgeBundle> = Vec::with_capacity(edge_types.len());
-
-        for (src_type, rel, dst_type, src_arr, dst_arr) in edge_types {
-            let src_vec = crate::error::copy_array1(src_arr)?;
-            let dst_vec = crate::error::copy_array1(dst_arr)?;
-
-            if src_vec.len() != dst_vec.len() {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "src and dst arrays must have the same length for ({src_type}, {rel}, {dst_type})"
-                )));
-            }
-
-            let num_src = *nt_counts.get(&src_type).ok_or_else(|| {
-                pyo3::exceptions::PyValueError::new_err(format!(
-                    "unknown source type '{src_type}' in ({src_type}, {rel}, {dst_type})"
-                ))
-            })?;
-            let num_dst = *nt_counts.get(&dst_type).ok_or_else(|| {
-                pyo3::exceptions::PyValueError::new_err(format!(
-                    "unknown dest type '{dst_type}' in ({src_type}, {rel}, {dst_type})"
-                ))
-            })?;
-
-            // Endpoint ranges are checked by the bipartite builder below.
-            bundles.push(EdgeBundle {
-                src_type,
-                rel,
-                dst_type,
-                num_src,
-                num_dst,
-                src: src_vec,
-                dst: dst_vec,
-            });
-        }
-
-        // The builds touch only the owned arrays above; run them without
-        // the GIL.
-        let built = py.detach(|| {
-            bundles
-                .into_iter()
-                .map(|b| {
-                    let graph =
-                        Graph::from_bipartite_src_dst(b.num_src, b.num_dst, &b.src, &b.dst, None)
-                            .map_err(|e| {
-                            format!(
-                                "failed to build CSR for ({}, {}, {}): {e}",
-                                b.src_type, b.rel, b.dst_type
-                            )
-                        })?;
-                    Ok((b.src_type, b.rel, b.dst_type, graph))
+        // The build touches only the owned arrays; run it without the GIL.
+        let graph = compute(py, || {
+            let edge_types = edge_types
+                .iter()
+                .map(|(src_type, rel, dst_type, src, dst)| {
+                    let edges = EdgeList::new(src, dst, None, None)
+                        .map_err(|e| format!("edge type ({src_type}, {rel}, {dst_type}): {e}"))?;
+                    Ok((src_type.clone(), rel.clone(), dst_type.clone(), edges))
                 })
-                .collect::<Result<Vec<_>, String>>()
-                .and_then(|et_vec| {
-                    HeteroGraph::try_from_parts(nt_vec, et_vec).map_err(|e| e.to_string())
-                })
+                .collect::<Result<Vec<_>, String>>()?;
+            HeteroGraph::from_edge_lists(node_types, edge_types).map_err(|e| e.to_string())
         });
-
         Ok(Self {
-            inner: Arc::new(built.map_err(pyo3::exceptions::PyValueError::new_err)?),
+            inner: Arc::new(graph.map_err(PyValueError::new_err)?),
         })
     }
 
@@ -203,6 +146,7 @@ impl PyHeteroCsrGraph {
 #[pyclass(name = "HeteroSamplingConfig", from_py_object)]
 #[derive(Clone)]
 pub struct PyHeteroSamplingConfig {
+    /// Core fanouts, all covering the same hops.
     pub(crate) num_neighbors: HashMap<(String, String, String), Vec<usize>>,
     pub(crate) replace: bool,
     pub(crate) seed: Option<u64>,
@@ -214,8 +158,8 @@ impl PyHeteroSamplingConfig {
     /// # Arguments
     /// * `num_neighbors` — dict mapping `(src_type, rel, dst_type)` to a list of
     ///   neighbor counts (one per hop): how many `src_type` nodes with an edge
-    ///   into each expanded `dst_type` node to draw, as in PyG. Edge types left
-    ///   out draw nothing.
+    ///   into each expanded `dst_type` node to draw, as in PyG; -1 takes them
+    ///   all. Edge types left out draw nothing.
     /// * `replace` — sample with replacement (default `False`).
     /// * `seed` — optional RNG seed for reproducible sampling. `None` uses a
     ///   non-deterministic seed.
@@ -225,32 +169,27 @@ impl PyHeteroSamplingConfig {
     #[new]
     #[pyo3(signature = (num_neighbors, replace=false, seed=None, max_degree=None))]
     fn new(
-        num_neighbors: HashMap<(String, String, String), Vec<usize>>,
+        num_neighbors: HashMap<(String, String, String), Vec<i64>>,
         replace: bool,
         seed: Option<u64>,
         max_degree: Option<usize>,
     ) -> PyResult<Self> {
         if num_neighbors.is_empty() {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "num_neighbors must not be empty",
-            ));
+            return Err(PyValueError::new_err("num_neighbors must not be empty"));
         }
+        let num_neighbors = num_neighbors
+            .into_iter()
+            .map(|(edge_type, hops)| Ok((edge_type, parse_fanout(&hops)?)))
+            .collect::<PyResult<HashMap<_, _>>>()?;
         let mut hop_counts = num_neighbors.values().map(std::vec::Vec::len);
         let first_hops = hop_counts.next().unwrap_or(0);
-        if first_hops == 0 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "num_neighbors hop lists must be non-empty",
-            ));
-        }
         if hop_counts.any(|h| h != first_hops) {
-            return Err(pyo3::exceptions::PyValueError::new_err(
+            return Err(PyValueError::new_err(
                 "all edge types must have the same number of hops",
             ));
         }
         if matches!(max_degree, Some(0)) {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "max_degree must be > 0 if specified",
-            ));
+            return Err(PyValueError::new_err("max_degree must be > 0 if specified"));
         }
         Ok(Self {
             num_neighbors,
@@ -261,8 +200,11 @@ impl PyHeteroSamplingConfig {
     }
 
     #[getter]
-    fn get_num_neighbors(&self) -> HashMap<(String, String, String), Vec<usize>> {
-        self.num_neighbors.clone()
+    fn get_num_neighbors(&self) -> HashMap<(String, String, String), Vec<i64>> {
+        self.num_neighbors
+            .iter()
+            .map(|(edge_type, hops)| (edge_type.clone(), fanout_to_py(hops)))
+            .collect()
     }
 
     #[getter]
@@ -319,11 +261,9 @@ impl PyHeteroSamplingConfig {
         }
 
         Ok(HeteroSamplingConfig {
-            fanout,
+            fanout: HeteroFanout::new(&fanout).map_err(|e| sampling_error(e.to_string()))?,
             replace: self.replace,
             seed: self.seed,
-            max_degree: self.max_degree,
-            num_hops,
         })
     }
 }
@@ -374,10 +314,7 @@ impl PyHeteroSampledSubgraph {
     /// PyTorch indexing requires `int64`, so we widen from the u32 storage
     /// in the core sampler. The widening is a single LLVM-vectorized pass.
     fn nodes<'py>(&self, py: Python<'py>, node_type: &str) -> PyResult<Bound<'py, PyArray1<i64>>> {
-        let nt_id = self.graph.node_type_id(node_type).ok_or_else(|| {
-            pyo3::exceptions::PyKeyError::new_err(format!("unknown node type '{node_type}'"))
-        })?;
-        let nodes = &self.inner.nodes[nt_id as usize];
+        let nodes = &self.inner.nodes[self.node_type(node_type)?];
         let arr: Vec<i64> = nodes.iter().map(|&n| i64::from(n)).collect();
         Ok(PyArray1::from_vec(py, arr))
     }
@@ -390,10 +327,8 @@ impl PyHeteroSampledSubgraph {
         py: Python<'py>,
         node_type: &str,
     ) -> PyResult<Bound<'py, PyArray1<u32>>> {
-        let nt_id = self.graph.node_type_id(node_type).ok_or_else(|| {
-            pyo3::exceptions::PyKeyError::new_err(format!("unknown node type '{node_type}'"))
-        })?;
-        Ok(PyArray1::from_slice(py, &self.inner.nodes[nt_id as usize]))
+        let nt = self.node_type(node_type)?;
+        Ok(PyArray1::from_slice(py, &self.inner.nodes[nt]))
     }
 
     /// Returns local edge index as (2, E) i64 numpy array: row 0 indexes
@@ -408,13 +343,7 @@ impl PyHeteroSampledSubgraph {
         rel: &str,
         dst: &str,
     ) -> PyResult<Bound<'py, PyArray2<i64>>> {
-        let et_id = self.graph.edge_type_id(src, rel, dst).ok_or_else(|| {
-            pyo3::exceptions::PyKeyError::new_err(format!(
-                "unknown edge type ('{src}', '{rel}', '{dst}')"
-            ))
-        })?;
-
-        let et = et_id as usize;
+        let et = self.edge_type(src, rel, dst)?;
         let src_local = &self.inner.edge_src_local[et];
         let dst_local = &self.inner.edge_dst_local[et];
 
@@ -428,6 +357,36 @@ impl PyHeteroSampledSubgraph {
             .map_err(|e| sampling_error(format!("reshape failed: {e}")))
     }
 
+    /// Position of each sampled edge among the edge type's edges grouped by
+    /// destination, parallel to `edge_index_local` — dtype `int64`. For a
+    /// graph built from `(src, dst)` arrays, entry `p` is input edge
+    /// `np.argsort(dst, kind="stable")[p]`.
+    fn edge_ids<'py>(
+        &self,
+        py: Python<'py>,
+        src: &str,
+        rel: &str,
+        dst: &str,
+    ) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        let ids = &self.inner.edge_ids[self.edge_type(src, rel, dst)?];
+        Ok(PyArray1::from_vec(
+            py,
+            ids.iter().map(|&e| e as i64).collect(),
+        ))
+    }
+
+    /// Nodes of this type each stage added, in PyG's `num_sampled_nodes`
+    /// layout: `[seed nodes, hop 1, ..., hop k]`.
+    fn num_sampled_nodes_per_hop(&self, node_type: &str) -> PyResult<Vec<usize>> {
+        Ok(self.inner.num_sampled_nodes[self.node_type(node_type)?].clone())
+    }
+
+    /// Edges of this type each hop sampled, one entry per hop (PyG's
+    /// `num_sampled_edges`).
+    fn num_sampled_edges_per_hop(&self, src: &str, rel: &str, dst: &str) -> PyResult<Vec<usize>> {
+        Ok(self.inner.num_sampled_edges[self.edge_type(src, rel, dst)?].clone())
+    }
+
     /// Name of the node type the sample was rooted at.
     #[getter]
     fn seed_type(&self) -> &str {
@@ -437,7 +396,7 @@ impl PyHeteroSampledSubgraph {
     /// Seed node IDs as a numpy `int64` array (PyTorch index dtype).
     #[getter]
     fn seeds<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
-        let arr: Vec<i64> = self.inner.seeds.iter().map(|&s| i64::from(s)).collect();
+        let arr: Vec<i64> = self.inner.seeds().map(i64::from).collect();
         PyArray1::from_vec(py, arr)
     }
 
@@ -467,114 +426,55 @@ impl PyHeteroSampledSubgraph {
     }
 }
 
+impl PyHeteroSampledSubgraph {
+    fn node_type(&self, name: &str) -> PyResult<usize> {
+        self.graph
+            .node_type_id(name)
+            .map(usize::from)
+            .ok_or_else(|| {
+                pyo3::exceptions::PyKeyError::new_err(format!("unknown node type '{name}'"))
+            })
+    }
+
+    fn edge_type(&self, src: &str, rel: &str, dst: &str) -> PyResult<usize> {
+        self.graph
+            .edge_type_id(src, rel, dst)
+            .map(usize::from)
+            .ok_or_else(|| {
+                pyo3::exceptions::PyKeyError::new_err(format!(
+                    "unknown edge type ('{src}', '{rel}', '{dst}')"
+                ))
+            })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // HeteroNeighborSampler
 // ---------------------------------------------------------------------------
 
-/// Self-owning sampler bundle.
-///
-/// `sampler` borrows from the `HeteroGraph` reached through `arc`. The borrow
-/// is erased to `'static` so the struct can be stored in a `#[pyclass]`. The
-/// Arc is kept alongside so the `HeteroGraph` cannot be deallocated while the
-/// sampler is alive.
-///
-/// # Why this is sound
-/// 1. `Arc::as_ptr(&arc)` returns a stable pointer to the heap allocation
-///    that lasts as long as any Arc clone exists. The Arc inside this struct
-///    is one such clone.
-/// 2. Field declaration order is `sampler` then `arc`. Rust drops fields in
-///    declaration order, so `sampler` (which holds the borrow) drops before
-///    `arc` (which holds the allocation). The borrow can never observe a
-///    freed `HeteroGraph`.
-/// 3. The Arc is **private**: no method exposes it or clones it out, so
-///    external code cannot create an additional Arc that would extend the
-///    lifetime of the allocation past `self`'s drop in a way the type system
-///    cannot see.
-/// 4. The sampler is never moved out of this struct after construction —
-///    `sample()` takes `&mut self.sampler` only.
-///
-/// The two `Arc<HeteroGraph>` clones (this one and the one in
-/// [`PyHeteroNeighborSampler::graph`]) are independent: dropping the latter
-/// does not invalidate the former.
-struct OwnedSampler {
-    sampler: HeteroNeighborSampler<'static>,
-    // SAFETY-LOAD-BEARING: must drop AFTER `sampler`. Marker leading underscore
-    // signals "don't reorder me" to readers.
-    _arc: Arc<HeteroGraph>,
-}
-
-// Compile-time field-order guard. Rust drops `#[repr(Rust)]` struct fields in
-// declaration order, so the byte offset of the field that must drop first
-// (`sampler`) MUST be strictly less than the offset of the field that holds
-// its backing storage (`_arc`). If someone reorders these fields, this const
-// fires at compile time.
-const _: () = {
-    let s = std::mem::offset_of!(OwnedSampler, sampler);
-    let a = std::mem::offset_of!(OwnedSampler, _arc);
-    assert!(
-        s < a,
-        "OwnedSampler field order violates the drop-before-arc invariant — \
-         see the SAFETY comment on the struct"
-    );
-};
-
-impl OwnedSampler {
-    fn new(arc: Arc<HeteroGraph>, config: HeteroSamplingConfig) -> Self {
-        // SAFETY: `Arc::as_ptr(&arc)` returns a pointer to the `HeteroGraph`
-        // inside the Arc's allocation. The Arc clone we move into `_arc`
-        // keeps that allocation alive for the lifetime of `Self`. The
-        // sampler is dropped before `_arc` (struct field declaration order),
-        // so the erased `'static` borrow never observes a deallocated graph.
-        let graph_ref: &'static HeteroGraph = unsafe { &*Arc::as_ptr(&arc) };
-        let sampler = HeteroNeighborSampler::new(graph_ref, config);
-        Self { sampler, _arc: arc }
-    }
-
-    fn sampler_mut(&mut self) -> &mut HeteroNeighborSampler<'static> {
-        &mut self.sampler
-    }
-}
-
-#[cfg(test)]
-mod owned_sampler_drop_order {
-    use super::*;
-
-    /// Mirror of the `const _` assertion higher up, run as a normal unit
-    /// test so the failure shows up in the standard `cargo test` output
-    /// (not just in `cargo build`). Catches drop-order drift even if the
-    /// `const _` is accidentally deleted.
-    #[test]
-    fn sampler_offset_is_less_than_arc_offset() {
-        let sampler = std::mem::offset_of!(OwnedSampler, sampler);
-        let arc = std::mem::offset_of!(OwnedSampler, _arc);
-        assert!(
-            sampler < arc,
-            "OwnedSampler field order: sampler offset {sampler}, _arc offset {arc} \
-             — sampler must drop before _arc"
-        );
-    }
-}
-
 #[pyclass(name = "HeteroNeighborSampler")]
 pub struct PyHeteroNeighborSampler {
-    /// Owns its own Arc clone (private, never aliased outwards).
-    inner: OwnedSampler,
-    /// Separate Arc clone for Python-facing methods (type ID lookups etc.).
-    /// Independent from `inner._arc` — both refer to the same allocation,
-    /// so the graph is alive as long as either is.
+    inner: HeteroNeighborSampler<Arc<HeteroGraph>>,
+    /// For the subgraphs handed out, which outlive the sampler.
     graph: Arc<HeteroGraph>,
 }
 
 #[pymethods]
 impl PyHeteroNeighborSampler {
+    /// Building the first sampler on a graph transposes its relations, with
+    /// the GIL released.
     #[new]
-    fn new(graph: &PyHeteroCsrGraph, config: PyHeteroSamplingConfig) -> PyResult<Self> {
-        let graph_arc = graph.inner_arc();
-        let core_config = config.to_core_config(&graph_arc)?;
-        Ok(Self {
-            inner: OwnedSampler::new(Arc::clone(&graph_arc), core_config),
-            graph: graph_arc,
-        })
+    fn new(
+        py: Python<'_>,
+        graph: &PyHeteroCsrGraph,
+        config: PyHeteroSamplingConfig,
+    ) -> PyResult<Self> {
+        let graph = graph.inner_arc();
+        let config = config.to_core_config(&graph)?;
+        let handle = Arc::clone(&graph);
+        let inner =
+            compute(py, || HeteroNeighborSampler::new(handle, config)).map_err(config_error)?;
+        Ok(Self { inner, graph })
     }
 
     fn sample(
@@ -591,10 +491,8 @@ impl PyHeteroNeighborSampler {
         let seeds = crate::error::extract_seed_batch(seeds, self.graph.num_nodes(seed_type_id))?;
 
         // Run the core sampler with the GIL released. The closure touches no
-        // Python state — it walks the owned `HeteroGraph` (kept alive by the
-        // sampler's Arc) and the owned `seeds`, returning an owned
-        // `HeteroSampledSubgraph`.
-        let sampler = self.inner.sampler_mut();
+        // Python state.
+        let sampler = &mut self.inner;
         let sub = py
             .detach(move || sampler.sample(seed_type_id, &seeds))
             .map_err(|e| sampling_error(e.to_string()))?;
@@ -619,14 +517,14 @@ impl PyHeteroNeighborSampler {
 
 /// Prefetching heterogeneous neighbor loader for pipelined GNN training.
 ///
-/// Spawns `sampler_threads` Rust worker threads over an MPMC work queue —
-/// the same pipeline as the homogeneous `NeighborLoader`. With a config
-/// seed, results come back in submission order; without one, in completion
-/// order across the pool. The seed node type is fixed at construction;
-/// every submitted batch is rooted at it.
+/// Spawns `sampler_threads` Rust worker threads over one work queue — the
+/// same pipeline as the homogeneous `NeighborLoader`. Results come back in
+/// submission order. The seed node type is fixed at construction; every
+/// submitted batch is rooted at it.
 ///
 /// Every method is safe to call from any thread at any time: `shutdown()`
-/// from one thread wakes others blocked in `submit()` or `next()`.
+/// from one thread wakes others blocked in `submit()` or `next()`. Blocked
+/// calls respond to Ctrl-C.
 ///
 /// Args:
 ///     graph: HeteroCsrGraph to sample from
@@ -665,6 +563,7 @@ impl PyHeteroNeighborLoader {
     #[new]
     #[pyo3(signature = (graph, config, seed_type, prefetch_depth=2, sampler_threads=1))]
     fn new(
+        py: Python<'_>,
         graph: &PyHeteroCsrGraph,
         config: PyHeteroSamplingConfig,
         seed_type: &str,
@@ -677,17 +576,17 @@ impl PyHeteroNeighborLoader {
             .ok_or_else(|| sampling_error(format!("unknown seed type '{seed_type}'")))?;
         let core_config = config.to_core_config(&graph_arc)?;
 
-        let inner = HeteroNeighborLoader::new(
-            Arc::clone(&graph_arc),
-            core_config,
-            seed_type_id,
-            prefetch_depth,
-            sampler_threads,
-        )
+        let options = loader_options(prefetch_depth, sampler_threads)?;
+        let handle = Arc::clone(&graph_arc);
+        let inner = compute(py, || {
+            HeteroNeighborLoader::hetero(handle, core_config, seed_type_id, options)
+        })
         .map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "Failed to create HeteroNeighborLoader: {e}"
-            ))
+            build_error(e, |e| {
+                pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "Failed to create HeteroNeighborLoader: {e}"
+                ))
+            })
         })?;
 
         Ok(Self {
@@ -704,7 +603,7 @@ impl PyHeteroNeighborLoader {
     /// Blocks (with the GIL released) when the pipeline is full, until the
     /// consumer drains a result — so interleave `submit()` with `next()`, or
     /// submit from a separate thread. A `shutdown()` from another thread
-    /// unblocks it.
+    /// unblocks it, as does Ctrl-C.
     ///
     /// Args:
     ///     batch_idx: Caller-chosen index for this batch.
@@ -715,25 +614,18 @@ impl PyHeteroNeighborLoader {
     ///     SamplingError: A seed is out of range, or the loader was shut
     ///         down or a worker failed.
     fn submit(&self, py: Python<'_>, batch_idx: usize, seeds: &Bound<'_, PyAny>) -> PyResult<()> {
-        let seeds = crate::error::extract_seed_batch(seeds, self.inner.seed_nodes())?;
-
-        // The bounded work channel blocks when the pipeline is full; release
-        // the GIL so the consumer thread can drain. No Python object is
-        // touched inside.
-        py.detach(|| self.inner.submit(batch_idx, seeds))
-            .map_err(|e| sampling_error(format!("Submit failed: {e}")))
+        let seeds = crate::error::extract_seed_batch(seeds, self.inner.num_nodes())?;
+        crate::prefetch::submit(py, &self.inner, PrefetchWork { batch_idx, seeds })
     }
 
-    /// Get the next sampled subgraph (blocking).
+    /// Get the next sampled subgraph, waiting for it as long as the workers
+    /// live.
     ///
     /// Returns:
     ///     HeteroSampledSubgraph: The next prefetched subgraph
-    ///     None: Only after `shutdown()` — the pipeline was drained and no
-    ///         more batches will arrive
+    ///     None: Only after `shutdown()`
     ///
     /// Raises:
-    ///     TimeoutError: No result arrived within the wait window; the
-    ///         workers may just be slow, so the call may be retried.
     ///     RuntimeError: A sampler worker failed.
     fn next(&self, py: Python<'_>) -> PyResult<Option<PyHeteroSampledSubgraph>> {
         Ok(self.next_batch(py)?.map(|(_, subgraph)| subgraph))
@@ -747,16 +639,10 @@ impl PyHeteroNeighborLoader {
     ///     None: Only after `shutdown()`
     ///
     /// Raises:
-    ///     TimeoutError: No result arrived within the wait window; the call
-    ///         may be retried.
     ///     RuntimeError: A sampler worker failed.
     fn next_batch(&self, py: Python<'_>) -> PyResult<Option<(usize, PyHeteroSampledSubgraph)>> {
-        // The blocking recv can stall while the workers sample; release the
-        // GIL so other Python threads run. No Python object is touched inside.
-        Ok(py
-            .detach(|| self.inner.next_batch())
-            .map_err(crate::prefetch::prefetch_error_to_py)?
-            .map(|r| (r.batch_idx, self.wrap(r.subgraph))))
+        Ok(crate::prefetch::next(py, &self.inner)?
+            .map(|batch| (batch.batch_idx, self.wrap(batch.subgraph))))
     }
 
     /// Get current prefetch statistics.

@@ -36,64 +36,71 @@ const MPOL_MF_MOVE: libc::c_uint = 1 << 1;
 /// Number of NUMA nodes with memory, cached after the first call.
 /// Returns 1 when the topology cannot be read (including non-Linux).
 pub fn num_nodes() -> usize {
-    #[cfg(target_os = "linux")]
-    {
-        static NODES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *NODES.get_or_init(|| nodes_online().len().max(1))
-    }
-    #[cfg(not(target_os = "linux"))]
-    1
+    static NODES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *NODES.get_or_init(|| node_ids("has_memory").len().max(1))
 }
 
 /// IDs of online NUMA nodes, `[0]` when the topology cannot be read.
 pub fn nodes_online() -> Vec<u32> {
-    #[cfg(target_os = "linux")]
-    {
-        let listed = std::fs::read_to_string("/sys/devices/system/node/online")
-            .ok()
-            .map(|s| parse_id_list(s.trim()))
-            .unwrap_or_default();
-        if listed.is_empty() { vec![0] } else { listed }
-    }
-    #[cfg(not(target_os = "linux"))]
-    vec![0]
+    or_node_zero(node_ids("online"))
+}
+
+/// IDs of nodes with both CPUs and memory, `[0]` when the topology cannot
+/// be read: where data the host reads belongs.
+///
+/// A node with memory but no CPUs is a device's — GPU memory on a coherent
+/// link, a CXL expander — and takes only data placed there on purpose.
+pub fn placement_nodes() -> Vec<u32> {
+    or_node_zero(intersect(node_ids("has_cpu"), &node_ids("has_memory")))
+}
+
+fn or_node_zero(nodes: Vec<u32>) -> Vec<u32> {
+    if nodes.is_empty() { vec![0] } else { nodes }
+}
+
+fn intersect(mut ids: Vec<u32>, other: &[u32]) -> Vec<u32> {
+    ids.retain(|id| other.contains(id));
+    ids
+}
+
+/// The ID list in `/sys/devices/system/node/<file>`, empty when it cannot
+/// be read (including non-Linux).
+fn node_ids(file: &str) -> Vec<u32> {
+    std::fs::read_to_string(format!("/sys/devices/system/node/{file}"))
+        .map(|list| parse_id_list(&list))
+        .unwrap_or_default()
 }
 
 /// NUMA node owning `cpu`, if the topology exposes it.
 pub fn node_of_cpu(cpu: usize) -> Option<u32> {
-    #[cfg(target_os = "linux")]
-    {
-        for node in nodes_online() {
-            let path = format!("/sys/devices/system/node/node{node}/cpulist");
-            let Ok(list) = std::fs::read_to_string(path) else {
-                continue;
-            };
-            if parse_id_list(list.trim()).contains(&(cpu as u32)) {
-                return Some(node);
-            }
-        }
-        None
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = cpu;
-        None
-    }
+    nodes_online()
+        .into_iter()
+        .find(|&node| cores_on_node(node).contains(&cpu))
 }
 
 /// CPU IDs on `node`, empty when the topology cannot be read.
 pub fn cores_on_node(node: u32) -> Vec<usize> {
+    node_ids(&format!("node{node}/cpulist"))
+        .into_iter()
+        .map(|cpu| cpu as usize)
+        .collect()
+}
+
+/// CPU IDs on `node` that this thread's affinity mask allows.
+pub fn allowed_cores_on_node(node: u32) -> Vec<usize> {
     #[cfg(target_os = "linux")]
     {
-        let path = format!("/sys/devices/system/node/node{node}/cpulist");
-        std::fs::read_to_string(path)
-            .map(|s| {
-                parse_id_list(s.trim())
-                    .into_iter()
-                    .map(|c| c as usize)
-                    .collect()
-            })
-            .unwrap_or_default()
+        // SAFETY: an all-zero cpu_set_t is the documented empty mask.
+        let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: pid 0 is the calling thread; `allowed` is a valid
+        // out-pointer of exactly the size passed. On failure it stays empty.
+        unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut allowed) };
+        let mut cores = cores_on_node(node);
+        cores.retain(|&cpu| {
+            // SAFETY: `allowed` is a live cpu_set_t and `cpu` is in range.
+            cpu < libc::CPU_SETSIZE as usize && unsafe { libc::CPU_ISSET(cpu, &allowed) }
+        });
+        cores
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -106,7 +113,6 @@ pub fn cores_on_node(node: u32) -> Vec<usize> {
 ///
 /// Malformed segments are skipped rather than failing the whole list —
 /// a partially readable topology beats none.
-#[cfg(any(target_os = "linux", test))]
 fn parse_id_list(s: &str) -> Vec<u32> {
     let mut out = Vec::new();
     for part in s.split(',') {
@@ -132,11 +138,11 @@ fn parse_id_list(s: &str) -> Vec<u32> {
     out
 }
 
-/// Bind `len` bytes at `ptr` to `node`, migrating already-faulted pages.
+/// Bind `len` bytes at `ptr` to `node` and nowhere else, migrating
+/// already-faulted pages.
 ///
-/// Ring allocations pre-fault before hooks run, so `MPOL_MF_MOVE` is what
-/// makes the call meaningful — without it the policy would only govern
-/// pages faulted later.
+/// Success means the policy is in place. The kernel moves what it can and
+/// does not report pages it left behind; [`region_node`] tells.
 pub fn bind_region(ptr: *mut u8, len: usize, node: u32) -> Result<(), HookError> {
     #[cfg(target_os = "linux")]
     {
@@ -149,8 +155,22 @@ pub fn bind_region(ptr: *mut u8, len: usize, node: u32) -> Result<(), HookError>
     }
 }
 
+/// Place `len` bytes at `ptr` on `node`, or on others once it is full,
+/// migrating already-faulted pages as [`bind_region`] does.
+pub fn prefer_region(ptr: *mut u8, len: usize, node: u32) -> Result<(), HookError> {
+    #[cfg(target_os = "linux")]
+    {
+        mbind_region(ptr, len, MPOL_PREFERRED, &[node])
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (ptr, len, node);
+        Err(HookError::new("NUMA policy not supported on this platform"))
+    }
+}
+
 /// Interleave `len` bytes at `ptr` page-round-robin across `nodes`,
-/// migrating already-faulted pages.
+/// migrating already-faulted pages as [`bind_region`] does.
 pub fn interleave_region(ptr: *mut u8, len: usize, nodes: &[u32]) -> Result<(), HookError> {
     #[cfg(target_os = "linux")]
     {
@@ -170,18 +190,7 @@ pub fn interleave_region(ptr: *mut u8, len: usize, nodes: &[u32]) -> Result<(), 
 pub fn prefer_current_thread(node: u32) -> Result<(), HookError> {
     #[cfg(target_os = "linux")]
     {
-        let mask = nodemask(&[node]);
-        // SAFETY: the mask array outlives the call; set_mempolicy reads
-        // `maxnode` bits from it and touches nothing else.
-        let ret = unsafe {
-            libc::syscall(
-                libc::SYS_set_mempolicy,
-                MPOL_PREFERRED,
-                mask.as_ptr(),
-                (NODE_MASK_WORDS * 64) as libc::c_ulong,
-            )
-        };
-        syscall_result(ret, "set_mempolicy")
+        set_thread_policy(MPOL_PREFERRED, &nodemask(&[node]))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -190,41 +199,114 @@ pub fn prefer_current_thread(node: u32) -> Result<(), HookError> {
     }
 }
 
-/// Confine this thread to `node`'s cores and prefer `node` for its pages.
+/// Restores the memory policy its thread had before
+/// [`interleave_current_thread`]. Stays on that thread: it is not `Send`.
+#[must_use = "dropping the guard ends the interleaving"]
+pub struct ThreadPolicyGuard {
+    #[cfg(target_os = "linux")]
+    mode: libc::c_int,
+    #[cfg(target_os = "linux")]
+    mask: [libc::c_ulong; NODE_MASK_WORDS],
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+/// Interleave this thread's future page faults across [`placement_nodes`]
+/// until the guard drops. `None` leaves the policy alone: there is one such
+/// node, or the kernel refused.
+pub fn interleave_current_thread() -> Option<ThreadPolicyGuard> {
+    #[cfg(target_os = "linux")]
+    {
+        let nodes = placement_nodes();
+        if nodes.len() < 2 {
+            return None;
+        }
+        let mut saved = ThreadPolicyGuard {
+            mode: 0,
+            mask: [0; NODE_MASK_WORDS],
+            _not_send: std::marker::PhantomData,
+        };
+        // SAFETY: both out-pointers are valid for the sizes passed; a null
+        // address with flags 0 asks for the calling thread's policy.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_get_mempolicy,
+                &raw mut saved.mode,
+                saved.mask.as_mut_ptr(),
+                (NODE_MASK_WORDS * 64) as libc::c_ulong,
+                std::ptr::null_mut::<libc::c_void>(),
+                0 as libc::c_ulong,
+            )
+        };
+        let applied = syscall_result(ret, "get_mempolicy")
+            .and_then(|()| set_thread_policy(MPOL_INTERLEAVE, &nodemask(&nodes)));
+        if applied.is_err() {
+            // Nothing changed, so there is nothing to restore.
+            std::mem::forget(saved);
+            return None;
+        }
+        Some(saved)
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ThreadPolicyGuard {
+    fn drop(&mut self) {
+        let _ = set_thread_policy(self.mode, &self.mask);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_thread_policy(
+    mode: libc::c_int,
+    mask: &[libc::c_ulong; NODE_MASK_WORDS],
+) -> Result<(), HookError> {
+    // SAFETY: the mask array outlives the call; set_mempolicy reads
+    // `maxnode` bits from it and touches nothing else.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_set_mempolicy,
+            mode,
+            mask.as_ptr(),
+            (NODE_MASK_WORDS * 64) as libc::c_ulong,
+        )
+    };
+    syscall_result(ret, "set_mempolicy")
+}
+
+/// Confine this thread to the CPUs of `node` it was already allowed, and
+/// prefer `node` for its pages.
 ///
 /// Memory policy alone only decides where a thread's pages land; without
 /// pinning, the scheduler is free to migrate the thread to another socket
-/// and every access it makes turns into a remote one. The two calls belong
-/// together: affinity keeps the thread on the node, `MPOL_PREFERRED` keeps
-/// its allocations there.
+/// and every access it makes turns into a remote one.
 ///
-/// Fail-soft like the rest of this module. A node with no listed cores, or
-/// a restricted affinity mask (cpuset, taskset), leaves the thread
-/// scheduled wherever it already was.
+/// Only ever narrows the affinity mask, so a `taskset` or launcher binding
+/// holds; a node with no allowed CPU is an error and changes nothing. `Ok`
+/// means pinned: a refused memory preference is not an error, because first
+/// touch from a pinned thread is node-local anyway.
 pub fn pin_current_thread(node: u32) -> Result<(), HookError> {
     #[cfg(target_os = "linux")]
     {
-        let cores = cores_on_node(node);
+        let cores = allowed_cores_on_node(node);
         if cores.is_empty() {
-            return Err(HookError::new("node has no online cores"));
+            return Err(HookError::new("no CPU of the node is allowed"));
         }
-        // SAFETY: an all-zero cpu_set_t is the documented empty mask; the
-        // CPU_SET calls below only set bits within it.
+        // SAFETY: an all-zero cpu_set_t is the documented empty mask.
         let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-        for cpu in &cores {
-            if *cpu < libc::CPU_SETSIZE as usize {
-                // SAFETY: `set` is a live cpu_set_t and `cpu` is in range.
-                unsafe { libc::CPU_SET(*cpu, &mut set) };
-            }
+        for cpu in cores {
+            // SAFETY: `set` is a live cpu_set_t; allowed cores are below
+            // CPU_SETSIZE.
+            unsafe { libc::CPU_SET(cpu, &mut set) };
         }
         // SAFETY: pid 0 is the calling thread; `set` outlives the call and
         // the kernel reads exactly `size_of::<cpu_set_t>()` bytes from it.
         let ret =
             unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) };
-        if ret != 0 {
-            return Err(HookError::new("sched_setaffinity failed"));
-        }
-        prefer_current_thread(node)
+        syscall_result(ret.into(), "sched_setaffinity")?;
+        let _ = prefer_current_thread(node);
+        Ok(())
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -330,9 +412,19 @@ mod tests {
     }
 
     #[test]
+    fn device_memory_nodes_take_no_host_data() {
+        // Two CPU sockets; GPU memory on node 2; node 3 has CPUs only.
+        let has_cpu = parse_id_list("0-1,3\n");
+        let has_memory = parse_id_list("0-2\n");
+        assert_eq!(intersect(has_cpu, &has_memory), [0, 1]);
+        assert_eq!(or_node_zero(Vec::new()), [0]);
+    }
+
+    #[test]
     fn topology_queries_never_panic() {
         assert!(num_nodes() >= 1);
         assert!(!nodes_online().is_empty());
+        assert!(!placement_nodes().is_empty());
         let _ = node_of_cpu(0);
         let _ = cores_on_node(0);
     }
@@ -373,6 +465,63 @@ mod tests {
             }
             Err(e) => println!("pin unavailable here ({e}); skipping"),
         }
+    }
+
+    /// A launcher that bound the thread to one CPU keeps that binding.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pin_current_thread_never_widens_the_affinity_mask() {
+        let Some(&cpu) = allowed_cores_on_node(0).first() else {
+            println!("no allowed cpu on node 0; skipping");
+            return;
+        };
+        // Its own thread, so the narrowed mask ends with the test.
+        std::thread::spawn(move || {
+            // SAFETY: an all-zero cpu_set_t is the documented empty mask.
+            let mut one: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `one` is live and an allowed cpu is below CPU_SETSIZE.
+            unsafe { libc::CPU_SET(cpu, &mut one) };
+            // SAFETY: pid 0 is this thread; `one` outlives the call.
+            let ret =
+                unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &one) };
+            assert_eq!(ret, 0);
+            pin_current_thread(0).unwrap();
+            assert_eq!(allowed_cores_on_node(0), [cpu]);
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The guard ends the interleaving on this thread, whichever way the
+    /// scope is left.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn thread_policy_guard_restores_the_previous_policy() {
+        let mode = || {
+            let mut mode: libc::c_int = -1;
+            // SAFETY: `mode` is a valid out-pointer; the null mask and
+            // address ask only for this thread's policy mode.
+            let ret = unsafe {
+                libc::syscall(
+                    libc::SYS_get_mempolicy,
+                    &raw mut mode,
+                    std::ptr::null_mut::<libc::c_ulong>(),
+                    0 as libc::c_ulong,
+                    std::ptr::null_mut::<libc::c_void>(),
+                    0 as libc::c_ulong,
+                )
+            };
+            (ret == 0).then_some(mode)
+        };
+        let before = mode();
+        match interleave_current_thread() {
+            Some(guard) => {
+                assert_eq!(mode(), Some(MPOL_INTERLEAVE));
+                drop(guard);
+            }
+            None => println!("one placement node, or policy refused"),
+        }
+        assert_eq!(mode(), before);
     }
 
     #[cfg(target_os = "linux")]

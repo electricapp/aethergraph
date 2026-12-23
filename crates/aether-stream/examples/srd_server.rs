@@ -73,7 +73,6 @@ fn main() {
     }
     .expect("reg_mr");
     let qp = SrdQp::create(&ctx, &DEFAULT_SRD_QP_CAP).expect("qp create");
-    qp.bring_up().expect("bring_up");
     let ep = qp.endpoint(&ctx);
     eprintln!(
         "srd_server: qpn={} qkey=0x{:x} gid={:02x?}",

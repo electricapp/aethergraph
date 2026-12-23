@@ -32,9 +32,18 @@
 #[derive(Clone, Copy, Debug)]
 pub struct F16Decoder {
     #[cfg(target_arch = "x86_64")]
-    avx512f: bool,
-    #[cfg(target_arch = "x86_64")]
-    f16c: bool,
+    tier: X86Tier,
+}
+
+/// The widest f16 convert the CPU has.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug)]
+enum X86Tier {
+    /// AVX-512F, with F16C for the tail.
+    Avx512,
+    /// F16C and AVX.
+    F16c,
+    Scalar,
 }
 
 impl F16Decoder {
@@ -43,10 +52,14 @@ impl F16Decoder {
     pub fn resolve() -> Self {
         Self {
             #[cfg(target_arch = "x86_64")]
-            avx512f: std::arch::is_x86_feature_detected!("avx512f"),
-            #[cfg(target_arch = "x86_64")]
-            f16c: std::arch::is_x86_feature_detected!("f16c")
-                && std::arch::is_x86_feature_detected!("avx"),
+            tier: {
+                use std::arch::is_x86_feature_detected as has;
+                match (has!("avx512f"), has!("f16c") && has!("avx")) {
+                    (true, true) => X86Tier::Avx512,
+                    (false, true) => X86Tier::F16c,
+                    (_, false) => X86Tier::Scalar,
+                }
+            },
         }
     }
 
@@ -64,20 +77,14 @@ impl F16Decoder {
         );
 
         #[cfg(target_arch = "x86_64")]
-        {
-            if self.avx512f {
-                // SAFETY: `resolve` verified avx512f is present, and that
-                // answer cannot change for the life of the process; slice
-                // lengths were asserted at entry.
-                unsafe { f16_le_to_f32_avx512(src, dst) };
-            } else if self.f16c {
-                // SAFETY: `resolve` verified f16c and avx are present, and
-                // that answer cannot change for the life of the process;
-                // slice lengths were asserted at entry.
-                unsafe { f16_le_to_f32_f16c(src, dst) };
-            } else {
-                f16_le_to_f32_scalar(src, dst);
-            }
+        match self.tier {
+            // SAFETY: `resolve` names this tier only when the CPU has its
+            // features, which cannot change for the life of the process;
+            // slice lengths were asserted at entry.
+            X86Tier::Avx512 => unsafe { f16_le_to_f32_avx512(src, dst) },
+            // SAFETY: as above.
+            X86Tier::F16c => unsafe { f16_le_to_f32_f16c(src, dst) },
+            X86Tier::Scalar => f16_le_to_f32_scalar(src, dst),
         }
 
         #[cfg(target_arch = "aarch64")]
@@ -95,8 +102,8 @@ impl F16Decoder {
 
 #[inline]
 fn f16_le_to_f32_scalar(src: &[u8], dst: &mut [f32]) {
-    for (out, chunk) in dst.iter_mut().zip(src.chunks_exact(2)) {
-        *out = half::f16::from_le_bytes([chunk[0], chunk[1]]).to_f32();
+    for (out, &bytes) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+        *out = half::f16::from_le_bytes(bytes).to_f32();
     }
 }
 
@@ -131,10 +138,10 @@ unsafe fn f16_le_to_f32_f16c(src: &[u8], dst: &mut [f32]) {
 }
 
 /// # Safety
-/// Caller must verify the `avx512f` target feature is available and that
-/// `src.len() == 2 * dst.len()`.
+/// Caller must verify the `avx512f`, `f16c` and `avx` target features are
+/// available and that `src.len() == 2 * dst.len()`.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,f16c,avx")]
 unsafe fn f16_le_to_f32_avx512(src: &[u8], dst: &mut [f32]) {
     use core::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm512_cvtph_ps, _mm512_storeu_ps};
 
@@ -157,8 +164,10 @@ unsafe fn f16_le_to_f32_avx512(src: &[u8], dst: &mut [f32]) {
         unsafe { _mm512_storeu_ps(dst_p, f) };
         i += 16;
     }
-    // Tail (< 16 elements) via the scalar path.
-    f16_le_to_f32_scalar(&src[i * 2..], &mut dst[i..]);
+    // Up to 15 elements remain, and rows narrower than 16 are all tail.
+    // SAFETY: this fn's features include f16c and avx; both slices are cut
+    // at element `i`, so the lengths still match.
+    unsafe { f16_le_to_f32_f16c(&src[i * 2..], &mut dst[i..]) };
 }
 
 /// # Safety
@@ -231,9 +240,8 @@ pub fn bf16_le_to_f32(src: &[u8], dst: &mut [f32]) {
 
 #[inline]
 fn bf16_le_to_f32_scalar(src: &[u8], dst: &mut [f32]) {
-    for (out, chunk) in dst.iter_mut().zip(src.chunks_exact(2)) {
-        let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
-        *out = f32::from_bits(u32::from(bits) << 16);
+    for (out, &bytes) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+        *out = f32::from_bits(u32::from(u16::from_le_bytes(bytes)) << 16);
     }
 }
 
@@ -421,20 +429,66 @@ mod tests {
         }
     }
 
+    /// The value of an f16, from the format's definition.
+    fn f16_reference(bits: u16) -> f32 {
+        let sign = u32::from(bits >> 15) << 31;
+        let man = u32::from(bits & 0x3FF);
+        let magnitude = match bits >> 10 & 0x1F {
+            // `man` units of 2^-24, exact in an f32.
+            0 => (man as f32 / 16_777_216.0).to_bits(),
+            31 if man == 0 => f32::INFINITY.to_bits(),
+            31 => f32::NAN.to_bits(),
+            // Rebias from 15 to 127.
+            exp => (u32::from(exp) + 112) << 23 | man << 13,
+        };
+        f32::from_bits(sign | magnitude)
+    }
+
+    fn assert_matches_reference(name: &str, bits: &[u16], convert: impl Fn(&[u8], &mut [f32])) {
+        let bytes: Vec<u8> = bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+        let mut out = vec![0.0f32; bits.len()];
+        convert(&bytes, &mut out);
+        for (i, (&b, o)) in bits.iter().zip(&out).enumerate() {
+            let want = f16_reference(b);
+            assert!(
+                o.to_bits() == want.to_bits() || (o.is_nan() && want.is_nan()),
+                "{name}: {b:#06x} at {i} of {}: {o} is not {want}",
+                bits.len()
+            );
+        }
+    }
+
+    /// Exact over the whole format, signed zeros, subnormals and infinities
+    /// included; a NaN stays a NaN.
     #[test]
-    fn scalar_and_dispatch_agree() {
-        let values: Vec<half::f16> = (0..1000)
-            .map(|i| half::f16::from_f32((i as f32).sin() * 100.0))
-            .collect();
-        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    fn every_f16_value_converts_exactly() {
+        let all: Vec<u16> = (0..=u16::MAX).collect();
+        assert_matches_reference("scalar", &all, f16_le_to_f32_scalar);
+        let resolved = F16Decoder::resolve();
+        assert_matches_reference("dispatched", &all, |s, d| resolved.convert(s, d));
+    }
 
-        let mut dispatched = vec![0.0f32; values.len()];
-        F16Decoder::resolve().convert(&bytes, &mut dispatched);
-
-        let mut scalar = vec![0.0f32; values.len()];
-        f16_le_to_f32_scalar(&bytes, &mut scalar);
-
-        assert_eq!(dispatched, scalar);
+    /// Every tier this CPU has, not just the one dispatch picks, at each
+    /// split of a row into vectors and tail.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn every_available_x86_tier_is_exact_at_every_length() {
+        let widest = F16Decoder::resolve().tier;
+        let tiers: &[X86Tier] = match widest {
+            X86Tier::Avx512 => &[X86Tier::F16c, X86Tier::Avx512],
+            X86Tier::F16c => &[X86Tier::F16c],
+            X86Tier::Scalar => &[],
+        };
+        println!("widest tier: {widest:?}");
+        for &tier in tiers {
+            for len in 0..=48u16 {
+                // A stride coprime to 2^16 lands in every exponent range.
+                let bits: Vec<u16> = (0..len).map(|i| i.wrapping_mul(5_003)).collect();
+                assert_matches_reference(&format!("{tier:?}"), &bits, |s, d| {
+                    F16Decoder { tier }.convert(s, d);
+                });
+            }
+        }
     }
 
     #[test]

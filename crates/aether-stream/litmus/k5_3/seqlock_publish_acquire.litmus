@@ -1,9 +1,10 @@
-# K5.3 litmus: seqlock head/tail publication vs acquire load.
+# K5.3 litmus: seqlock stamp publication vs acquire load.
 # Run: herd7 -model nvidia crates/aether-stream/litmus/k5_3/*.litmus
 #
-# Models the writer Release stores (tail then head) against a reader that
-# does Acquire loads of head then tail. A valid published even version must
-# not be observed with a mismatched tail under the PTX sys scope.
+# x = head, y = the stamp in the tail word. The writer stores the stamp, then
+# releases the head; the reader acquires the head, then loads the stamp. A
+# reader that sees the new head must not still see the old stamp, or it would
+# refuse a row no writer is touching.
 
 AetherSeqlockPublishAcquire
 
@@ -12,8 +13,8 @@ AetherSeqlockPublishAcquire
 }
 
 P0 | P1 ;
-wrel x 2 | racq r0 x ;
-wrel y 2 | racq r1 y ;
+wrel y 2 | racq r0 x ;
+wrel x 2 | racq r1 y ;
 | ;
 
 exists (P1:r0=2 /\ P1:r1=0)

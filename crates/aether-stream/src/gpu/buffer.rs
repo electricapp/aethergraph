@@ -6,7 +6,7 @@
 //! (`ibv_reg_dmabuf_mr`). When an RDMA READ completes, data lands
 //! directly in VRAM — the host CPU's memory bus is never touched.
 
-use crate::gpu::kernels::validate::StagingRegions;
+use crate::gpu::kernels::validate::StagingRegion;
 use crate::rdma::context::{RdmaContext, RegisteredMr};
 use crate::rdma::ffi;
 use crate::rdma::layout::SlotGeometry;
@@ -93,16 +93,10 @@ pub unsafe fn reg_mr_cuda(
 
 /// VRAM staging buffer for batched RDMA READs of feature table slots.
 ///
-/// Each slot in the staging buffer mirrors the server-side slot layout:
-/// `[head_version: u64] [features: f32 × feature_dim] [tail_version: u64]`
-///
-/// The buffer holds TWO staging regions of `max_batch_size` slots each —
-/// one per snapshot of the two-snapshot seqlock protocol (see the RDMA
-/// reader contract in `feature_table.rs`). Snapshot 1 lands at
-/// [`slot_addr`](Self::slot_addr), snapshot 2 at
-/// [`slot_addr2`](Self::slot_addr2). After both READ rounds complete, the
-/// GPU kernel cross-validates the snapshots and compacts valid features
-/// into the output tensor.
+/// `max_batch_size` slots, each laid out as on the server:
+/// `[version: u64] [features: f32 × feature_dim] [stamp: u64]`. The NIC fills
+/// them and the validate kernel compacts the rows whose stamp holds into the
+/// output tensor.
 pub struct GpuGatherBuffer {
     /// MR registered against the NIC; declared first so it drops BEFORE
     /// `_allocation` — `ibv_dereg_mr` must run while the VRAM is still valid.
@@ -111,23 +105,13 @@ pub struct GpuGatherBuffer {
     _ctx: Arc<CudaContext>,
     /// Raw CUDA device pointer (for RDMA WR local_addr).
     device_ptr: u64,
-    /// Full slot size matching server layout (head + features + padding + tail).
-    slot_size: usize,
     /// Maximum number of slots (batch size).
     max_batch_size: usize,
-    /// feature_dim * sizeof(f32).
-    feature_bytes: usize,
-    /// Layout of every slot in both regions.
+    /// Layout of every slot.
     geometry: SlotGeometry,
     /// Keep the CudaSlice alive so the allocation isn't freed.
     _allocation: CudaSlice<u8>,
 }
-
-// SAFETY: VRAM allocation + RegisteredMr are valid for the buffer's lifetime;
-// CUDA device pointers and ibverbs MRs are safe to share across threads.
-unsafe impl Send for GpuGatherBuffer {}
-// SAFETY: see Send impl above.
-unsafe impl Sync for GpuGatherBuffer {}
 
 impl GpuGatherBuffer {
     /// Allocate VRAM and register with the InfiniBand NIC.
@@ -142,24 +126,25 @@ impl GpuGatherBuffer {
         geometry: &SlotGeometry,
     ) -> io::Result<Self> {
         let slot_size = geometry.stride();
-        let feature_bytes = geometry.feature_dim() * std::mem::size_of::<f32>();
-        // Two snapshot regions of `max_batch_size` slots each.
-        let total_bytes = slot_size
-            .checked_mul(max_batch_size)
-            .and_then(|b| b.checked_mul(2))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "staging buffer size overflow: slot_size {slot_size} * max_batch_size {max_batch_size} * 2"
-                    ),
-                )
-            })?;
+        let total_bytes = slot_size.checked_mul(max_batch_size).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "staging buffer size overflow: slot_size {slot_size} * max_batch_size \
+                     {max_batch_size}"
+                ),
+            )
+        })?;
 
         // Allocate VRAM
         let allocation: CudaSlice<u8> = stream
             .alloc_zeros(total_bytes)
             .map_err(|e| io::Error::other(format!("cuMemAlloc failed: {e}")))?;
+        // Allocation and zeroing are only ordered on `stream`, which the NIC
+        // knows nothing about: both must be over before it learns the address.
+        stream
+            .synchronize()
+            .map_err(|e| io::Error::other(format!("zeroing the staging buffer failed: {e}")))?;
 
         // Get raw device pointer. Scope the borrow guard so it drops
         // before we move `allocation` into Self.
@@ -180,9 +165,7 @@ impl GpuGatherBuffer {
             _ctx: cuda_ctx.clone(),
             device_ptr,
             mr,
-            slot_size,
             max_batch_size,
-            feature_bytes,
             geometry: *geometry,
             _allocation: allocation,
         })
@@ -193,38 +176,26 @@ impl GpuGatherBuffer {
         self.mr.lkey()
     }
 
-    /// Address of slot `i` in the snapshot-1 region (for RDMA WR `local_addr`).
+    /// Address of slot `i` (for RDMA WR `local_addr`).
     #[inline]
     pub fn slot_addr(&self, i: usize) -> u64 {
         debug_assert!(i < self.max_batch_size);
-        self.device_ptr + (i * self.slot_size) as u64
+        self.device_ptr + (i * self.slot_size()) as u64
     }
 
-    /// Address of slot `i` in the snapshot-2 region (for RDMA WR `local_addr`).
-    #[inline]
-    pub fn slot_addr2(&self, i: usize) -> u64 {
-        debug_assert!(i < self.max_batch_size);
-        self.device_ptr + ((self.max_batch_size + i) * self.slot_size) as u64
-    }
-
-    /// Raw device pointer to the snapshot-1 staging region (for CUDA kernel launch).
+    /// Raw device pointer to the staged slots (for CUDA kernel launch).
     pub fn staging_ptr(&self) -> u64 {
         self.device_ptr
     }
 
-    /// Raw device pointer to the snapshot-2 staging region (for CUDA kernel launch).
-    pub fn staging2_ptr(&self) -> u64 {
-        self.device_ptr + (self.max_batch_size * self.slot_size) as u64
-    }
-
     /// Slot size in bytes.
     pub fn slot_size(&self) -> usize {
-        self.slot_size
+        self.geometry.stride()
     }
 
     /// Feature payload size in bytes.
     pub fn feature_bytes(&self) -> usize {
-        self.feature_bytes
+        self.geometry.feature_dim() * std::mem::size_of::<f32>()
     }
 
     /// Maximum batch size.
@@ -232,69 +203,11 @@ impl GpuGatherBuffer {
         self.max_batch_size
     }
 
-    /// Both snapshot regions, borrowed for the validator.
-    pub fn staging_regions(&self) -> Result<StagingRegions<'_>, Box<dyn std::error::Error>> {
-        // SAFETY: each region is `max_batch_size` slots at `geometry.stride()`
-        // inside `_allocation`, which the borrow keeps alive and unreplaced.
-        unsafe {
-            StagingRegions::new(
-                self.staging_ptr(),
-                self.staging2_ptr(),
-                self.max_batch_size,
-                self.geometry,
-            )
-        }
-    }
-
-    /// Grow staging VRAM + re-register once so `needed` slots fit.
-    ///
-    /// Registration stays off the per-gather hot path except when capacity
-    /// actually increases (amortized). Existing gathers keep working at the
-    /// old size until this returns.
-    pub fn ensure_capacity(
-        &mut self,
-        rdma_ctx: &RdmaContext,
-        stream: &Arc<CudaStream>,
-        needed: usize,
-        geometry: &SlotGeometry,
-    ) -> io::Result<()> {
-        if needed <= self.max_batch_size {
-            return Ok(());
-        }
-        let new_max = needed.next_power_of_two().max(needed);
-        let slot_size = geometry.stride();
-        let feature_bytes = geometry.feature_dim() * std::mem::size_of::<f32>();
-        let total_bytes = slot_size
-            .checked_mul(new_max)
-            .and_then(|b| b.checked_mul(2))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "staging grow overflow: slot_size {slot_size} * max_batch_size {new_max} * 2"
-                    ),
-                )
-            })?;
-
-        let allocation: CudaSlice<u8> = stream
-            .alloc_zeros(total_bytes)
-            .map_err(|e| io::Error::other(format!("cuMemAlloc failed during staging grow: {e}")))?;
-        let device_ptr = {
-            let (ptr, _guard) = allocation.device_ptr(stream);
-            ptr
-        };
-        let access = ffi::IBV_ACCESS_LOCAL_WRITE;
-        // SAFETY: new allocation outlives the MR via field order below.
-        let mr = unsafe { reg_mr_cuda(rdma_ctx, device_ptr, total_bytes, access)? };
-
-        self.mr = mr;
-        self.device_ptr = device_ptr;
-        self.slot_size = slot_size;
-        self.max_batch_size = new_max;
-        self.feature_bytes = feature_bytes;
-        self.geometry = *geometry;
-        self._allocation = allocation;
-        Ok(())
+    /// The staged slots, borrowed for the validator.
+    pub fn staging_region(&self) -> Result<StagingRegion<'_>, Box<dyn std::error::Error>> {
+        // SAFETY: `max_batch_size` slots at `geometry.stride()` inside
+        // `_allocation`, which the borrow keeps alive and unreplaced.
+        unsafe { StagingRegion::new(self.staging_ptr(), self.max_batch_size, self.geometry) }
     }
 }
 

@@ -31,7 +31,7 @@
 //! sign and their intervals stay apart; a single run's interval understates
 //! the true spread on a busy machine.
 
-use aethergraph_core::{Graph, NeighborSampler, NodeId, SamplingConfig};
+use aethergraph_core::{Graph, NeighborSampler, NodeId, SamplingConfig, Seeds};
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -123,8 +123,8 @@ fn invert(perm: &[NodeId]) -> Vec<NodeId> {
 fn assert_equal_work(
     baseline: &Graph,
     reordered: &Graph,
-    seeds: &[NodeId],
-    mapped: &[NodeId],
+    seeds: &Seeds,
+    mapped: &Seeds,
     config: &SamplingConfig,
 ) {
     assert_eq!(
@@ -132,8 +132,11 @@ fn assert_equal_work(
         reordered.num_edges(),
         "permutation changed the edge count"
     );
-    let a = NeighborSampler::new(baseline, config.clone()).sample_neighbors(seeds);
-    let b = NeighborSampler::new(reordered, config.clone()).sample_neighbors(mapped);
+    let sample = |graph, seeds| {
+        let mut sampler = NeighborSampler::new(graph, config.clone()).unwrap();
+        sampler.sample(seeds).unwrap()
+    };
+    let (a, b) = (sample(baseline, seeds), sample(reordered, mapped));
     assert_eq!(
         (a.num_nodes(), a.num_edges()),
         (b.num_nodes(), b.num_edges()),
@@ -153,7 +156,6 @@ fn fanouts() -> Vec<(String, SamplingConfig)> {
                 .join("x");
             let config = SamplingConfig {
                 fanout,
-                replace: false,
                 seed: Some(42),
                 ..Default::default()
             };
@@ -163,15 +165,15 @@ fn fanouts() -> Vec<(String, SamplingConfig)> {
 }
 
 /// Time one ordering, with only that ordering's graph resident.
-fn bench_arm(c: &mut Criterion, arm: &str, graph: &Graph, seeds: &[NodeId]) {
+fn bench_arm(c: &mut Criterion, arm: &str, graph: &Graph, seeds: &Seeds) {
     let mut group = c.benchmark_group("locality");
     group.sample_size(30);
     group.measurement_time(Duration::from_secs(15));
 
     for (label, config) in fanouts() {
         group.bench_with_input(BenchmarkId::new(arm, &label), &config, |b, config| {
-            let mut sampler = NeighborSampler::new(graph, config.clone());
-            b.iter(|| black_box(sampler.sample_neighbors(black_box(seeds))));
+            let mut sampler = NeighborSampler::new(graph, config.clone()).unwrap();
+            b.iter(|| black_box(sampler.sample(black_box(seeds)).unwrap()));
         });
     }
 
@@ -188,9 +190,8 @@ fn bench_arm(c: &mut Criterion, arm: &str, graph: &Graph, seeds: &[NodeId]) {
 fn bench_all(c: &mut Criterion) {
     let base = build_rmat();
     let mut seed_rng = StdRng::seed_from_u64(0xC0FFEE);
-    let seeds: Vec<NodeId> = (0..BATCH)
-        .map(|_| seed_rng.random_range(0..NUM_NODES as NodeId))
-        .collect();
+    let ids = (0..BATCH).map(|_| seed_rng.random_range(0..NUM_NODES as NodeId));
+    let seeds = Seeds::new(ids.collect(), NUM_NODES).unwrap();
 
     let mut rng = StdRng::seed_from_u64(0xA11CE);
     let baseline = base
@@ -203,9 +204,10 @@ fn bench_all(c: &mut Criterion) {
     let perm = baseline.reorder_rabbit().expect("rabbit order");
     let reordered = baseline.permute(&perm).expect("rabbit permute");
     // The same logical nodes, named as the reordered graph names them.
-    let mapped: Vec<NodeId> = {
+    let mapped = {
         let inv = invert(&perm);
-        seeds.iter().map(|&s| inv[s as usize]).collect()
+        let ids = seeds.ids().iter().map(|&s| inv[s as usize]);
+        Seeds::new(ids.collect(), NUM_NODES).unwrap()
     };
     for (_, config) in fanouts() {
         assert_equal_work(&baseline, &reordered, &seeds, &mapped, &config);

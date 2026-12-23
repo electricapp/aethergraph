@@ -13,7 +13,7 @@
 //! is for the idle side of an adaptive consumer, where burning a core to
 //! poll an empty CQ is pure waste.
 
-use super::context::{ChannelBinding, Device, RdmaContext, RegisteredCq};
+use super::context::{ChannelBinding, Device, RdmaContext, RegisteredCq, verb_error};
 use super::ffi::*;
 use std::io;
 use std::sync::Arc;
@@ -53,7 +53,7 @@ impl CompletionChannel {
         // SAFETY: `ctx.context_ptr()` is an open device context.
         let channel = unsafe { ibv_create_comp_channel(ctx.context_ptr()) };
         if channel.is_null() {
-            return Err(io::Error::other("ibv_create_comp_channel failed"));
+            return Err(verb_error("ibv_create_comp_channel"));
         }
         Ok(Self {
             inner: Arc::new(ChannelInner {
@@ -99,7 +99,10 @@ impl CompletionChannel {
     /// Block until an armed CQ raises an event or `timeout` passes.
     /// Returns `true` when an event arrived (already acknowledged) —
     /// drain the CQ and re-arm; `false` on timeout.
-    pub fn wait(&self, timeout: Option<Duration>) -> io::Result<bool> {
+    ///
+    /// Exclusive because it polls the fd and then takes the event with a
+    /// blocking read: a second waiter could take it in between.
+    pub fn wait(&mut self, timeout: Option<Duration>) -> io::Result<bool> {
         let deadline = timeout.map(|t| Instant::now() + t);
         let mut pollfd = libc::pollfd {
             fd: self.fd(),

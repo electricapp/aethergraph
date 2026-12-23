@@ -238,8 +238,9 @@ def bench_temporal_ag(
     from aethergraph._core import CsrGraph, NeighborSampler, SamplingConfig
 
     n, src, dst, timestamps = _make_temporal_graph(scale)
-    graph = CsrGraph.from_edges(n, src.astype(np.uint32), dst.astype(np.uint32))
-    graph.set_timestamps(timestamps)
+    graph = CsrGraph.from_edges(
+        n, src.astype(np.uint32), dst.astype(np.uint32), timestamps=timestamps
+    )
     config = SamplingConfig(
         num_neighbors=fanout,
         replace=False,

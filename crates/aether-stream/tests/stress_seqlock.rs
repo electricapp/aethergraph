@@ -133,7 +133,7 @@ fn stress_seqlock_concurrent_writers_readers() {
                 rng ^= rng << 17;
                 let node = (rng as usize) % NODE_COUNT;
                 if table.read_node(node, &mut buf) && verify(node as u32, &buf).is_none() {
-                    // CRITICAL: torn read passed read_node()'s head==tail check
+                    // CRITICAL: torn read passed read_node()'s head re-check
                     // but the feature payload is internally inconsistent.
                     torn_observed.fetch_add(1, Ordering::Relaxed);
                 }
@@ -180,7 +180,7 @@ fn stress_seqlock_concurrent_writers_readers() {
     assert_eq!(
         torn,
         0,
-        "{torn} torn reads passed read_node()'s head==tail gate — seqlock fence ordering is broken on {}",
+        "{torn} torn reads passed read_node()'s head re-check — seqlock fence ordering is broken on {}",
         std::env::consts::ARCH
     );
 

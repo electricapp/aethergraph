@@ -22,9 +22,14 @@ pub struct DpaParsePipeline {
 }
 
 impl DpaParsePipeline {
-    /// Build a pipeline with a non-empty extraction schema and staging area.
+    /// Largest staging area the DPA control block can describe (31 bits).
+    pub const MAX_CSR_DELTA_BYTES: u32 = (1 << 31) - 1;
+
+    /// Build a pipeline with a non-empty extraction schema and a staging
+    /// area of 1 to [`Self::MAX_CSR_DELTA_BYTES`] bytes.
     pub fn new(fields: Vec<EdgeField>, deduplicate: bool, csr_delta_bytes: u32) -> Option<Self> {
-        (!fields.is_empty() && csr_delta_bytes > 0).then_some(Self {
+        let encodable = (1..=Self::MAX_CSR_DELTA_BYTES).contains(&csr_delta_bytes);
+        (!fields.is_empty() && encodable).then_some(Self {
             fields,
             deduplicate,
             csr_delta_bytes,
@@ -46,5 +51,6 @@ mod tests {
         assert!(DpaParsePipeline::new(vec![], true, 4096).is_none());
         assert!(DpaParsePipeline::new(vec![EdgeField::SourceNode], true, 0).is_none());
         assert!(DpaParsePipeline::new(vec![EdgeField::SourceNode], true, 4096).is_some());
+        assert!(DpaParsePipeline::new(vec![EdgeField::SourceNode], true, 1 << 31).is_none());
     }
 }

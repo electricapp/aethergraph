@@ -56,12 +56,33 @@ impl LinkLayer {
     ///
     /// RoCE always needs one. InfiniBand needs one only to cross a subnet,
     /// which the top 8 bytes of the GID — the subnet prefix — identify; a
-    /// peer on the same subnet is reached by LID alone.
+    /// peer on the same subnet is reached by LID alone. An all-zero prefix is
+    /// an empty GID table entry, which says nothing about the subnet.
     pub fn needs_grh(self, local_gid: &[u8; 16], remote_gid: &[u8; 16]) -> bool {
         match self {
             Self::Ethernet => true,
-            Self::InfiniBand => local_gid[..8] != remote_gid[..8],
+            Self::InfiniBand => local_gid[..8] == [0; 8] || local_gid[..8] != remote_gid[..8],
         }
+    }
+
+    /// Refuse a local GID that peers on this fabric cannot send to. On
+    /// Ethernet an empty or link-local entry connects and then drops every
+    /// packet; InfiniBand routes on LIDs and may leave its GID unused.
+    fn check_local_gid(self, gid: &[u8; 16], index: u8) -> io::Result<()> {
+        let link_local = gid[0] == 0xfe && gid[1] & 0xc0 == 0x80;
+        let fault = match self {
+            Self::InfiniBand => return Ok(()),
+            Self::Ethernet if gid.iter().all(|&b| b == 0) => "is empty",
+            Self::Ethernet if link_local => "is link-local, which RoCE peers cannot be routed to",
+            Self::Ethernet => return Ok(()),
+        };
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "GID index {index} {fault}; pass the RoCEv2 entry holding this port's IP address \
+                 (see `show_gids` or /sys/class/infiniband/*/ports/1/gids)"
+            ),
+        ))
     }
 }
 
@@ -118,6 +139,33 @@ pub struct RdmaContext {
     /// NUMA node of the opened device, read from sysfs at open time.
     /// `None` when sysfs doesn't expose it (VMs, SoftRoCE).
     numa_node: Option<i32>,
+    read_depth: ReadDepth,
+}
+
+/// Outstanding READs and atomics one QP may be connected with on this device.
+/// It bounds a QP's READ rate: at most this many complete per round trip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadDepth {
+    /// READs this end may have in flight.
+    pub(crate) initiator: u8,
+    /// Peer READs this end serves at once.
+    pub(crate) responder: u8,
+}
+
+impl ReadDepth {
+    /// What an end that reports no limits is assumed to manage; every RC
+    /// device in use supports it.
+    pub(crate) const ASSUMED: u8 = 16;
+    /// `ibv_qp_attr` carries the depth as a power of two up to 128.
+    const MAX: i32 = 128;
+
+    fn from_caps(caps: &AtomicCaps) -> Self {
+        let depth = |cap: i32| cap.clamp(1, Self::MAX) as u8;
+        Self {
+            initiator: depth(caps.max_qp_init_rd_atom),
+            responder: depth(caps.max_qp_rd_atom),
+        }
+    }
 }
 
 /// Device atomic capabilities, from `ibv_query_device`.
@@ -125,8 +173,10 @@ pub struct RdmaContext {
 pub struct AtomicCaps {
     /// One of `IBV_ATOMIC_NONE` / `IBV_ATOMIC_HCA` / `IBV_ATOMIC_GLOB`.
     pub atomic_cap: i32,
-    /// Max outstanding READ/atomic operations per QP as initiator.
+    /// Max READ/atomic operations a QP serves at once as responder.
     pub max_qp_rd_atom: i32,
+    /// Max outstanding READ/atomic operations per QP as initiator.
+    pub max_qp_init_rd_atom: i32,
 }
 
 /// Device on-demand-paging capabilities, from `ibv_query_device_ex`.
@@ -150,11 +200,11 @@ impl OdpCaps {
         self.general_caps & IBV_ODP_SUPPORT_IMPLICIT != 0
     }
 
-    /// Whether RC RDMA READ may target an ODP MR — the bit the gather
+    /// Whether ODP works and RC RDMA READ may target such an MR — the bit the gather
     /// path needs. [`RdmaContext::reg_feature_mr`] uses this under
     /// [`FeatureMrPolicy::Auto`].
     pub fn rc_read(&self) -> bool {
-        self.rc_odp_caps & IBV_ODP_SUPPORT_READ != 0
+        self.supported() && self.rc_odp_caps & IBV_ODP_SUPPORT_READ != 0
     }
 }
 
@@ -162,12 +212,15 @@ impl OdpCaps {
 /// long-lived host) region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FeatureMrPolicy {
-    /// Prefer range ODP when [`OdpCaps::rc_read`] is set (fast register,
-    /// HCA faults pages on first touch). Otherwise pin and
-    /// [`touch_mr_pages`] so bring-up pays the pin cost, not the first gather.
+    /// Pin, falling back to range ODP only when pinning is refused and the
+    /// device can serve RC READs from an ODP MR ([`OdpCaps::rc_read`]).
+    ///
+    /// Pinning is first because a populated, locked table gains nothing from
+    /// ODP and loses twice: the HCA faults on its first touch of every page,
+    /// and it translates at 4 KiB even where the mapping is huge pages.
     #[default]
     Auto,
-    /// Always `ibv_reg_mr` pin + touch every page.
+    /// Always pin with `ibv_reg_mr`.
     Pinned,
     /// Require range ODP; error if the device cannot RC-READ an ODP MR.
     Odp,
@@ -176,7 +229,7 @@ pub enum FeatureMrPolicy {
 /// Which registration path [`RdmaContext::reg_feature_mr`] took.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeatureMrKind {
-    /// Fully pinned MR; pages were touched at register time.
+    /// Fully pinned MR; the HCA never faults on it.
     Pinned,
     /// On-demand MR (`IBV_ACCESS_ON_DEMAND`); first HCA touch faults pages.
     Odp,
@@ -186,29 +239,6 @@ pub enum FeatureMrKind {
 pub struct FeatureMr {
     pub mr: RegisteredMr,
     pub kind: FeatureMrKind,
-}
-
-/// Touch every page in `[addr, addr + len)` so a freshly pinned MR pays its
-/// soft-fault / pin cost at register time instead of on the first RDMA READ.
-///
-/// # Safety
-/// `[addr, addr + len)` must be a readable mapping owned by the caller for
-/// the duration of this call.
-pub unsafe fn touch_mr_pages(addr: *mut u8, len: usize) {
-    if addr.is_null() || len == 0 {
-        return;
-    }
-    const PAGE: usize = 4096;
-    let mut off = 0usize;
-    while off < len {
-        // `off < len`, so this stays inside the caller's mapping.
-        let page = addr.wrapping_add(off);
-        // SAFETY: `page` is in-bounds of the caller's live mapping.
-        unsafe {
-            std::ptr::read_volatile(page);
-        }
-        off = off.saturating_add(PAGE);
-    }
 }
 
 /// Current `RLIMIT_MEMLOCK` soft limit, or `None` if unlimited / unreadable.
@@ -292,6 +322,12 @@ pub fn check_memlock_for(len: usize) -> io::Result<()> {
     memlock_verdict(len, memlock_soft_limit_bytes(), PinState::current())
 }
 
+/// The errno behind a verb that just returned null, naming the verb.
+pub(crate) fn verb_error(verb: &str) -> io::Error {
+    let err = io::Error::last_os_error();
+    io::Error::new(err.kind(), format!("{verb} failed: {err}"))
+}
+
 fn enrich_reg_mr_error(err: io::Error, len: usize) -> io::Error {
     let kind = err.kind();
     let base = err.to_string();
@@ -340,9 +376,8 @@ impl RdmaContext {
     /// Queries port 1 for LID and the supplied `gid_index` for the GID. The
     /// caller MUST pick a routable GID — on RoCEv2 over Ethernet that is
     /// typically the IPv4-mapped GID (commonly index 1 on Linux; verify via
-    /// `show_gids` or `ibv_devinfo -v`). Picking a link-local IPv6 GID
-    /// (often index 0) silently produces undeliverable packets; we do NOT
-    /// fall back or probe in the data path.
+    /// `show_gids` or `ibv_devinfo -v`). An empty or link-local entry (often
+    /// index 0) is refused on Ethernet; we do NOT fall back to another one.
     ///
     /// Creates a protection domain and completion queue with `cq_size` entries.
     pub fn open_on_device(cq_size: i32, device_index: usize, gid_index: u8) -> io::Result<Self> {
@@ -392,19 +427,23 @@ impl RdmaContext {
         };
         // SAFETY: `device` is a valid device pointer from the list.
         let context = unsafe { ibv_open_device(device) };
+        let opened = if context.is_null() {
+            Err(verb_error("ibv_open_device"))
+        } else {
+            Ok(())
+        };
         // SAFETY: `device_list` is non-null and not yet freed.
         unsafe { ibv_free_device_list(device_list) };
 
-        if context.is_null() {
-            return Err(io::Error::other("ibv_open_device failed"));
-        }
+        opened?;
 
         // SAFETY: `context` is the just-opened device context.
         let pd = unsafe { ibv_alloc_pd(context) };
         if pd.is_null() {
+            let err = verb_error("ibv_alloc_pd");
             // SAFETY: `context` is non-null and not yet closed.
             unsafe { ibv_close_device(context) };
-            return Err(io::Error::other("ibv_alloc_pd failed"));
+            return Err(err);
         }
         // From here every early return unwinds through `Device`'s Drop.
         let dev = Arc::new(Device { context, pd });
@@ -431,7 +470,8 @@ impl RdmaContext {
         }
 
         let link_layer = LinkLayer::from_port_attr(port_attr.link_layer);
-        let ctx = Self {
+        link_layer.check_local_gid(&gid.raw, gid_index)?;
+        let mut ctx = Self {
             dev,
             cq,
             link_layer,
@@ -440,6 +480,10 @@ impl RdmaContext {
             gid_index,
             active_mtu: port_attr.active_mtu,
             numa_node,
+            read_depth: ReadDepth {
+                initiator: ReadDepth::ASSUMED,
+                responder: ReadDepth::ASSUMED,
+            },
         };
         debug!(
             ?link_layer,
@@ -453,11 +497,20 @@ impl RdmaContext {
         // of these a fabric offers decides whether the atomic, ODP, and
         // BlueFlame paths are usable at all, and a wrong assumption
         // otherwise only surfaces as a failed work request much later.
-        if let Ok(caps) = ctx.device_atomic_caps() {
-            debug!(
-                "RDMA device atomics: atomic_cap={}, max_qp_rd_atom={}",
-                caps.atomic_cap, caps.max_qp_rd_atom
-            );
+        match ctx.device_atomic_caps() {
+            Ok(caps) => {
+                ctx.read_depth = ReadDepth::from_caps(&caps);
+                debug!(
+                    atomic_cap = caps.atomic_cap,
+                    read_depth = ?ctx.read_depth,
+                    "RDMA device limits"
+                );
+            }
+            Err(e) => debug!(
+                error = %e,
+                assumed = ReadDepth::ASSUMED,
+                "device limits unavailable; assuming a READ depth"
+            ),
         }
         #[cfg(feature = "mlx5dv")]
         match ctx.mlx5_caps() {
@@ -491,6 +544,11 @@ impl RdmaContext {
         self.active_mtu
     }
 
+    /// READ depths a QP on this device may be connected with.
+    pub(crate) fn read_depth(&self) -> ReadDepth {
+        self.read_depth
+    }
+
     /// The context's default completion queue.
     pub fn cq(&self) -> &RegisteredCq {
         &self.cq
@@ -515,24 +573,51 @@ impl RdmaContext {
     /// per-verb bits before relying on a path — a device may fault READs
     /// but not atomics.
     ///
-    /// [`RdmaContext::reg_feature_mr`] with [`FeatureMrPolicy::Auto`] is the
-    /// product consumer of [`OdpCaps::rc_read`].
+    /// The rxe software driver reports none here whatever it claims: it
+    /// advertises every ODP verb, then drops the offset into the page, so a
+    /// READ completes successfully with the wrong bytes.
     pub fn odp_caps(&self) -> io::Result<OdpCaps> {
+        /// `RXE_VENDOR_ID` in the kernel's rxe_param.h; no hardware vendor has
+        /// the all-ones OUI.
+        const RXE_VENDOR_ID: u32 = 0x00ff_ffff;
         let mut general_caps: u64 = 0;
         let mut rc_odp_caps: u32 = 0;
-        // SAFETY: the context is open; both out-pointers are valid.
+        let mut vendor_id: u32 = 0;
+        // SAFETY: the context is open; every out-pointer is valid.
         let ret = unsafe {
-            aether_ibv_query_odp_caps(self.dev.context, &mut general_caps, &mut rc_odp_caps)
+            aether_ibv_query_odp_caps(
+                self.dev.context,
+                &mut general_caps,
+                &mut rc_odp_caps,
+                &mut vendor_id,
+            )
         };
         if ret != 0 {
             return Err(io::Error::other(format!(
                 "ibv_query_device_ex failed: {ret}"
             )));
         }
+        if vendor_id == RXE_VENDOR_ID {
+            (general_caps, rc_odp_caps) = (0, 0);
+        }
         Ok(OdpCaps {
             general_caps,
             rc_odp_caps,
         })
+    }
+
+    /// Refuse an on-demand registration unless `has` holds of the device.
+    fn require_odp(&self, what: &str, has: impl FnOnce(&OdpCaps) -> bool) -> io::Result<()> {
+        if self.odp_caps().is_ok_and(|caps| has(&caps)) {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "this RDMA device does not support {what}; register pinned memory instead (the \
+                 rxe software driver counts as unsupported: its on-demand READs return wrong data)"
+            ),
+        ))
     }
 
     /// Register the process's entire address space as one on-demand MR.
@@ -544,13 +629,11 @@ impl RdmaContext {
     /// otherwise.
     ///
     /// TODO(deferred): no product caller yet — exercised only by
-    /// `tests/softroce_e2e.rs`. Range ODP is already the Auto path in
-    /// [`Self::reg_feature_mr`]. Switching the feature server to *implicit*
-    /// (whole-address-space) ODP would drop any remaining registration
-    /// cache entirely, but it trades pinned-memory cost for HCA page
-    /// faults on first touch, so it needs measurement on real ConnectX
-    /// (rxe reports the capability without the fault behaviour that makes
-    /// the trade real) before becoming the default.
+    /// `tests/softroce_e2e.rs`. Switching the feature server to *implicit*
+    /// (whole-address-space) ODP would drop per-buffer registration
+    /// entirely, but it trades pinned-memory cost for HCA page faults on
+    /// first touch, so it needs measurement on real ConnectX (rxe reports the
+    /// capability without the fault behaviour that makes the trade real).
     ///
     /// # Safety
     /// The MR's lkey (and rkey, if `access` grants remote rights) reaches
@@ -559,6 +642,7 @@ impl RdmaContext {
     /// Rust for the whole DMA, and a remote key must only be handed to
     /// peers trusted with the entire address space.
     pub unsafe fn reg_mr_implicit_odp(&self, access: i32) -> io::Result<RegisteredMr> {
+        self.require_odp("implicit on-demand paging", OdpCaps::implicit)?;
         // SAFETY: null addr + SIZE_MAX length is the documented implicit-
         // ODP registration form; no memory is pinned by it, and what WRs
         // may reach through it is the caller's contract above.
@@ -607,9 +691,15 @@ impl RdmaContext {
     pub fn device_atomic_caps(&self) -> io::Result<AtomicCaps> {
         let mut atomic_cap: i32 = 0;
         let mut max_qp_rd_atom: i32 = 0;
-        // SAFETY: the context is open; both out-pointers are valid.
+        let mut max_qp_init_rd_atom: i32 = 0;
+        // SAFETY: the context is open; every out-pointer is valid.
         let ret = unsafe {
-            aether_ibv_query_atomic_caps(self.dev.context, &mut atomic_cap, &mut max_qp_rd_atom)
+            aether_ibv_query_atomic_caps(
+                self.dev.context,
+                &mut atomic_cap,
+                &mut max_qp_rd_atom,
+                &mut max_qp_init_rd_atom,
+            )
         };
         if ret != 0 {
             return Err(io::Error::other(format!("ibv_query_device failed: {ret}")));
@@ -617,19 +707,16 @@ impl RdmaContext {
         Ok(AtomicCaps {
             atomic_cap,
             max_qp_rd_atom,
+            max_qp_init_rd_atom,
         })
     }
 
     /// Register a long-lived feature-table (or similar) host region.
     ///
-    /// This is the product registration entry point for feature servers:
-    /// - [`FeatureMrPolicy::Auto`]: range ODP when [`OdpCaps::rc_read`], else
-    ///   pin + [`touch_mr_pages`] so huge-table bring-up does not stall the
-    ///   first gather.
-    /// - [`FeatureMrPolicy::Pinned`] / [`FeatureMrPolicy::Odp`]: force a path.
-    ///
-    /// Checks `RLIMIT_MEMLOCK` before pinning. Prefer this over raw
-    /// [`Self::reg_mr`] for table advertisement.
+    /// This is the product registration entry point for feature servers;
+    /// `policy` picks between pinning and range ODP. Pinning checks
+    /// `RLIMIT_MEMLOCK` first. Prefer this over raw [`Self::reg_mr`] for table
+    /// advertisement.
     ///
     /// # Safety
     /// Same contract as [`Self::reg_mr`]: the range must outlive the MR and
@@ -641,46 +728,40 @@ impl RdmaContext {
         access: i32,
         policy: FeatureMrPolicy,
     ) -> io::Result<FeatureMr> {
-        let want_odp = match policy {
-            FeatureMrPolicy::Odp => true,
-            FeatureMrPolicy::Pinned => false,
-            FeatureMrPolicy::Auto => self
-                .odp_caps()
-                .map(|c| c.supported() && c.rc_read())
-                .unwrap_or(false),
+        let pin = || {
+            check_memlock_for(len)?;
+            // SAFETY: caller owns `[addr, addr+len)` for the MR lifetime.
+            let mr = unsafe { self.reg_mr(addr, len, access) }?;
+            debug!(len, "feature MR registered pinned");
+            Ok(FeatureMr {
+                mr,
+                kind: FeatureMrKind::Pinned,
+            })
+        };
+        let on_demand = || {
+            // SAFETY: caller owns `[addr, addr+len)` for the MR lifetime.
+            let mr = unsafe { self.reg_mr(addr, len, access | IBV_ACCESS_ON_DEMAND) }?;
+            debug!(len, "feature MR registered via range ODP");
+            Ok(FeatureMr {
+                mr,
+                kind: FeatureMrKind::Odp,
+            })
         };
 
-        if want_odp {
-            // SAFETY: caller owns `[addr, addr+len)` for the MR lifetime.
-            match unsafe { self.reg_mr(addr, len, access | IBV_ACCESS_ON_DEMAND) } {
-                Ok(mr) => {
-                    debug!(len, "feature MR registered via range ODP");
-                    return Ok(FeatureMr {
-                        mr,
-                        kind: FeatureMrKind::Odp,
-                    });
-                }
-                Err(e) if matches!(policy, FeatureMrPolicy::Odp) => {
-                    return Err(io::Error::other(format!(
-                        "ODP feature MR required but ibv_reg_mr(ON_DEMAND) failed: {e}"
-                    )));
-                }
-                Err(e) => {
-                    debug!(error = %e, "ODP feature MR failed; falling back to pinned");
-                }
+        match policy {
+            FeatureMrPolicy::Pinned => pin(),
+            FeatureMrPolicy::Odp => {
+                self.require_odp("RDMA READ of on-demand memory", OdpCaps::rc_read)?;
+                on_demand()
             }
+            FeatureMrPolicy::Auto => pin().or_else(|refused: io::Error| {
+                if !self.odp_caps().is_ok_and(|c| c.rc_read()) {
+                    return Err(refused);
+                }
+                tracing::warn!(error = %refused, len, "cannot pin the feature MR; using ODP");
+                on_demand()
+            }),
         }
-
-        check_memlock_for(len)?;
-        // SAFETY: caller owns the range for the MR lifetime.
-        let mr = unsafe { self.reg_mr(addr, len, access) }?;
-        // SAFETY: same live mapping we just registered.
-        unsafe { touch_mr_pages(addr, len) };
-        debug!(len, "feature MR registered pinned + pages touched");
-        Ok(FeatureMr {
-            mr,
-            kind: FeatureMrKind::Pinned,
-        })
     }
 
     /// Register memory for RDMA access (host or GPU via nvidia-peermem).
@@ -690,7 +771,8 @@ impl RdmaContext {
     /// QP holds references to its lkey/rkey.
     ///
     /// For feature-table advertisement prefer [`Self::reg_feature_mr`], which
-    /// applies ODP/pin policy and memlock preflight.
+    /// applies ODP/pin policy and memlock preflight. `IBV_ACCESS_ON_DEMAND` is
+    /// refused where [`Self::odp_caps`] reports no support.
     ///
     /// # Safety
     /// `[addr, addr + len)` must be a valid, registerable memory range, and it
@@ -708,6 +790,9 @@ impl RdmaContext {
         len: usize,
         access: i32,
     ) -> io::Result<RegisteredMr> {
+        if access & IBV_ACCESS_ON_DEMAND != 0 {
+            self.require_odp("on-demand paging", OdpCaps::supported)?;
+        }
         // SAFETY: the PD is alive; `addr/len/access` are the caller's contract.
         let mr = unsafe { ibv_reg_mr(self.dev.pd, addr as *mut libc::c_void, len, access) };
         if mr.is_null() {
@@ -909,7 +994,7 @@ impl RegisteredCq {
         // when given, belongs to it and is kept alive by the binding's owner.
         let cq = unsafe { ibv_create_cq(dev.context, cq_size, ptr::null_mut(), raw_channel, 0) };
         if cq.is_null() {
-            return Err(io::Error::other("ibv_create_cq failed"));
+            return Err(verb_error("ibv_create_cq"));
         }
         Ok(Self {
             inner: Arc::new(CqInner {
@@ -1053,6 +1138,47 @@ mod tests {
             pinned_bytes: 1 << 40,
         };
         assert!(memlock_verdict(1 << 40, Some(64 << 10), privileged).is_ok());
+    }
+
+    #[test]
+    fn unroutable_local_gids_are_refused_on_ethernet() {
+        let gid = |s: &str| s.parse::<std::net::Ipv6Addr>().unwrap().octets();
+        let eth = |s: &str| LinkLayer::Ethernet.check_local_gid(&gid(s), 3);
+        // IPv4-mapped (loopback included), unique-local and global.
+        for ok in [
+            "::ffff:10.0.0.1",
+            "::ffff:127.0.0.1",
+            "fd00::1",
+            "2001:db8::1",
+        ] {
+            assert!(eth(ok).is_ok(), "{ok}");
+        }
+        for (bad, why) in [("::", "is empty"), ("fe80::1", "link-local")] {
+            let err = eth(bad).unwrap_err().to_string();
+            assert!(err.contains("GID index 3") && err.contains(why), "{err}");
+        }
+        // An InfiniBand port's own GID is link-local.
+        assert!(
+            LinkLayer::InfiniBand
+                .check_local_gid(&gid("fe80::1"), 0)
+                .is_ok()
+        );
+        assert!(LinkLayer::InfiniBand.check_local_gid(&gid("::"), 1).is_ok());
+    }
+
+    #[test]
+    fn read_depth_stays_inside_the_attribute() {
+        let depth = |rd, init| {
+            ReadDepth::from_caps(&AtomicCaps {
+                atomic_cap: 0,
+                max_qp_rd_atom: rd,
+                max_qp_init_rd_atom: init,
+            })
+        };
+        assert_eq!(depth(16, 32).responder, 16);
+        assert_eq!(depth(16, 32).initiator, 32);
+        assert_eq!(depth(0, 1 << 20).responder, 1);
+        assert_eq!(depth(0, 1 << 20).initiator, 128);
     }
 
     #[test]

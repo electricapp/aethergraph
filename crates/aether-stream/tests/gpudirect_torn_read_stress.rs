@@ -147,9 +147,9 @@ fn no_torn_features_under_writer_contention() {
             }
             generation = generation.wrapping_add(1);
             // Breathe between passes: a writer that saturates the table
-            // full-time can keep the double-snapshot reader from ever seeing
-            // two matching reads, so no gather would succeed. Alternating
-            // busy/quiet windows exercises both outcomes.
+            // full-time can keep a reader from ever catching a row between
+            // writes, so no gather would succeed. Alternating busy/quiet
+            // windows exercises both outcomes.
             std::thread::sleep(Duration::from_micros(200));
         }
     });
@@ -177,9 +177,9 @@ fn no_torn_features_under_writer_contention() {
             }
         }
 
-        match client.gather(&node_ids) {
-            Ok(()) => {}
-            Err(e) if e.to_string().contains("did not converge") => {
+        let output = match client.gather(&node_ids) {
+            Ok(output) => output,
+            Err(e) if e.to_string().contains("still being written") => {
                 // Retry budget exhausted under contention: the client
                 // correctly refused to surface unvalidated rows. Count it
                 // and move on — this is a legitimate outcome, not a failure.
@@ -187,12 +187,12 @@ fn no_torn_features_under_writer_contention() {
                 continue;
             }
             Err(e) => panic!("gather failed: {e}"),
-        }
+        };
 
-        let validator = client.validator();
-        validator
+        client
+            .validator()
             .stream()
-            .memcpy_dtoh(validator.output(), &mut host_out)
+            .memcpy_dtoh(&output, &mut host_out)
             .expect("D2H");
 
         for i in 0..BATCH {

@@ -22,12 +22,12 @@
 
 #![cfg(target_os = "linux")]
 
+use crate::internal::uring::{drive_batch, on_ext4_or_xfs, statx_dio};
 use anyhow::{Context, Result, bail, ensure};
 use std::fs::File;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use tracing::warn;
 
 /// NVMe read opcode (`nvme_cmd_read`).
 const NVME_CMD_READ: u8 = 0x02;
@@ -220,8 +220,9 @@ pub struct NamespaceTarget {
     char_dev: PathBuf,
     nsid: u32,
     lba_bytes: u32,
-    /// Controller's maximum single-command transfer (MDTS, surfaced by
-    /// the driver as `max_hw_sectors_kb`).
+    /// Longest single command: the controller's MDTS (surfaced by the
+    /// driver as `max_hw_sectors_kb`), or less where the segment limit
+    /// cannot describe that much memory scattered page by page.
     max_transfer: u32,
     /// Byte offset of the filesystem's block device from namespace LBA 0.
     partition_start: u64,
@@ -230,11 +231,15 @@ pub struct NamespaceTarget {
 }
 
 impl NamespaceTarget {
-    /// Resolve the namespace behind `file`'s filesystem. `None` when the
-    /// device is not a plain NVMe namespace or partition of one (device
-    /// mapper, md, loop, network filesystems) or any geometry attribute is
+    /// Resolve the namespace behind `file`'s filesystem. `None` when a raw
+    /// read would not return the file's bytes (see [`stores_plain_bytes`]),
+    /// the device is not a plain NVMe namespace or partition of one (device
+    /// mapper, md, loop, network filesystems), or any geometry attribute is
     /// missing — passthrough is then unavailable, never guessed at.
     pub fn for_file(file: &File) -> Option<Self> {
+        if !on_ext4_or_xfs(file) || !stores_plain_bytes(&statx_dio(file)?, xflags(file)?) {
+            return None;
+        }
         let dev = file.metadata().ok()?.dev();
         let (major, minor) = (libc::major(dev), libc::minor(dev));
         let block_dir = std::fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")).ok()?;
@@ -263,11 +268,18 @@ impl NamespaceTarget {
         if nsid == 0 || lba_bytes < 512 || !lba_bytes.is_power_of_two() {
             return None;
         }
-        let max_transfer = u32::try_from(
-            read_sysfs_u64(&disk_dir.join("queue/max_hw_sectors_kb"))?.checked_mul(1024)?,
-        )
-        .ok()
-        .filter(|&b| b >= lba_bytes)?;
+        if !has_bare_blocks(disk_dir) {
+            return None;
+        }
+        // A transfer that starts mid-page touches one page more than it
+        // fills, and each page can be its own segment.
+        let segments = read_sysfs_u64(&disk_dir.join("queue/max_segments"))?;
+        let max_transfer = read_sysfs_u64(&disk_dir.join("queue/max_hw_sectors_kb"))?
+            .checked_mul(1024)?
+            .min(segments.saturating_sub(1).saturating_mul(4096));
+        let max_transfer = u32::try_from(max_transfer)
+            .ok()
+            .filter(|&b| b >= lba_bytes)?;
         let namespace_len = read_sysfs_u64(&disk_dir.join("size"))?.checked_mul(SYSFS_SECTOR)?;
 
         // The partition must be LBA-aligned and lie inside the namespace,
@@ -293,11 +305,6 @@ impl NamespaceTarget {
     pub fn lba_bytes(&self) -> u32 {
         self.lba_bytes
     }
-
-    /// Largest single transfer the controller accepts, in bytes.
-    pub fn max_transfer_bytes(&self) -> u32 {
-        self.max_transfer
-    }
 }
 
 /// `nvme<ctrl>n<ns>` → `ng<ctrl>n<ns>`. Hidden per-path disks
@@ -311,6 +318,46 @@ fn generic_char_name(disk: &str) -> Option<String> {
 
 fn read_sysfs_u64(path: &Path) -> Option<u64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// Whether the namespace's blocks carry data only. One formatted with
+/// metadata or protection information needs a second buffer per command,
+/// which these reads do not supply.
+fn has_bare_blocks(disk_dir: &Path) -> bool {
+    match read_sysfs_u64(&disk_dir.join("metadata_bytes")) {
+        Some(bytes) => bytes == 0,
+        // Older kernels name only the integrity profile. One built without
+        // integrity support exposes no capacity on such a namespace.
+        None => std::fs::read_to_string(disk_dir.join("integrity/format"))
+            .map_or(true, |format| format.trim() == "none"),
+    }
+}
+
+/// `FS_XFLAG_REALTIME`: the file's data is on XFS's realtime device, not the
+/// one `st_dev` names.
+const FS_XFLAG_REALTIME: u32 = 0x1;
+
+/// The file's extended flags (`FS_IOC_FSGETXATTR`).
+fn xflags(file: &File) -> Option<u32> {
+    // _IOR('X', 31, struct fsxattr), a 28-byte struct led by the flags.
+    const FS_IOC_FSGETXATTR: libc::c_ulong = 0x801c_581f;
+    let mut attr = [0u32; 7];
+    // SAFETY: `file` is a live fd and `attr` spans the ioctl's 28 bytes.
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FSGETXATTR, attr.as_mut_ptr()) };
+    (rc == 0).then_some(attr[0])
+}
+
+/// Whether the blocks FIEMAP reports hold the file's bytes as written.
+///
+/// Encrypted and compressed files keep other bytes on the device, and ext4
+/// does not flag encrypted extents. A file the kernel itself will not read
+/// directly (alignment 0: journaled data, inline data) may have its current
+/// contents elsewhere.
+fn stores_plain_bytes(st: &libc::statx, xflags: u32) -> bool {
+    let transformed = (libc::STATX_ATTR_ENCRYPTED | libc::STATX_ATTR_COMPRESSED) as u64;
+    st.stx_dio_offset_align != 0
+        && st.stx_attributes & transformed == 0
+        && xflags & FS_XFLAG_REALTIME == 0
 }
 
 /// One physical extent of a file: a logical byte range mapped to a
@@ -328,10 +375,10 @@ pub struct Extent {
 
 /// A file's logical→namespace map, resolved once via `FIEMAP`.
 ///
-/// Sound only for a file whose extents never move after mapping — the
-/// immutable feature store. A copy-on-write filesystem (btrfs, ZFS,
-/// bcachefs) can relocate blocks under a still-open fd, so [`Self::build`]
-/// refuses those.
+/// Sound only for a file whose extents never move after mapping: the
+/// immutable feature store on a filesystem that leaves blocks in place,
+/// which [`NamespaceTarget::for_file`] establishes. Do not defragment the
+/// file (`e4defrag`, `xfs_fsr`) while a store has it open.
 #[derive(Debug, Clone)]
 pub struct ExtentMap {
     /// Sorted by `logical`, non-overlapping, `physical` in namespace bytes.
@@ -386,18 +433,28 @@ impl ExtentMap {
         self.extents.len()
     }
 
-    /// Namespace byte offset backing `logical..logical + len`, or `None`
-    /// if the range crosses an extent boundary or leaves the file (the
-    /// caller then falls back).
-    pub fn resolve(&self, logical: u64, len: u64) -> Option<u64> {
-        let end = logical.checked_add(len)?;
+    /// Call `piece(namespace_offset, at, len)` for each contiguous part of
+    /// `logical..logical + len`, `at` being its position in the range.
+    /// Returns false if any of the range is unmapped, leaving the pieces
+    /// already reported meaningless.
+    pub fn pieces(&self, logical: u64, len: u64, mut piece: impl FnMut(u64, u64, u64)) -> bool {
+        let Some(end) = logical.checked_add(len) else {
+            return false;
+        };
         // First extent ending past `logical`; only it can contain the start.
-        let i = self
+        let first = self
             .extents
             .partition_point(|e| e.logical + e.length <= logical);
-        let e = self.extents.get(i)?;
-        (logical >= e.logical && end <= e.logical + e.length)
-            .then(|| e.physical + (logical - e.logical))
+        let mut at = logical;
+        for e in &self.extents[first..] {
+            if at == end || e.logical > at {
+                break;
+            }
+            let stop = end.min(e.logical + e.length);
+            piece(e.physical + (at - e.logical), at - logical, stop - at);
+            at = stop;
+        }
+        at == end
     }
 }
 
@@ -547,9 +604,9 @@ pub struct NvmeReader {
     ring: io_uring::IoUring<io_uring::squeue::Entry128, io_uring::cqueue::Entry32>,
 }
 
-/// Depth of the passthrough ring. Batches are submitted in chunks of this
-/// many commands, so one chunk is one device round-trip.
-const RING_ENTRIES: usize = 64;
+/// Submission depth of the passthrough ring; twice as many commands can be
+/// in flight, which stays under one hardware queue's tags (typically 1023).
+const RING_ENTRIES: u32 = 256;
 
 impl NvmeReader {
     /// Open `target`'s char device and prepare passthrough. An error means
@@ -583,7 +640,7 @@ impl NvmeReader {
 
         let ring =
             io_uring::IoUring::<io_uring::squeue::Entry128, io_uring::cqueue::Entry32>::builder()
-                .build(RING_ENTRIES as u32)
+                .build(RING_ENTRIES)
                 .context("passthrough ring (SQE128 + CQE32)")?;
         Ok(Self {
             dev,
@@ -594,17 +651,19 @@ impl NvmeReader {
         })
     }
 
+    /// Longest single request [`Self::read_batch`] accepts, in bytes.
+    pub fn max_transfer(&self) -> u32 {
+        self.max_transfer
+    }
+
     /// Read every `(device_off, buf, len)` request as one pipelined run of
     /// NVMe commands. Offsets and lengths must be LBA-aligned namespace
     /// byte offsets from an [`ExtentMap`].
     ///
-    /// The whole batch is in flight at once, up to the ring's depth, so a
-    /// gather costs one device round-trip per chunk rather than one per
-    /// row. Every submitted command is reaped before returning, on success
-    /// and on error alike: the drive DMAs into the caller's buffers, so
-    /// returning while a command is outstanding would let it land in memory
-    /// the caller has already reclaimed. Any nonzero completion — errno or
-    /// controller status — fails the batch.
+    /// The ring is kept full until the last command is submitted, and every
+    /// submitted command is reaped before returning, on success and on
+    /// error alike: the drive DMAs into the caller's buffers. Any nonzero
+    /// completion — errno or controller status — fails the batch.
     ///
     /// # Safety
     /// Each `buf` must point to at least `len` writable bytes and stay
@@ -612,12 +671,6 @@ impl NvmeReader {
     pub unsafe fn read_batch(&mut self, reqs: &[(u64, *mut u8, u32)]) -> Result<()> {
         use io_uring::{opcode, types};
 
-        if reqs.is_empty() {
-            return Ok(());
-        }
-
-        // Validate up front so a bad request never strands earlier
-        // commands in flight (see `command_for`).
         let commands = reqs
             .iter()
             .map(|&(off, buf, len)| {
@@ -625,79 +678,35 @@ impl NvmeReader {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        // A completion left over from an aborted batch indexes a request
-        // slice that no longer exists; counting it here would let this
-        // batch return before its own commands land.
-        let stale = self.ring.completion().count();
-        if stale > 0 {
-            warn!("NVMe passthrough: discarded {stale} stale completions");
-        }
-
         let fd = types::Fd(self.dev.as_raw_fd());
         let mut first_err: Option<anyhow::Error> = None;
-
-        for (chunk, req_chunk) in commands.chunks(RING_ENTRIES).zip(reqs.chunks(RING_ENTRIES)) {
-            let mut submitted = 0usize;
-            for (i, cmd) in chunk.iter().enumerate() {
-                let entry = opcode::UringCmd80::new(fd, NVME_URING_CMD_IO)
-                    .cmd(cmd_bytes(cmd))
-                    .build()
-                    .user_data(i as u64);
-                let mut sq = self.ring.submission();
-                // SAFETY: the destination buffers are the caller's, valid
-                // for the duration of this call, and the drain below runs
-                // before it returns. The chunk is sized to the ring, so
-                // the push cannot fail for lack of space.
-                let pushed = unsafe { sq.push(&entry) };
-                pushed.expect("chunk is sized to the ring's entry count");
-                submitted += 1;
-            }
-
-            // Drain unconditionally: `submitted` commands are visible to
-            // the kernel and each produces exactly one completion.
-            let mut completed = 0usize;
-            let mut wait_failures = 0u32;
-            while completed < submitted {
-                match self.ring.submit_and_wait(1) {
-                    Ok(_) => wait_failures = 0,
-                    Err(e) => {
-                        // Transient errnos (EINTR/EAGAIN) clear on retry.
-                        // A persistent failure means quiescence cannot be
-                        // established, and returning would hand the drive
-                        // memory the caller is free to reuse.
-                        wait_failures += 1;
-                        if wait_failures >= 1000 {
-                            tracing::error!(
-                                error = %e,
-                                completed,
-                                submitted,
-                                "NVMe passthrough drain failed persistently; aborting to \
-                                 keep the device from writing into reclaimed memory"
-                            );
-                            std::process::abort();
-                        }
-                        continue;
+        // SAFETY: the caller keeps every destination valid for this call,
+        // and the closures only index the batch and build errors.
+        unsafe {
+            drive_batch(
+                &mut self.ring,
+                false,
+                commands.len(),
+                |i| {
+                    opcode::UringCmd80::new(fd, NVME_URING_CMD_IO)
+                        .cmd(cmd_bytes(&commands[i]))
+                        .build()
+                        .user_data(i as u64)
+                },
+                |cqe| {
+                    if let Some(failure) = PassthruFailure::from_cqe_result(cqe.result()) {
+                        first_err.get_or_insert_with(|| {
+                            let off = reqs.get(cqe.user_data() as usize).map_or(0, |r| r.0);
+                            anyhow::anyhow!(
+                                "NVMe passthrough read at namespace byte {off} failed: {failure}"
+                            )
+                        });
                     }
-                }
-                for cqe in self.ring.completion() {
-                    completed += 1;
-                    if let Some(failure) = PassthruFailure::from_cqe_result(cqe.result())
-                        && first_err.is_none()
-                    {
-                        let idx = cqe.user_data() as usize;
-                        let off = req_chunk.get(idx).map_or(0, |&(off, _, _)| off);
-                        first_err = Some(anyhow::anyhow!(
-                            "NVMe passthrough read at namespace byte {off} failed: {failure}"
-                        ));
-                    }
-                }
-            }
+                    first_err.is_none()
+                },
+            );
         }
-
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        first_err.map_or(Ok(()), Err)
     }
 }
 
@@ -855,36 +864,44 @@ mod tests {
         }
     }
 
+    /// The pieces of a range, or `None` where part of it is unmapped.
+    fn pieces(map: &ExtentMap, logical: u64, len: u64) -> Option<Vec<(u64, u64, u64)>> {
+        let mut out = Vec::new();
+        map.pieces(logical, len, |phys, at, len| out.push((phys, at, len)))
+            .then_some(out)
+    }
+
     #[test]
-    fn extent_map_resolve_within_extent() {
+    fn ranges_split_at_extent_boundaries_and_refuse_holes() {
+        let extent = |logical, physical, length| Extent {
+            logical,
+            physical,
+            length,
+        };
         let map = ExtentMap::place(
             vec![
-                Extent {
-                    logical: 8192,
-                    physical: 5_000_000,
-                    length: 8192,
-                },
-                Extent {
-                    logical: 0,
-                    physical: 1_000_000,
-                    length: 8192,
-                },
+                extent(8192, 5_000_000, 8192),
+                extent(0, 1_000_000, 8192),
+                // A hole at 16384..20480.
+                extent(20480, 9_000_000, 4096),
             ],
             0,
             u64::MAX,
         )
         .unwrap();
-        // Row fully inside extent 0.
-        assert_eq!(map.resolve(512, 512), Some(1_000_512));
-        assert_eq!(map.resolve(0, 8192), Some(1_000_000));
-        // Row fully inside extent 1.
-        assert_eq!(map.resolve(8192, 4096), Some(5_000_000));
-        assert_eq!(map.resolve(12288, 4096), Some(5_004_096));
-        // Row straddling the boundary → None (caller falls back).
-        assert_eq!(map.resolve(8000, 512), None);
-        // Past EOF → None.
-        assert_eq!(map.resolve(16384, 1), None);
-        assert_eq!(map.resolve(u64::MAX, 2), None);
+        assert_eq!(pieces(&map, 512, 512), Some(vec![(1_000_512, 0, 512)]));
+        assert_eq!(pieces(&map, 0, 8192), Some(vec![(1_000_000, 0, 8192)]));
+        assert_eq!(pieces(&map, 12288, 4096), Some(vec![(5_004_096, 0, 4096)]));
+        // Straddling two extents: one piece from each, in order.
+        assert_eq!(
+            pieces(&map, 8000, 512),
+            Some(vec![(1_008_000, 0, 192), (5_000_000, 192, 320)])
+        );
+        // Into a hole, inside one, past the last extent, and overflowing.
+        assert_eq!(pieces(&map, 16000, 1024), None);
+        assert_eq!(pieces(&map, 16384, 512), None);
+        assert_eq!(pieces(&map, 24576, 1), None);
+        assert_eq!(pieces(&map, u64::MAX, 2), None);
     }
 
     #[test]
@@ -897,12 +914,34 @@ mod tests {
             length: 65536,
         }];
         let map = ExtentMap::place(raw.clone(), 2048 * 512, 1 << 30).unwrap();
-        assert_eq!(map.resolve(4096, 4096), Some(2048 * 512 + 4096));
+        assert_eq!(
+            pieces(&map, 4096, 4096),
+            Some(vec![(2048 * 512 + 4096, 0, 4096)])
+        );
 
         // An extent reaching past the partition's end is refused rather
         // than read from whatever follows it.
         let err = ExtentMap::place(raw, 2048 * 512, 32768).unwrap_err();
         assert!(err.to_string().contains("past the"), "{err}");
+    }
+
+    /// Only a file whose blocks hold its bytes verbatim may be read raw.
+    #[test]
+    fn files_the_device_stores_differently_are_refused() {
+        // SAFETY: an all-zero statx is a valid value.
+        let mut plain: libc::statx = unsafe { std::mem::zeroed() };
+        plain.stx_dio_offset_align = 512;
+        assert!(stores_plain_bytes(&plain, 0));
+        assert!(!stores_plain_bytes(&plain, FS_XFLAG_REALTIME));
+
+        for attr in [libc::STATX_ATTR_ENCRYPTED, libc::STATX_ATTR_COMPRESSED] {
+            let mut st = plain;
+            st.stx_attributes = attr as u64;
+            assert!(!stores_plain_bytes(&st, 0), "attribute {attr:#x}");
+        }
+        let mut no_dio = plain;
+        no_dio.stx_dio_offset_align = 0;
+        assert!(!stores_plain_bytes(&no_dio, 0));
     }
 
     fn write(path: &Path, value: &str) {
@@ -918,6 +957,7 @@ mod tests {
         write(&disk.join("size"), &format!("{}\n", 1u64 << 21)); // 1 GiB
         write(&disk.join("queue/logical_block_size"), &format!("{lba}\n"));
         write(&disk.join("queue/max_hw_sectors_kb"), "512\n");
+        write(&disk.join("queue/max_segments"), "256\n");
         let part = disk.join("nvme0n1p3");
         write(&part.join("partition"), "3\n");
         write(&part.join("start"), "2048\n");
@@ -935,7 +975,7 @@ mod tests {
         assert_eq!(t.char_dev, dev.join("ng0n1"));
         assert_eq!(t.nsid, 1);
         assert_eq!(t.lba_bytes(), 4096);
-        assert_eq!(t.max_transfer_bytes(), 512 * 1024);
+        assert_eq!(t.max_transfer, 512 * 1024);
         assert_eq!(t.partition_start, 2048 * 512);
         assert_eq!(t.partition_len, 1048576 * 512);
 
@@ -955,6 +995,12 @@ mod tests {
         std::fs::remove_file(disk.join("queue/logical_block_size")).unwrap();
         assert!(NamespaceTarget::from_sysfs(&disk, &dev).is_none());
 
+        // No segment limit published: a long command could be refused.
+        let root = tempfile::tempdir().unwrap();
+        let disk = fixture_namespace(root.path(), 4096);
+        std::fs::remove_file(disk.join("queue/max_segments")).unwrap();
+        assert!(NamespaceTarget::from_sysfs(&disk, &dev).is_none());
+
         // A partition not aligned to a 4096-byte LBA cannot be addressed.
         let root = tempfile::tempdir().unwrap();
         let disk = fixture_namespace(root.path(), 4096);
@@ -966,6 +1012,34 @@ mod tests {
         let disk = fixture_namespace(root.path(), 512);
         write(&disk.join("nvme0n1p3/size"), &format!("{}\n", 1u64 << 21));
         assert!(NamespaceTarget::from_sysfs(&disk.join("nvme0n1p3"), &dev).is_none());
+    }
+
+    #[test]
+    fn transfers_fit_the_segment_limit_page_by_page() {
+        let root = tempfile::tempdir().unwrap();
+        let disk = fixture_namespace(root.path(), 512);
+        write(&disk.join("queue/max_segments"), "33\n");
+        let t = NamespaceTarget::from_sysfs(&disk, &root.path().join("dev")).unwrap();
+        // 33 pages hold a 32-page transfer that starts mid-page.
+        assert_eq!(t.max_transfer, 32 * 4096);
+    }
+
+    #[test]
+    fn namespaces_with_block_metadata_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let dev = root.path().join("dev");
+        let disk = fixture_namespace(root.path(), 4096);
+        let resolves = |disk: &Path| NamespaceTarget::from_sysfs(disk, &dev).is_some();
+
+        write(&disk.join("integrity/format"), "T10-DIF-TYPE1-CRC\n");
+        assert!(!resolves(&disk), "protection information");
+        write(&disk.join("integrity/format"), "none\n");
+        assert!(resolves(&disk));
+        // The byte count is authoritative where the kernel publishes it.
+        write(&disk.join("metadata_bytes"), "8\n");
+        assert!(!resolves(&disk), "8 metadata bytes per block");
+        write(&disk.join("metadata_bytes"), "0\n");
+        assert!(resolves(&disk));
     }
 
     #[test]
@@ -991,7 +1065,7 @@ mod tests {
             Ok(extents) => {
                 let map = ExtentMap::place(extents, 0, u64::MAX).unwrap();
                 assert!(map.extent_count() >= 1, "a 256 KiB file has ≥1 extent");
-                assert!(map.resolve(0, 4096).is_some());
+                assert!(pieces(&map, 0, 4096).is_some());
             }
             Err(e) => eprintln!("FIEMAP unavailable on this fs ({e}); skipping"),
         }

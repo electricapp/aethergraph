@@ -18,8 +18,8 @@
 //! with external systems (e.g. CUDA host pinning, mlock) without coupling
 //! the allocator to any specific domain.
 
+use crate::mapping::{Mapping, runtime_page_size};
 use std::num::NonZeroUsize;
-use std::ptr::NonNull;
 // The free-list atomics are aliased to loom's under `--cfg loom` so the
 // `loom_lockfree` test model-checks the real `FreeList` code rather than a copy.
 // Off by default; production builds use the std atomics.
@@ -35,34 +35,51 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 ///
 /// Hooks run only at startup/shutdown — never in the hot path.
 pub trait MemoryHook: Send + Sync {
-    /// Called once after the memory region is allocated and pre-faulted.
+    /// Apply this hook to a new region.
     ///
     /// Return `Ok(())` if registration succeeded, `Err` to indicate failure.
-    /// A failed hook does not abort allocation; the ring buffer is still
-    /// returned, but callers may inspect the `Vec<HookFailure>` returned by
-    /// the constructor to react.
+    /// A failed hook does not abort allocation; the region is still
+    /// returned, along with the errors for the caller to react to.
     fn on_alloc(&self, ptr: *mut u8, size: usize) -> Result<(), HookError>;
 
-    /// Called once before the memory region is freed.
+    /// Undo a successful [`Self::on_alloc`], given the same range. Called
+    /// exactly once per success and never after a failure, in reverse order
+    /// of the successes.
     fn on_dealloc(&self, ptr: *mut u8, size: usize);
 
-    /// Which byte range [`Self::on_alloc`] and [`Self::on_dealloc`] cover.
+    /// Which byte range this hook covers, and so when it runs.
     fn span(&self) -> HookSpan {
         HookSpan::Slots
     }
 }
 
-/// The range a [`MemoryHook`] is handed.
-///
-/// The huge-page path rounds the mapping up to 2 MiB, past the last slot.
-/// Registration (pinning, MRs) should cover only the slots; a policy that
-/// splits the VMA at the range's ends (`mbind`) must cover the whole
-/// mapping, because a hugetlb VMA cannot split inside a huge page.
+/// Lets a caller keep a handle to a hook it installs, e.g. to read the keys
+/// an RDMA registration produced.
+impl<T: MemoryHook + ?Sized> MemoryHook for std::sync::Arc<T> {
+    fn on_alloc(&self, ptr: *mut u8, size: usize) -> Result<(), HookError> {
+        (**self).on_alloc(ptr, size)
+    }
+
+    fn on_dealloc(&self, ptr: *mut u8, size: usize) {
+        (**self).on_dealloc(ptr, size);
+    }
+
+    fn span(&self) -> HookSpan {
+        (**self).span()
+    }
+}
+
+/// The range a [`MemoryHook`] is handed, which also fixes its phase: every
+/// `Mapping` hook runs before any `Slots` hook. Within a phase, hooks run in
+/// the order given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookSpan {
-    /// `[base, base + addressable_size)`: the slots.
+    /// `[base, base + addressable_size)`: registration (pinning, MRs), over
+    /// populated pages at their final address.
     Slots,
-    /// `[base, base + total_size)`: the whole mapping.
+    /// `[base, base + total_size)`: placement policy, over whole pages none
+    /// of which is faulted in yet. May be undone and applied to a second
+    /// mapping if the first cannot be populated.
     Mapping,
 }
 
@@ -127,27 +144,6 @@ impl std::fmt::Display for RingBuilderError {
 
 impl std::error::Error for RingBuilderError {}
 
-/// Thread-safe pointer wrapper for shared memory regions.
-///
-/// Wraps `NonNull<u8>` and implements both `Send` and `Sync`, making it safe to
-/// share references to the underlying memory across threads.
-///
-/// # Safety
-/// The caller must ensure the pointed-to memory:
-/// - Remains valid for the lifetime of all references
-/// - Has appropriate synchronization for concurrent access (e.g., backpressure)
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy)]
-struct SyncPtr(NonNull<u8>);
-
-// SAFETY: SyncPtr is designed for memory regions where:
-// - The memory is owned/managed by the containing struct (SharedMemoryRing)
-// - Concurrent access is controlled externally (backpressure + atomic counter)
-// - The memory lifetime exceeds all references (static allocation at startup)
-unsafe impl Send for SyncPtr {}
-// SAFETY: Same rationale as Send.
-unsafe impl Sync for SyncPtr {}
-
 /// Isolates a hot, frequently-CAS'd atomic on its own cache line so it does
 /// not share one with the cold read-only ring fields (`slot_size`,
 /// `slot_count`, `hooks`, `next_free`). Without this, every successful free-list
@@ -170,32 +166,6 @@ impl<T> std::ops::Deref for CachePadded<T> {
         &self.0
     }
 }
-
-/// Minimum regular page size (4 KiB). The actual alignment used for the
-/// allocation is `max(sysconf(_SC_PAGESIZE), PAGE_SIZE)`, resolved once in
-/// `new()` so DMA paths never round to less than the kernel page size.
-pub const PAGE_SIZE: usize = 4096;
-
-/// Query the OS page size, clamped to at least [`PAGE_SIZE`].
-///
-/// `sysconf(_SC_PAGESIZE)` can return a value smaller than 4 KiB only on
-/// exotic configurations; we floor at [`PAGE_SIZE`] so DMA alignment is never
-/// weaker than the documented 4 KiB. A non-positive return (error) also falls
-/// back to [`PAGE_SIZE`].
-fn runtime_page_size() -> usize {
-    // SAFETY: sysconf with a valid name has no preconditions and no side effects.
-    let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if raw > 0 {
-        (raw as usize).max(PAGE_SIZE)
-    } else {
-        PAGE_SIZE
-    }
-}
-
-/// Huge page size (2 MiB on x86_64 Linux). Only used by the huge-page path,
-/// which is compiled out under miri, so the gate matches `try_alloc_huge`.
-#[cfg(all(target_os = "linux", not(miri)))]
-const HUGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
 
 /// Sentinel for free list end.
 const FREE_LIST_EMPTY: u32 = u32::MAX;
@@ -271,10 +241,9 @@ const fn unpack_free_head(value: u64) -> (u32, u32) {
 pub struct FreeList {
     /// Free-list head with ABA tag, isolated on its own cache line.
     head: CachePadded<AtomicU64>,
-    /// `next[i]` is the next free index after `i` (or `FREE_LIST_EMPTY`).
+    /// `next[i]` is the next free index after `i`, `FREE_LIST_EMPTY`, or
+    /// `FREE_LIST_LEASED`. One entry per slot.
     next: Box<[AtomicU32]>,
-    /// Number of slots; also the valid index bound.
-    slot_count: usize,
 }
 
 impl FreeList {
@@ -303,7 +272,6 @@ impl FreeList {
         Self {
             head: CachePadded(AtomicU64::new(pack_free_head(0, 0))),
             next: next.into_boxed_slice(),
-            slot_count,
         }
     }
 
@@ -318,17 +286,7 @@ impl FreeList {
                 return None;
             }
 
-            // A valid free-list head is always an in-range slot index. An
-            // out-of-range value here means the head was corrupted; surface it
-            // in tests rather than letting `get` return `None` and masquerade
-            // as "ring full".
-            debug_assert!(
-                (head as usize) < self.slot_count,
-                "acquire: corrupt free-list head {head} >= slot_count {}",
-                self.slot_count
-            );
-
-            let next_cell = self.next.get(head as usize)?;
+            let next_cell = &self.next[head as usize];
             let next = next_cell.load(Ordering::Relaxed);
             let new_state = pack_free_head(next, tag.wrapping_add(1));
 
@@ -351,20 +309,56 @@ impl FreeList {
         }
     }
 
-    /// Release a slot index back to the free list.
-    ///
-    /// The singleton case of [`release_many`](Self::release_many): the
-    /// one-element chain degenerates to `first == last`, so it shares the
-    /// validate + splice-CAS machinery. Out-of-range indices are skipped
-    /// (with a debug assertion); the runtime check protects against silent
-    /// memory corruption.
+    /// Lease up to `n` slots with one head CAS, appending them to `out`.
+    /// Returns how many were leased: fewer than `n` only once the list ran
+    /// out.
+    pub fn acquire_many(&self, n: usize, out: &mut Vec<usize>) -> usize {
+        let start = out.len();
+        let mut backoff = Backoff::new();
+        loop {
+            let state = self.head.load(Ordering::Acquire);
+            let (mut index, tag) = unpack_free_head(state);
+            // Both sentinels are out of range, so either one ends the walk. A
+            // concurrent mutation can redirect it, but also bumps the tag:
+            // the CAS below only accepts an undisturbed chain.
+            while out.len() - start < n
+                && let Some(next) = self.next.get(index as usize)
+            {
+                out.push(index as usize);
+                index = next.load(Ordering::Relaxed);
+            }
+            let leased = out.len() - start;
+            if leased == 0 {
+                return 0;
+            }
+            let new_state = pack_free_head(index, tag.wrapping_add(1));
+            if self
+                .head
+                .compare_exchange_weak(state, new_state, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                // As in `acquire`: only this lease's release reads these.
+                for &i in &out[start..] {
+                    self.next[i].store(FREE_LIST_LEASED, Ordering::Relaxed);
+                }
+                return leased;
+            }
+            out.truncate(start);
+            // The reload may return the same stale head forever in the model;
+            // a yield tells it that this retry waits on a peer.
+            #[cfg(loom)]
+            loom::thread::yield_now();
+            backoff.spin();
+        }
+    }
+
+    /// Release a slot index back to the free list: the one-element case of
+    /// [`release_many`](Self::release_many).
     ///
     /// # Panics
     /// Panics if the slot is not currently leased — a double release, or an
     /// index that never came from [`acquire`](Self::acquire). Pushing such an
-    /// index would corrupt the Treiber stack (e.g. into a self-loop that
-    /// leases one slot to two holders), so the protocol violation fails fast
-    /// instead.
+    /// index would lease one slot to two holders.
     #[inline]
     pub fn release(&self, index: usize) {
         self.release_many(std::slice::from_ref(&index));
@@ -375,44 +369,52 @@ impl FreeList {
     /// The indices are linked into a private chain first, then the whole
     /// chain is spliced onto the stack atomically — a per-packet ingest
     /// loop releasing a completion batch pays one contended CAS per batch
-    /// instead of one per frame. Out-of-range indices are skipped (with a
-    /// debug assertion), matching [`release`](Self::release).
+    /// instead of one per frame.
     ///
     /// # Panics
-    /// Panics if any in-range index is not currently leased, or appears
-    /// twice in `indices` — either would corrupt the Treiber stack.
+    /// Panics at the first index that is out of range, not currently leased,
+    /// or repeated in `indices`. Entries ahead of it are released, it and
+    /// the rest are left as they were, and the list stays usable.
     pub fn release_many(&self, indices: &[usize]) {
-        // Validate and link indices[i] -> indices[i+1] (skipping invalid
-        // entries). The chain is private until the CAS publishes it, so
-        // these stores are Relaxed.
-        let mut first: Option<usize> = None;
-        let mut prev: Option<usize> = None;
+        // Link indices[i] -> indices[i+1]. The chain is private until the CAS
+        // publishes it, so these stores are Relaxed.
+        let mut chain: Option<(usize, usize)> = None;
+        let mut rejected = None;
         for &index in indices {
-            if index >= self.slot_count {
-                debug_assert!(
-                    false,
-                    "release_many: index {index} >= slot_count {}",
-                    self.slot_count
-                );
-                continue;
+            // Compare before writing: a slot that is not leased may be linked
+            // into the live list.
+            let leased = self.next.get(index).is_some_and(|slot| {
+                slot.compare_exchange(
+                    FREE_LIST_LEASED,
+                    FREE_LIST_EMPTY,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            });
+            if !leased {
+                rejected = Some(index);
+                break;
             }
-            let slot = &self.next[index];
-            let observed = slot.swap(FREE_LIST_EMPTY, Ordering::Relaxed);
-            assert_eq!(
-                observed, FREE_LIST_LEASED,
-                "release_many: slot {index} is not leased (double release, duplicate, or foreign index)"
-            );
-            if let Some(p) = prev {
-                self.next[p].store(index as u32, Ordering::Relaxed);
-            } else {
-                first = Some(index);
-            }
-            prev = Some(index);
+            chain = Some(match chain {
+                Some((first, last)) => {
+                    self.next[last].store(index as u32, Ordering::Relaxed);
+                    (first, index)
+                }
+                None => (index, index),
+            });
         }
-        let (Some(first), Some(last)) = (first, prev) else {
-            return;
-        };
+        if let Some((first, last)) = chain {
+            self.splice(first, last);
+        }
+        if let Some(index) = rejected {
+            panic!("release_many: slot {index} is not leased (double release or foreign index)");
+        }
+    }
 
+    /// Push the private chain `first -> ... -> last` onto the stack.
+    #[inline]
+    fn splice(&self, first: usize, last: usize) {
         let mut backoff = Backoff::new();
         loop {
             let state = self.head.load(Ordering::Acquire);
@@ -434,43 +436,30 @@ impl FreeList {
 
 /// A page-aligned region of fixed-size slots addressed by position.
 ///
-/// Owns the allocation (huge pages when the kernel grants them, regular
-/// pages otherwise) and the [`MemoryHook`]s registered on it. Tables that
-/// address slots by index — the RDMA feature table — use it directly; a
+/// Owns the mapping (huge pages when the kernel grants them, regular pages
+/// otherwise) and the [`MemoryHook`]s applied to it. Tables that address
+/// slots by index — the RDMA feature table — use it directly; a
 /// [`SharedMemoryRing`] layers a free list on top for lease/release use.
 ///
 /// # Invariants
 /// - `slot_size` is a multiple of the slot alignment the region was built
-///   with: the page size by default (which UMEM/DMA callers rely on), or the
-///   caller's power-of-two stride
-/// - `total_size` is the byte count passed to mmap/alloc, which may exceed
-///   `slot_count * slot_size` on the huge-page path due to the 2 MiB
-///   rounding. Callers using `total_size` for FFI registration must pass the
-///   same value to deregistration.
+///   with: the page size by default, or the caller's power-of-two stride
+/// - `total_size` is the size of the mapping: `slot_count * slot_size`
+///   rounded up to whole pages. Callers using it for FFI registration must
+///   pass the same value to deregistration.
 ///
 /// # Thread Safety
-/// `Send + Sync` is derived from `SyncPtr`: the region owns its memory
-/// exclusively, and what callers store in the slots is theirs to
-/// synchronize.
+/// The region owns its memory exclusively, and what callers store in the
+/// slots is theirs to synchronize.
 pub struct SlotRegion {
-    /// Base pointer to the allocated memory region.
-    ptr: SyncPtr,
-    /// Bytes the OS gave us. May exceed `slot_count * slot_size` on the
-    /// huge-page path due to 2 MiB alignment.
-    total_size: usize,
-    /// Bytes covered by addressable slots. Always == `slot_count * slot_size`.
-    addressable_size: usize,
+    mapping: Mapping,
     /// Actual slot size after alignment (>= requested size, a multiple of
     /// the region's slot alignment)
     slot_size: usize,
-    /// Page alignment used for the allocation (`max(sysconf page, PAGE_SIZE)`).
-    /// Stored so `Drop` reconstructs the exact `Layout` passed to `alloc`.
-    page_align: usize,
     slot_count: usize,
-    #[cfg(target_os = "linux")]
-    uses_huge_pages: bool,
-    /// Post-allocation hooks (CUDA pinning, mlock, etc.)
     hooks: Vec<Box<dyn MemoryHook>>,
+    /// Indices into `hooks` of those in effect, in the order they ran.
+    installed: Vec<usize>,
 }
 
 impl SlotRegion {
@@ -501,206 +490,82 @@ impl SlotRegion {
             return Err(RingBuilderError::InvalidSlotSize("slot_size must be > 0"));
         }
         if let Some(align) = slot_align
-            && !align.get().is_power_of_two()
+            && !align.is_power_of_two()
         {
             return Err(RingBuilderError::InvalidSlotAlign(
                 "slot_align must be a power of two",
             ));
         }
 
-        // Resolve the real page size once. The allocation base is always
-        // aligned to it (floored at PAGE_SIZE so DMA alignment is never
-        // weaker than 4 KiB); the per-slot stride uses `slot_align` when
-        // given.
-        let page_align = runtime_page_size();
-        let stride_align = slot_align.map_or(page_align, NonZeroUsize::get);
-
-        // Align slot_size to the stride boundary using checked arithmetic.
-        let aligned_slot_size = slot_size
-            .checked_add(stride_align - 1)
-            .ok_or(RingBuilderError::SizeOverflow)?
-            & !(stride_align - 1);
-
-        let addressable_size = slot_count
-            .checked_mul(aligned_slot_size)
+        let stride_align = slot_align.map_or_else(runtime_page_size, NonZeroUsize::get);
+        let slot_size = slot_size
+            .checked_next_multiple_of(stride_align)
+            .ok_or(RingBuilderError::SizeOverflow)?;
+        let bytes = slot_count
+            .checked_mul(slot_size)
             .ok_or(RingBuilderError::SizeOverflow)?;
 
-        #[cfg(feature = "tracing")]
-        tracing::info!(
-            slot_count,
-            requested_slot_size = slot_size,
-            aligned_slot_size,
-            total_mb = addressable_size / (1024 * 1024),
-            "Allocating shared memory region"
-        );
-
-        // Try huge pages on Linux; fall back to regular pages. Skipped under
-        // miri, which cannot execute the mmap syscall — the regular std-alloc
-        // path below is what miri exercises.
-        #[cfg(all(target_os = "linux", not(miri)))]
-        let hooks = match Self::try_alloc_huge(
-            slot_count,
-            aligned_slot_size,
-            addressable_size,
-            page_align,
-            hooks,
-        ) {
-            Ok(result) => return Ok(result),
-            Err(hooks) => {
-                #[cfg(feature = "tracing")]
-                tracing::warn!(
-                    total_mb = addressable_size / (1024 * 1024),
-                    "Huge page allocation failed, falling back to 4 KiB pages (expect higher TLB pressure)"
-                );
-                hooks
-            }
+        let mapping = match Mapping::huge(bytes) {
+            Some(mapping) => mapping,
+            None => Mapping::regular(bytes)?,
         };
-
-        Self::try_alloc_regular(
-            slot_count,
-            aligned_slot_size,
-            addressable_size,
-            page_align,
-            hooks,
-        )
-    }
-
-    /// Try to allocate using huge pages (Linux only).
-    /// Returns `Err(hooks)` on failure so they can be reused by the fallback path.
-    #[cfg(all(target_os = "linux", not(miri)))]
-    #[allow(clippy::type_complexity)]
-    fn try_alloc_huge(
-        slot_count: usize,
-        slot_size: usize,
-        addressable_size: usize,
-        page_align: usize,
-        hooks: Vec<Box<dyn MemoryHook>>,
-    ) -> Result<(Self, Vec<HookError>), Vec<Box<dyn MemoryHook>>> {
-        use libc::{
-            MAP_ANONYMOUS, MAP_FAILED, MAP_HUGETLB, MAP_POPULATE, MAP_PRIVATE, PROT_READ,
-            PROT_WRITE, mmap,
-        };
-
-        // Round up to huge page boundary using checked arithmetic.
-        let alloc_size = match addressable_size.checked_add(HUGE_PAGE_SIZE - 1) {
-            Some(s) => s & !(HUGE_PAGE_SIZE - 1),
-            None => return Err(hooks),
-        };
-
-        let map_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE;
-
-        // SAFETY: mmap with MAP_ANONYMOUS creates a new private anonymous mapping
-        // backed by huge pages; ptr is either valid for `alloc_size` bytes or MAP_FAILED.
-        let ptr = unsafe {
-            mmap(
-                std::ptr::null_mut(),
-                alloc_size,
-                PROT_READ | PROT_WRITE,
-                map_flags,
-                -1,
-                0,
-            )
-        };
-
-        if ptr == MAP_FAILED || ptr.is_null() {
-            return Err(hooks);
-        }
-
-        let Some(non_null) = NonNull::new(ptr as *mut u8) else {
-            return Err(hooks);
-        };
-        let ptr = SyncPtr(non_null);
-
-        // MAP_POPULATE pre-faults every page in the kernel, so the manual
-        // prefault loop is only needed when that flag is absent.
-        if map_flags & MAP_POPULATE == 0 {
-            let num_pages = alloc_size / HUGE_PAGE_SIZE;
-            prefault_pages(ptr.0.as_ptr(), num_pages, HUGE_PAGE_SIZE);
-        }
-
-        #[cfg(feature = "tracing")]
-        tracing::info!(
-            alloc_size,
-            addressable_size,
-            "Region allocated with huge pages"
-        );
-
-        let region = Self {
-            ptr,
-            total_size: alloc_size,
-            addressable_size,
+        let mut region = Self {
+            mapping,
             slot_size,
-            page_align,
             slot_count,
-            uses_huge_pages: true,
             hooks,
+            installed: Vec::new(),
         };
-        let failures = region.run_alloc_hooks();
-        Ok((region, failures))
-    }
 
-    /// Allocate using regular pages.
-    fn try_alloc_regular(
-        slot_count: usize,
-        slot_size: usize,
-        addressable_size: usize,
-        page_align: usize,
-        hooks: Vec<Box<dyn MemoryHook>>,
-    ) -> Result<(Self, Vec<HookError>), RingBuilderError> {
-        use std::alloc::{Layout, alloc_zeroed};
-
-        let layout = Layout::from_size_align(addressable_size, page_align)
-            .map_err(|_| RingBuilderError::SizeOverflow)?;
-
-        // Zeroed so every slot byte is initialized before the first lease —
-        // safe accessors like `RingSlot::as_slice` may expose unwritten bytes.
-        // The huge-page mmap path gets the same guarantee from the kernel.
-        // SAFETY: layout is non-zero (slot_count >= 1, aligned_slot_size > 0) and
-        // page_align is a power of two (a page size floored at PAGE_SIZE);
-        // alloc_zeroed is sound.
-        let raw = unsafe { alloc_zeroed(layout) };
-        let Some(non_null) = NonNull::new(raw) else {
-            return Err(RingBuilderError::AllocationFailed);
-        };
-        let ptr = SyncPtr(non_null);
-
-        let num_pages = addressable_size / page_align;
-        prefault_pages(ptr.0.as_ptr(), num_pages, page_align);
+        // Placement first, so the first touch already lands each page where
+        // the policy wants it, then registration over populated pages.
+        let mut failures = region.install(HookSpan::Mapping);
+        while !region.mapping.populate(!region.installed.is_empty()) {
+            #[cfg(feature = "tracing")]
+            tracing::warn!(
+                bytes,
+                "huge pages reserved but not available; using regular pages"
+            );
+            region.uninstall();
+            region.mapping = Mapping::regular(bytes)?;
+            failures = region.install(HookSpan::Mapping);
+        }
+        failures.extend(region.install(HookSpan::Slots));
 
         #[cfg(feature = "tracing")]
-        tracing::info!(addressable_size, "Region allocated with regular pages");
-
-        let region = Self {
-            ptr,
-            total_size: addressable_size,
-            addressable_size,
-            slot_size,
-            page_align,
-            slot_count,
-            #[cfg(target_os = "linux")]
-            uses_huge_pages: false,
-            hooks,
-        };
-        let failures = region.run_alloc_hooks();
+        tracing::info!(?region, "allocated slot region");
         Ok((region, failures))
     }
 
     /// Bytes a hook of `span` covers.
     fn span_len(&self, span: HookSpan) -> usize {
         match span {
-            HookSpan::Slots => self.addressable_size,
-            HookSpan::Mapping => self.total_size,
+            HookSpan::Slots => self.addressable_size(),
+            HookSpan::Mapping => self.total_size(),
         }
     }
 
-    fn run_alloc_hooks(&self) -> Vec<HookError> {
-        self.hooks
-            .iter()
-            .filter_map(|hook| {
-                hook.on_alloc(self.ptr.0.as_ptr(), self.span_len(hook.span()))
-                    .err()
-            })
-            .collect()
+    /// Run every hook of `span`, returning what failed.
+    fn install(&mut self, span: HookSpan) -> Vec<HookError> {
+        let (base, len) = (self.base_addr(), self.span_len(span));
+        let mut failures = Vec::new();
+        for (i, hook) in self.hooks.iter().enumerate() {
+            if hook.span() == span {
+                match hook.on_alloc(base, len) {
+                    Ok(()) => self.installed.push(i),
+                    Err(e) => failures.push(e),
+                }
+            }
+        }
+        failures
+    }
+
+    /// Undo every hook in effect, last first.
+    fn uninstall(&mut self) {
+        while let Some(i) = self.installed.pop() {
+            let hook = &self.hooks[i];
+            hook.on_dealloc(self.base_addr(), self.span_len(hook.span()));
+        }
     }
 
     /// Pointer to slot `index`, unchecked.
@@ -709,7 +574,7 @@ impl SlotRegion {
         debug_assert!(index < self.slot_count);
         // SAFETY: callers pass `index < slot_count`, so the offset stays
         // within the allocation.
-        unsafe { self.ptr.0.as_ptr().add(index * self.slot_size) }
+        unsafe { self.base_addr().add(index * self.slot_size) }
     }
 
     /// Raw pointer to slot `index`.
@@ -729,21 +594,21 @@ impl SlotRegion {
         self.slot_ptr_unchecked(index)
     }
 
-    /// Base address of the entire allocation.
+    /// Base address of the entire allocation, fixed for the region's life.
     #[inline]
     pub fn base_addr(&self) -> *mut u8 {
-        self.ptr.0.as_ptr()
+        self.mapping.as_ptr()
     }
 
-    /// Total allocated byte count (may include alignment slop on huge pages).
-    /// For the user-visible region, see [`Self::addressable_size`].
+    /// Size of the mapping: [`Self::addressable_size`] rounded up to whole
+    /// pages.
     pub fn total_size(&self) -> usize {
-        self.total_size
+        self.mapping.len()
     }
 
     /// Bytes covered by addressable slots (`slot_count * slot_size`).
     pub fn addressable_size(&self) -> usize {
-        self.addressable_size
+        self.slot_count * self.slot_size
     }
 
     /// Size of each slot (rounded up to the region's slot alignment, may be
@@ -763,36 +628,18 @@ impl std::fmt::Debug for SlotRegion {
         f.debug_struct("SlotRegion")
             .field("slot_count", &self.slot_count)
             .field("slot_size", &self.slot_size)
-            .field("addressable_size", &self.addressable_size)
-            .field("total_size", &self.total_size)
-            .field("hooks", &self.hooks.len())
+            .field("total_size", &self.total_size())
+            .field("huge_pages", &self.mapping.is_huge())
+            .field("hooks", &self.installed.len())
             .finish()
     }
 }
 
-#[allow(clippy::expect_used)]
 impl Drop for SlotRegion {
+    /// Hooks come off while the memory is still mapped; the mapping's own
+    /// drop follows.
     fn drop(&mut self) {
-        // Run pre-deallocation hooks (reverse order for LIFO cleanup)
-        for hook in self.hooks.iter().rev() {
-            hook.on_dealloc(self.ptr.0.as_ptr(), self.span_len(hook.span()));
-        }
-
-        #[cfg(target_os = "linux")]
-        if self.uses_huge_pages {
-            // SAFETY: ptr was returned by mmap with `total_size` bytes.
-            unsafe {
-                libc::munmap(self.ptr.0.as_ptr() as *mut libc::c_void, self.total_size);
-            }
-            return;
-        }
-
-        let layout = std::alloc::Layout::from_size_align(self.addressable_size, self.page_align)
-            .expect("Invalid layout");
-        // SAFETY: ptr was allocated with this exact layout in try_alloc_regular.
-        unsafe {
-            std::alloc::dealloc(self.ptr.0.as_ptr(), layout);
-        }
+        self.uninstall();
     }
 }
 
@@ -914,10 +761,14 @@ impl SharedMemoryRing {
         self.free_list.acquire()
     }
 
+    /// Lease up to `n` slots with one free-list CAS, appending them to
+    /// `out`. See [`FreeList::acquire_many`].
+    #[inline]
+    pub fn acquire_indices(&self, n: usize, out: &mut Vec<usize>) -> usize {
+        self.free_list.acquire_many(n, out)
+    }
+
     /// Release a slot index back to the free list.
-    ///
-    /// Out-of-range indices are skipped (with a debug assertion); the
-    /// runtime check protects against silent memory corruption.
     ///
     /// # Panics
     /// Panics if the slot is not currently leased — a double release, or an
@@ -993,33 +844,6 @@ impl SharedMemoryRing {
     /// Number of slots (always a power of two).
     pub fn slot_count(&self) -> usize {
         self.region.slot_count()
-    }
-}
-
-#[cfg(feature = "parallel-prefault")]
-fn prefault_pages(base: *mut u8, num_pages: usize, page_size: usize) {
-    use rayon::prelude::*;
-    // Raw pointers aren't `Send`; carry provenance across rayon tasks in a
-    // `SyncPtr` and offset from it rather than reconstructing from an integer.
-    let base = SyncPtr(NonNull::new(base).expect("mapping pointer is non-null"));
-    (0..num_pages).into_par_iter().for_each(move |page_idx| {
-        // Capture the whole `SyncPtr` (Send + Sync), not its inner `NonNull`
-        // field, which disjoint closure captures would otherwise grab.
-        let base = base;
-        // SAFETY: page_idx * page_size stays within the freshly-allocated mapping.
-        let page = unsafe { base.0.as_ptr().add(page_idx * page_size) };
-        // SAFETY: each task writes a distinct, in-bounds page — no aliasing.
-        unsafe { std::ptr::write_volatile(page, 0u8) };
-    });
-}
-
-#[cfg(not(feature = "parallel-prefault"))]
-fn prefault_pages(base: *mut u8, num_pages: usize, page_size: usize) {
-    for page_idx in 0..num_pages {
-        // SAFETY: page_idx * page_size stays within the freshly-allocated mapping.
-        let page = unsafe { base.add(page_idx * page_size) };
-        // SAFETY: sequential single-threaded access to an in-bounds page.
-        unsafe { std::ptr::write_volatile(page, 0u8) };
     }
 }
 
@@ -1247,6 +1071,7 @@ impl std::error::Error for SlotOverflow {}
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::mapping::PAGE_SIZE;
 
     fn build(slot_count: usize, slot_size: usize) -> SharedMemoryRing {
         let (ring, failures) = SharedMemoryRing::new(slot_count, slot_size, vec![]).unwrap();
@@ -1537,27 +1362,28 @@ mod tests {
         ring.release_indices(&[a, b]);
     }
 
-    #[cfg(not(debug_assertions))]
     #[test]
-    fn batch_release_skips_out_of_range_index() {
-        let ring = build(2, 1024);
-        let a = ring.acquire_index().unwrap();
-        let b = ring.acquire_index().unwrap();
-        // The out-of-range entry is skipped; the in-range indices around it
-        // are still spliced back.
-        ring.release_indices(&[a, 99, b]);
-        let mut reacquired = vec![ring.acquire_index().unwrap(), ring.acquire_index().unwrap()];
-        reacquired.sort_unstable();
-        assert_eq!(reacquired, vec![0, 1]);
-        for idx in reacquired {
-            ring.release_index(idx);
-        }
+    fn batch_acquire_takes_what_is_free() {
+        let ring = build(4, 1024);
+        let mut out = vec![77];
+        assert_eq!(ring.acquire_indices(0, &mut out), 0);
+        assert_eq!(ring.acquire_indices(3, &mut out), 3);
+        // A short count is how an exhausted list shows.
+        assert_eq!(ring.acquire_indices(3, &mut out), 1);
+        assert_eq!(ring.acquire_indices(3, &mut out), 0);
+        assert!(ring.acquire_index().is_none());
+
+        // Appended after what `out` held, each slot once, and leased: the
+        // release below checks the marker.
+        assert_eq!(out.remove(0), 77);
+        ring.release_indices(&out);
+        out.sort_unstable();
+        assert_eq!(out, [0, 1, 2, 3]);
     }
 
-    #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "release_many: index")]
-    fn batch_release_out_of_range_debug_asserts() {
+    #[should_panic(expected = "slot 99 is not leased")]
+    fn batch_release_out_of_range_panics() {
         let ring = build(2, 1024);
         let a = ring.acquire_index().unwrap();
         ring.release_indices(&[a, 99]);
@@ -1569,6 +1395,33 @@ mod tests {
         let ring = build(2, 1024);
         let a = ring.acquire_index().unwrap();
         ring.release_indices(&[a, a]);
+    }
+
+    /// A rejected release reports the bug without costing capacity: free
+    /// slots stay reachable, and so do the valid entries ahead of the bad
+    /// one.
+    #[test]
+    fn rejected_release_leaves_the_free_list_intact() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let drain = |fl: &FreeList| std::iter::from_fn(|| fl.acquire()).count();
+
+        let fl = FreeList::new(8);
+        let a = fl.acquire().unwrap();
+        fl.release(a);
+        assert!(catch_unwind(AssertUnwindSafe(|| fl.release(a))).is_err());
+        assert_eq!(drain(&fl), 8);
+
+        for bad in [0, usize::MAX] {
+            let fl = FreeList::new(8);
+            let held: Vec<usize> = (0..3).map(|_| fl.acquire().unwrap()).collect();
+            // `bad` repeats an entry already released by this batch, or is
+            // out of range.
+            let bad = held.get(bad).copied().unwrap_or(bad);
+            let batch = [held[0], held[1], bad];
+            assert!(catch_unwind(AssertUnwindSafe(|| fl.release_many(&batch))).is_err());
+            assert_eq!(drain(&fl), 7, "only the slot still leased is missing");
+        }
     }
 
     #[test]
@@ -1672,7 +1525,9 @@ mod tests {
         assert_eq!(addressable, 3 * 128);
         assert!(total >= addressable);
         assert_eq!(*slots.lock().unwrap(), vec![addressable, addressable]);
-        assert_eq!(*mapping.lock().unwrap(), vec![total, total]);
+        // The final mapping's pair comes last; a refused huge-page mapping
+        // has one of its own before it.
+        assert!(mapping.lock().unwrap().ends_with(&[total, total]));
     }
 
     /// A positional region takes any slot count and packs it exactly — no
@@ -1698,6 +1553,156 @@ mod tests {
     fn slot_region_bounds_positional_access() {
         let (region, _) = SlotRegion::new(5, 100, NonZeroUsize::new(64), vec![]).unwrap();
         let _ = region.slot_ptr(5);
+    }
+
+    /// Logs `+name` on alloc and `-name` on dealloc; fails or panics on
+    /// request.
+    struct LogHook {
+        name: &'static str,
+        span: HookSpan,
+        outcome: Outcome,
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Outcome {
+        Succeed,
+        Fail,
+        Panic,
+    }
+
+    impl MemoryHook for LogHook {
+        fn on_alloc(&self, _ptr: *mut u8, _size: usize) -> Result<(), HookError> {
+            match self.outcome {
+                Outcome::Succeed => {
+                    self.log.lock().unwrap().push(format!("+{}", self.name));
+                    Ok(())
+                }
+                Outcome::Fail => Err(HookError::new(self.name)),
+                Outcome::Panic => panic!("{} panicked", self.name),
+            }
+        }
+
+        fn on_dealloc(&self, _ptr: *mut u8, _size: usize) {
+            self.log.lock().unwrap().push(format!("-{}", self.name));
+        }
+
+        fn span(&self) -> HookSpan {
+            self.span
+        }
+    }
+
+    /// Build and drop a region with `hooks`, returning what they logged.
+    fn hook_log(hooks: &[(&'static str, HookSpan, Outcome)]) -> Vec<String> {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hooks = hooks
+            .iter()
+            .map(|&(name, span, outcome)| {
+                Box::new(LogHook {
+                    name,
+                    span,
+                    outcome,
+                    log: log.clone(),
+                }) as Box<dyn MemoryHook>
+            })
+            .collect();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(SlotRegion::new(1, 64, None, hooks).unwrap());
+        }));
+        let log = log.lock().unwrap();
+        log.clone()
+    }
+
+    #[test]
+    fn only_hooks_that_succeeded_are_undone() {
+        use HookSpan::Slots;
+        use Outcome::{Fail, Panic, Succeed};
+        assert_eq!(
+            hook_log(&[
+                ("a", Slots, Succeed),
+                ("b", Slots, Fail),
+                ("c", Slots, Succeed)
+            ]),
+            ["+a", "+c", "-c", "-a"]
+        );
+        // A hook that panics leaves neither itself nor its successors to undo.
+        assert_eq!(
+            hook_log(&[
+                ("a", Slots, Succeed),
+                ("b", Slots, Panic),
+                ("c", Slots, Succeed)
+            ]),
+            ["+a", "-a"]
+        );
+    }
+
+    /// Placement must govern the pages before registration pins them.
+    #[test]
+    fn placement_hooks_run_before_registration_hooks() {
+        use HookSpan::{Mapping, Slots};
+        use Outcome::Succeed;
+        let log = hook_log(&[
+            ("pin", Slots, Succeed),
+            ("place", Mapping, Succeed),
+            ("register", Slots, Succeed),
+            ("override", Mapping, Succeed),
+        ]);
+        let mut log: Vec<&str> = log.iter().map(String::as_str).collect();
+        // A host that refuses reserved huge pages sends placement round
+        // once more, over the replacement mapping.
+        let refused = ["+place", "+override", "-override", "-place"];
+        if log.starts_with(&refused) {
+            log.drain(..refused.len());
+        }
+        assert_eq!(
+            log,
+            [
+                "+place",
+                "+override",
+                "+pin",
+                "+register",
+                "-register",
+                "-pin",
+                "-override",
+                "-place"
+            ]
+        );
+    }
+
+    /// A shared hook stays readable after the region takes it, with its own
+    /// span — how a caller reads back what a registration produced.
+    #[test]
+    fn a_shared_hook_stays_reachable_after_install() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct KeyHook(AtomicUsize);
+        impl MemoryHook for KeyHook {
+            fn on_alloc(&self, ptr: *mut u8, size: usize) -> Result<(), HookError> {
+                self.0.store(ptr as usize + size, Ordering::Relaxed);
+                Ok(())
+            }
+            fn on_dealloc(&self, _ptr: *mut u8, _size: usize) {
+                self.0.store(0, Ordering::Relaxed);
+            }
+            fn span(&self) -> HookSpan {
+                HookSpan::Mapping
+            }
+        }
+
+        let hook = Arc::new(KeyHook::default());
+        let (region, _) = SlotRegion::new(
+            1,
+            64,
+            NonZeroUsize::new(64),
+            vec![Box::new(Arc::clone(&hook))],
+        )
+        .unwrap();
+        let end = region.base_addr() as usize + region.total_size();
+        assert_eq!(hook.0.load(Ordering::Relaxed), end);
+        drop(region);
+        assert_eq!(hook.0.load(Ordering::Relaxed), 0);
     }
 
     #[test]

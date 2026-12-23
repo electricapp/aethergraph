@@ -69,15 +69,15 @@ fn commit_takes_its_epoch_from_a_shared_clock() {
         clock.current(),
         "snapshot carries the commit's own epoch"
     );
-    assert_eq!(snap.degree(&g, 0), 1);
-    assert_eq!(pre.degree(&g, 0), 0);
+    assert_eq!(snap.degree(0), 1);
+    assert_eq!(pre.degree(0), 0);
     // The writer slot was released; later commits keep working.
     {
         let mut w = g.writer().unwrap();
         w.insert_edge(0, 2).unwrap();
     }
-    assert_eq!(g.acquire().degree(&g, 0), 2);
-    assert_eq!(pre.degree(&g, 0), 0);
+    assert_eq!(g.acquire().degree(0), 2);
+    assert_eq!(pre.degree(0), 0);
 }
 
 #[test]

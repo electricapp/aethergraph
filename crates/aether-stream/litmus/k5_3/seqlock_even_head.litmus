@@ -1,0 +1,20 @@
+# K5.3: a published (even) head implies the whole payload behind it.
+#
+# x = head (2 published, taken odd to 3, published again as 4), d = payload
+# word. Accepting on the new even head while the payload load still returns the
+# old word would pair version 4 with version 2's bytes. That an odd head itself
+# is never accepted is the reader's predicate, not an ordering property.
+
+AetherSeqlockEvenHeadCarriesPayload
+
+{
+  x=2; d=0;
+}
+
+P0          | P1          ;
+wrlx x 3    | racq r0 x   ;
+fence.rel   | rrlx r1 d   ;
+wrlx d 1    |             ;
+wrel x 4    |             ;
+
+exists (P1:r0=4 /\ P1:r1=0)

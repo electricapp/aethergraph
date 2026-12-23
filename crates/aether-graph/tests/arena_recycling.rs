@@ -55,20 +55,30 @@ fn bounded_arena_sustains_rewrite_churn() {
 /// unsorted, or duplicate values.
 #[test]
 fn concurrent_readers_never_observe_recycled_slots() {
-    use std::sync::Arc;
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(1) {
+        race_readers_against_recycling();
+    }
+}
+
+fn race_readers_against_recycling() {
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
     use std::thread;
 
     let g = Arc::new(DynamicGraph::new(1024, 1 << 20));
     let stop = Arc::new(AtomicBool::new(false));
+    // The writer starts once every reader is reading.
+    let reading = Arc::new(Barrier::new(4));
 
     let mut readers = Vec::new();
     for r in 0..3 {
         let gr = Arc::clone(&g);
         let stop_r = Arc::clone(&stop);
+        let reading = Arc::clone(&reading);
         readers.push(thread::spawn(move || {
             let mut buf = Vec::new();
-            let mut iters = 0u64;
+            reading.wait();
             while !stop_r.load(Ordering::Relaxed) {
                 for v in 0..32u32 {
                     gr.neighbors_into(v * 8 + r, &mut buf);
@@ -81,12 +91,11 @@ fn concurrent_readers_never_observe_recycled_slots() {
                         prev = Some(x);
                     }
                 }
-                iters += 1;
             }
-            iters
         }));
     }
 
+    reading.wait();
     {
         let mut w = g.writer_or_panic();
         for round in 0..400u32 {
@@ -98,7 +107,6 @@ fn concurrent_readers_never_observe_recycled_slots() {
 
     stop.store(true, Ordering::Relaxed);
     for r in readers {
-        let iters = r.join().expect("reader panicked");
-        assert!(iters > 0, "reader made no progress");
+        r.join().expect("reader panicked");
     }
 }

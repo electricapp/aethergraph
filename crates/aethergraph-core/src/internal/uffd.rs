@@ -13,16 +13,19 @@
 //! mapping the sampler indexes directly, with residency bounded by a
 //! caller-set budget.
 //!
-//! Requires `vm.unprivileged_userfaultfd=1` or `CAP_SYS_PTRACE`;
-//! [`PagedRegion::new`] returns an error otherwise and the caller falls
-//! back to a plain mmap.
+//! Faults are handled for user-mode accesses only, which Linux 5.11 allows
+//! unprivileged; passing the region to a system call fails with `EFAULT`
+//! where a page is absent. Older kernels need
+//! `vm.unprivileged_userfaultfd=1` or `CAP_SYS_PTRACE`. [`PagedRegion::new`]
+//! returns an error where neither holds and the caller falls back to a plain
+//! mmap.
 
 #![cfg(all(target_os = "linux", feature = "uffd"))]
 
 use anyhow::{Context, Result, bail};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
-use std::os::unix::io::RawFd;
+use std::collections::{BinaryHeap, VecDeque};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -146,39 +149,66 @@ pub trait PageSource: Send + Sync {
     /// Fill `page` (exactly one page) with the region's contents starting
     /// at byte `offset` (a page-aligned offset into the region).
     fn fill(&self, offset: u64, page: &mut [u8]) -> Result<()>;
+
+    /// Start fetching `offset..offset + len` in the background, so that
+    /// [`fill`](Self::fill) finds it at hand. Called on the reading thread.
+    fn prefetch(&self, _offset: u64, _len: usize) {}
 }
 
 /// A [`PageSource`] backed by a file: page N comes from file offset N.
 pub struct FileSource {
     file: std::fs::File,
+    /// Bytes the file must hold; the rest of the region is zero.
+    len: u64,
 }
 
 impl FileSource {
-    pub fn new(file: std::fs::File) -> Self {
-        Self { file }
+    /// Serve the first `len` bytes of `file`. Finding fewer when a page is
+    /// loaded — the file shrank — is an error, not zeros.
+    pub fn new(file: std::fs::File, len: u64) -> Self {
+        Self { file, len }
     }
 }
 
 impl PageSource for FileSource {
     fn fill(&self, offset: u64, page: &mut [u8]) -> Result<()> {
         use std::os::unix::fs::FileExt;
-        // A short read is not EOF by itself; keep reading until the page is
-        // full or the file ends. Past EOF the tail is zero — the region may
-        // be larger than the backing file (sparse feature stores).
-        let mut filled = 0;
-        while filled < page.len() {
-            match self
-                .file
-                .read_at(&mut page[filled..], offset + filled as u64)
-            {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e).context("backing read"),
-            }
-        }
-        page[filled..].fill(0);
+        let held = usize::try_from(self.len.saturating_sub(offset))
+            .map_or(page.len(), |rest| rest.min(page.len()));
+        let (data, past_end) = page.split_at_mut(held);
+        self.file
+            .read_exact_at(data, offset)
+            .with_context(|| format!("backing file read at {offset} (expected {held} bytes)"))?;
+        past_end.fill(0);
         Ok(())
+    }
+
+    fn prefetch(&self, offset: u64, len: usize) {
+        crate::internal::hint::prefetch_file_range(&self.file, offset, len);
+    }
+}
+
+/// Which pages of a region are resident. Written by the pager alone; readers
+/// use it to decide what is worth prefetching.
+struct Residency(Box<[AtomicU64]>);
+
+impl Residency {
+    fn new(pages: usize) -> Self {
+        Self((0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
+    }
+
+    fn contains(&self, page: usize) -> bool {
+        self.0[page / 64].load(Ordering::Relaxed) & (1 << (page % 64)) != 0
+    }
+
+    /// Mark `page` resident; whether it was not before.
+    fn insert(&self, page: usize) -> bool {
+        let bit = 1 << (page % 64);
+        self.0[page / 64].fetch_or(bit, Ordering::Relaxed) & bit == 0
+    }
+
+    fn remove(&self, page: usize) {
+        self.0[page / 64].fetch_and(!(1 << (page % 64)), Ordering::Relaxed);
     }
 }
 
@@ -211,7 +241,10 @@ pub struct PagedRegion {
     page_size: usize,
     uffd: RawFd,
     owner_pid: u32,
-    shutdown: Arc<AtomicBool>,
+    source: Arc<dyn PageSource>,
+    resident: Arc<Residency>,
+    /// Signalled to stop the pager.
+    stop: OwnedFd,
     health: Arc<PagerHealth>,
     faults: Arc<AtomicU64>,
     evictions: Arc<AtomicU64>,
@@ -271,6 +304,8 @@ impl PagedRegion {
                  straddling two pages needs both resident"
             );
         }
+
+        let stop = create_stop_event()?;
 
         // Create the userfaultfd. O_CLOEXEC | O_NONBLOCK; USER_MODE_ONLY
         // for the unprivileged path, retried without it on EINVAL (older
@@ -340,13 +375,16 @@ impl PagedRegion {
             bail!("UFFDIO_REGISTER failed: {e}");
         }
 
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let resident = Arc::new(Residency::new(len / page_size));
         let health = Arc::new(PagerHealth::default());
         let faults = Arc::new(AtomicU64::new(0));
         let evictions = Arc::new(AtomicU64::new(0));
 
         let spawned = {
-            let shutdown = Arc::clone(&shutdown);
+            let source = Arc::clone(&source);
+            let resident = Arc::clone(&resident);
+            // The region joins the pager before closing this.
+            let stop = stop.as_raw_fd();
             let health = Arc::clone(&health);
             let faults = Arc::clone(&faults);
             let evictions = Arc::clone(&evictions);
@@ -362,7 +400,8 @@ impl PagedRegion {
                         budget_pages,
                         source,
                         weights,
-                        resident: HashMap::new(),
+                        resident,
+                        resident_count: 0,
                         evict_queue: BinaryHeap::new(),
                         recent: VecDeque::new(),
                         protect: (budget_pages / 2).clamp(1, RECENT_INSTALLS),
@@ -370,7 +409,7 @@ impl PagedRegion {
                         faults,
                         evictions,
                     };
-                    pager.run(&shutdown);
+                    pager.run(stop);
                 })
         };
         let pager = match spawned {
@@ -388,7 +427,9 @@ impl PagedRegion {
             page_size,
             uffd,
             owner_pid: std::process::id(),
-            shutdown,
+            source,
+            resident,
+            stop,
             health,
             faults,
             evictions,
@@ -428,6 +469,29 @@ impl PagedRegion {
         unsafe { std::slice::from_raw_parts(self.base, self.len) }
     }
 
+    /// Start fetching the pages under `spans` — `(offset, len)` byte ranges
+    /// of the region — that are not resident.
+    ///
+    /// The pager loads one page per fault, so a caller about to read many
+    /// scattered ranges would otherwise wait for the storage once per page.
+    pub fn prefetch(&self, spans: impl Iterator<Item = (usize, usize)>) {
+        let mut pages: Vec<usize> = Vec::new();
+        for (offset, len) in spans.filter(|&(_, len)| len > 0) {
+            let last = (offset + len - 1) / self.page_size;
+            pages.extend((offset / self.page_size..=last).filter(|&p| !self.resident.contains(p)));
+        }
+        pages.sort_unstable();
+        pages.dedup();
+        // One page gains nothing over the fault that is about to load it.
+        if pages.len() < 2 {
+            return;
+        }
+        for run in pages.chunk_by(|a, b| a + 1 == *b) {
+            self.source
+                .prefetch((run[0] * self.page_size) as u64, run.len() * self.page_size);
+        }
+    }
+
     /// Number of page faults serviced so far.
     pub fn fault_count(&self) -> u64 {
         self.faults.load(Ordering::Relaxed)
@@ -449,16 +513,18 @@ impl Drop for PagedRegion {
         if std::process::id() != self.owner_pid {
             // A forked copy: the pager thread and the mapping exist only in
             // the parent, and joining a thread the child never had would
-            // block forever. Only the fd is the child's to close.
+            // block forever. Only the fds are the child's to close; the stop
+            // event is shared with the parent, so it must not be signalled.
             if let Some(pager) = self.pager.take() {
                 std::mem::forget(pager);
             }
             close_uffd(self.uffd);
             return;
         }
-        self.shutdown.store(true, Ordering::SeqCst);
-        // Nudge the pager off its poll and join it before unmapping, so no
-        // fault handling races the munmap.
+        // Wake the pager and join it before unmapping, so no fault handling
+        // races the munmap. A one-shot add to a fresh eventfd cannot block.
+        // SAFETY: `stop` is a live eventfd and the value a valid u64.
+        unsafe { libc::write(self.stop.as_raw_fd(), (&1u64 as *const u64).cast(), 8) };
         if let Some(pager) = self.pager.take() {
             let _ = pager.join();
         }
@@ -536,15 +602,16 @@ struct Pager {
     budget_pages: usize,
     source: Arc<dyn PageSource>,
     weights: Arc<PageWeights>,
-    /// Resident page number → its retention weight.
-    resident: HashMap<usize, u32>,
+    resident: Arc<Residency>,
+    /// Pages set in `resident`.
+    resident_count: usize,
     /// Eviction candidates ordered by weight, lowest first. Entries are
     /// never removed on eviction — a pop whose page is no longer resident
     /// is stale and discarded — so a page installed, evicted, and
     /// installed again can hold several entries. They all carry the same
     /// weight, which is a pure function of the page, so whichever survives
-    /// is the right one. The queue is rebuilt from `resident` when the
-    /// stale entries outgrow the live ones.
+    /// is the right one. Stale entries are swept out when they outgrow the
+    /// live ones.
     evict_queue: BinaryHeap<Reverse<(u32, usize)>>,
     /// The last `protect` pages installed, oldest first; never evicted.
     recent: VecDeque<usize>,
@@ -558,55 +625,59 @@ struct Pager {
 }
 
 impl Pager {
-    fn run(&mut self, shutdown: &AtomicBool) {
-        let mut pollfd = libc::pollfd {
-            fd: self.uffd,
+    fn run(&mut self, stop: RawFd) {
+        let mut msg = UffdMsg::default();
+        // Reusable page-sized staging buffer for UFFDIO_COPY sources.
+        let mut staging = vec![0u8; self.page_size];
+        loop {
+            // One message at a time: installing a page also withdraws the
+            // pending messages of other threads faulting on it.
+            // SAFETY: `msg` is one writable `uffd_msg`.
+            let read =
+                unsafe { libc::read(self.uffd, (&raw mut msg).cast(), size_of::<UffdMsg>()) };
+            if read != size_of::<UffdMsg>() as isize {
+                if !self.wait_for_faults(stop) {
+                    return;
+                }
+            } else if msg.event == UFFD_EVENT_PAGEFAULT && !self.resolve(msg.arg1, &mut staging) {
+                return;
+            }
+        }
+    }
+
+    /// Block until a fault is pending; false once asked to stop.
+    fn wait_for_faults(&self, stop: RawFd) -> bool {
+        let poll_in = |fd| libc::pollfd {
+            fd,
             events: libc::POLLIN,
             revents: 0,
         };
-        // Reusable page-sized staging buffer for UFFDIO_COPY sources.
-        let mut staging = vec![0u8; self.page_size];
+        let mut fds = [poll_in(self.uffd), poll_in(stop)];
+        // SAFETY: two valid pollfds, both open for the pager's life.
+        unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        fds[1].revents == 0
+    }
 
-        while !shutdown.load(Ordering::SeqCst) {
-            // Short timeout so shutdown is observed promptly.
-            // SAFETY: single valid pollfd.
-            let n = unsafe { libc::poll(&mut pollfd, 1, 100) };
-            if n <= 0 {
-                continue;
-            }
-            let mut msg = UffdMsg::default();
-            // SAFETY: read one uffd_msg from the userfaultfd.
-            let r = unsafe {
-                libc::read(
-                    self.uffd,
-                    &mut msg as *mut UffdMsg as *mut libc::c_void,
-                    core::mem::size_of::<UffdMsg>(),
-                )
-            };
-            if r != core::mem::size_of::<UffdMsg>() as isize {
-                continue;
-            }
-            if msg.event != UFFD_EVENT_PAGEFAULT {
-                continue;
-            }
-            let Err(e) = self.service_fault(msg.arg1, &mut staging) else {
-                continue;
-            };
-            // The faulting thread stays blocked until its page is
-            // installed. Record the failure first, so a reader that gets
-            // past the fault also sees why its data is zeros, then give it
-            // a zero page.
-            tracing::error!(error = %e, "uffd pager could not load a page");
-            self.health.fail(format!("{e:#}"));
-            if let Err(e) = self.install_zero_page(msg.arg1) {
-                // Nothing can be installed. Unregistering wakes every
-                // blocked reader, and later faults zero-fill without the
-                // pager — the failure recorded above reports it.
-                tracing::error!(error = %e, "uffd pager releasing the region");
-                self.unregister_all();
-                break;
-            }
-        }
+    /// Resolve the fault at `fault_addr`, with a zero page if its contents
+    /// cannot be loaded. False when the region can no longer be served.
+    fn resolve(&mut self, fault_addr: u64, staging: &mut [u8]) -> bool {
+        let Err(e) = self.service_fault(fault_addr, staging) else {
+            return true;
+        };
+        // The faulting thread stays blocked until its page is installed.
+        // Record the failure first, so a reader that gets past the fault
+        // also sees why its data is zeros, then give it a zero page.
+        tracing::error!(error = %e, "uffd pager could not load a page");
+        self.health.fail(format!("{e:#}"));
+        let Err(e) = self.install_zero_page(fault_addr) else {
+            return true;
+        };
+        // Nothing can be installed. Unregistering wakes every blocked
+        // reader, and later faults zero-fill without the pager — the
+        // failure recorded above reports it.
+        tracing::error!(error = %e, "uffd pager releasing the region");
+        self.unregister_all();
+        false
     }
 
     fn page_of(&self, fault_addr: u64) -> (usize, usize) {
@@ -622,7 +693,7 @@ impl Pager {
         // that cannot free anything ends the loop: every candidate is
         // protected, and retrying would spin the pager thread forever with
         // every faulting reader blocked behind it.
-        while self.resident.len() >= self.budget_pages {
+        while self.resident_count >= self.budget_pages {
             if !self.evict_one(page_no)? {
                 break;
             }
@@ -681,8 +752,9 @@ impl Pager {
     /// Record `page_no` as resident and among the protected recent
     /// installs.
     fn record_install(&mut self, page_no: usize) {
-        let weight = self.weights.weight(page_no);
-        if self.resident.insert(page_no, weight).is_none() {
+        if self.resident.insert(page_no) {
+            self.resident_count += 1;
+            let weight = self.weights.weight(page_no);
             self.evict_queue.push(Reverse((weight, page_no)));
         }
         self.recent.retain(|&p| p != page_no);
@@ -746,7 +818,7 @@ impl Pager {
     /// candidate left is protected, and the caller must stop asking.
     ///
     /// Pulling the victim from a weight-ordered queue keeps this
-    /// O(log n): scanning `resident` for the minimum would make every
+    /// O(log n): scanning the resident set for the minimum would make every
     /// fault cost a pass over the whole residency budget, which for a
     /// multi-gigabyte region is the dominant cost of servicing a fault.
     fn evict_one(&mut self, keep: usize) -> Result<bool> {
@@ -755,7 +827,7 @@ impl Pager {
             let Some(Reverse((weight, page))) = self.evict_queue.pop() else {
                 break None;
             };
-            if self.resident.get(&page) != Some(&weight) {
+            if !self.resident.contains(page) {
                 // Stale: the page was evicted since this entry was pushed.
                 continue;
             }
@@ -788,18 +860,19 @@ impl Pager {
             }
         })
         .context("MADV_DONTNEED failed")?;
-        self.resident.remove(&victim);
+        self.resident.remove(victim);
+        self.resident_count -= 1;
         self.evictions.fetch_add(1, Ordering::Relaxed);
 
-        // Reclaim the queue when stale entries outnumber live ones, so
+        // Sweep the queue when stale entries outnumber live ones, so
         // repeated install/evict churn on the same pages cannot grow it
         // without bound.
-        if self.evict_queue.len() > 2 * self.resident.len().max(1) {
-            self.evict_queue = self
-                .resident
-                .iter()
-                .map(|(&page, &weight)| Reverse((weight, page)))
-                .collect();
+        if self.evict_queue.len() > 2 * self.resident_count.max(1) {
+            let mut live = std::mem::take(&mut self.evict_queue).into_vec();
+            live.retain(|Reverse((_, page))| self.resident.contains(*page));
+            live.sort_unstable();
+            live.dedup();
+            self.evict_queue = live.into();
         }
         Ok(true)
     }
@@ -812,6 +885,17 @@ pub fn page_size() -> usize {
     // SAFETY: sysconf with a constant name is always valid.
     let v = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if v > 0 { v as usize } else { 4096 }
+}
+
+/// The event a region signals to stop its pager.
+fn create_stop_event() -> Result<OwnedFd> {
+    // SAFETY: eventfd takes a count and flags, no pointers.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).context("eventfd");
+    }
+    // SAFETY: `fd` is a fresh descriptor we exclusively own.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// Close a userfaultfd owned by the caller (teardown paths).
@@ -841,8 +925,8 @@ fn create_uffd() -> Result<RawFd> {
             continue; // retry without USER_MODE_ONLY
         }
         bail!(
-            "userfaultfd() failed: {e} (need vm.unprivileged_userfaultfd=1 \
-             or CAP_SYS_PTRACE)"
+            "userfaultfd() failed: {e} (before Linux 5.11 this needs \
+             vm.unprivileged_userfaultfd=1 or CAP_SYS_PTRACE)"
         );
     }
     unreachable!("loop returns or bails")
@@ -867,7 +951,7 @@ mod tests {
     #[test]
     fn demand_pages_from_backing_file() {
         if !uffd_available() {
-            eprintln!("userfaultfd unavailable (set vm.unprivileged_userfaultfd=1); skipping");
+            eprintln!("userfaultfd unavailable; skipping");
             return;
         }
         let ps = page_size();
@@ -881,7 +965,7 @@ mod tests {
         tmp.flush().unwrap();
         let file = tmp.reopen().unwrap();
 
-        let source = Arc::new(FileSource::new(file));
+        let source = Arc::new(whole_file(file));
         let weights = Arc::new(PageWeights::default());
         let region = PagedRegion::new(npages * ps, 8, source, weights).unwrap();
         let data = region.as_slice();
@@ -901,6 +985,103 @@ mod tests {
             region.eviction_count() > 0,
             "touching 12 pages with budget 8 must evict"
         );
+    }
+
+    fn whole_file(file: std::fs::File) -> FileSource {
+        let len = file.metadata().unwrap().len();
+        FileSource::new(file, len)
+    }
+
+    /// Bytes past the declared length are zero; bytes missing before it are
+    /// an error.
+    #[test]
+    fn a_file_source_zero_fills_only_past_its_length() {
+        let file = page_file(2);
+        let ps = page_size();
+        let source = FileSource::new(file.try_clone().unwrap(), ps as u64 + 10);
+        let mut page = vec![0xFFu8; ps];
+        source.fill(ps as u64, &mut page).unwrap();
+        assert!(page[..10].iter().all(|&b| b == 1));
+        assert!(page[10..].iter().all(|&b| b == 0));
+        source.fill(4 * ps as u64, &mut page).unwrap();
+        assert!(page.iter().all(|&b| b == 0), "wholly past the end");
+
+        file.set_len(ps as u64 + 5).unwrap();
+        assert!(source.fill(0, &mut page).is_ok());
+        assert!(
+            source.fill(ps as u64, &mut page).is_err(),
+            "the file shrank"
+        );
+    }
+
+    /// A file truncated under the region reads as a failure, not as zeros.
+    #[test]
+    fn a_truncated_file_fails_the_region() {
+        if !uffd_available() {
+            eprintln!("userfaultfd unavailable; skipping");
+            return;
+        }
+        let ps = page_size();
+        let file = page_file(4);
+        let source = Arc::new(whole_file(file.try_clone().unwrap()));
+        let region = Arc::new(PagedRegion::new(4 * ps, 4, source, Arc::default()).unwrap());
+        assert_eq!(region.as_slice()[ps], 1);
+        region.check().unwrap();
+
+        file.set_len(2 * ps as u64).unwrap();
+        let r = Arc::clone(&region);
+        within_deadline(move || r.as_slice()[3 * ps]);
+        assert!(region.check().is_err());
+    }
+
+    /// Prefetch covers exactly the absent pages, in contiguous runs.
+    #[test]
+    fn prefetch_asks_only_for_absent_pages() {
+        #[derive(Default)]
+        struct Recorder(Mutex<Vec<(u64, usize)>>);
+        impl PageSource for Recorder {
+            fn fill(&self, _offset: u64, page: &mut [u8]) -> Result<()> {
+                page.fill(7);
+                Ok(())
+            }
+            fn prefetch(&self, offset: u64, len: usize) {
+                self.0.lock().unwrap().push((offset, len));
+            }
+        }
+        if !uffd_available() {
+            eprintln!("userfaultfd unavailable; skipping");
+            return;
+        }
+        let ps = page_size();
+        let source = Arc::new(Recorder::default());
+        let shared: Arc<dyn PageSource> = source.clone();
+        let region = Arc::new(PagedRegion::new(16 * ps, 16, shared, Arc::default()).unwrap());
+        let r = Arc::clone(&region);
+        within_deadline(move || r.as_slice()[2 * ps]);
+
+        // Pages 1..=3 (2 is resident), 9 twice, and an empty span.
+        let spans = [(9 * ps, 10), (ps + 5, 2 * ps), (9 * ps + 50, 10), (0, 0)];
+        region.prefetch(spans.into_iter());
+        let took = std::mem::take(&mut *source.0.lock().unwrap());
+        let page = |p: usize| ((p * ps) as u64, ps);
+        assert_eq!(took, [page(1), page(3), page(9)]);
+
+        // A single absent page is left to its fault.
+        region.prefetch([(9 * ps, 10), (2 * ps, 10)].into_iter());
+        assert!(source.0.lock().unwrap().is_empty());
+    }
+
+    /// Teardown wakes the pager instead of waiting out a poll.
+    #[test]
+    fn an_idle_region_drops_promptly() {
+        if !uffd_available() {
+            eprintln!("userfaultfd unavailable; skipping");
+            return;
+        }
+        let source = Arc::new(whole_file(page_file(1)));
+        let region = PagedRegion::new(page_size(), 2, source, Arc::default()).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        within_deadline(move || drop(region));
     }
 
     fn page_file(npages: usize) -> std::fs::File {
@@ -940,7 +1121,7 @@ mod tests {
             eprintln!("userfaultfd unavailable; skipping");
             return;
         }
-        let source = Arc::new(FileSource::new(page_file(4)));
+        let source = Arc::new(whole_file(page_file(4)));
         let err = PagedRegion::new(4 * page_size(), 1, source, Arc::default())
             .err()
             .expect("a one-page budget must be refused");
@@ -960,7 +1141,7 @@ mod tests {
         }
         let ps = page_size();
         let npages = 8usize;
-        let source = Arc::new(FileSource::new(page_file(npages)));
+        let source = Arc::new(whole_file(page_file(npages)));
         let region = Arc::new(PagedRegion::new(npages * ps, 2, source, Arc::default()).unwrap());
 
         let r = Arc::clone(&region);
@@ -988,7 +1169,7 @@ mod tests {
         }
         let ps = page_size();
         let npages = 64usize;
-        let source = Arc::new(FileSource::new(page_file(npages)));
+        let source = Arc::new(whole_file(page_file(npages)));
         let region = Arc::new(PagedRegion::new(npages * ps, 16, source, Arc::default()).unwrap());
 
         let r = Arc::clone(&region);
@@ -1030,7 +1211,7 @@ mod tests {
             }
             if self
                 .transient_left
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
                 .is_ok()
             {
                 return Err(std::io::Error::from_raw_os_error(libc::EAGAIN).into());
@@ -1052,7 +1233,7 @@ mod tests {
         let ps = page_size();
         let npages = 8usize;
         let source = Arc::new(FlakySource {
-            inner: FileSource::new(page_file(npages)),
+            inner: whole_file(page_file(npages)),
             transient_left: std::sync::atomic::AtomicU32::new(3),
             broken_page: 3,
         });
@@ -1084,7 +1265,7 @@ mod tests {
             return;
         }
         let ps = page_size();
-        let source = Arc::new(FileSource::new(page_file(4)));
+        let source = Arc::new(whole_file(page_file(4)));
         let region = PagedRegion::new(4 * ps, 4, source, Arc::default()).unwrap();
         assert_eq!(region.as_slice()[ps], 1, "resident in the parent");
         let addr = region.as_slice().as_ptr() as usize + ps;
@@ -1130,7 +1311,7 @@ mod tests {
         // survive eviction pressure once resident.
         let mut w = vec![0u32; npages];
         w[0] = u32::MAX;
-        let source = Arc::new(FileSource::new(file));
+        let source = Arc::new(whole_file(file));
         let weights = Arc::new(PageWeights::from_vec(w));
         let region = PagedRegion::new(npages * ps, 4, source, weights).unwrap();
         let data = region.as_slice();

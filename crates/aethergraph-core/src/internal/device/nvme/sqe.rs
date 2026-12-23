@@ -7,9 +7,13 @@
 pub const NVME_OPC_READ: u8 = 0x02;
 /// NVMe WRITE opcode.
 pub const NVME_OPC_WRITE: u8 = 0x01;
+/// NVMe Zone Append opcode (Zoned Namespace command set).
+pub const NVME_OPC_ZONE_APPEND: u8 = 0x7d;
+/// CDW12 Force Unit Access: complete only once the data is on media.
+const CDW12_FUA: u32 = 1 << 30;
 const PSDT_SGL: u8 = 0b01 << 6;
 
-/// The command data pointer selected for an NVMe READ or WRITE.
+/// The command data pointer selected for an NVMe I/O command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NvmeDataPointer {
     /// Physical Region Page addresses.
@@ -18,7 +22,7 @@ pub enum NvmeDataPointer {
     Sgl([u8; 16]),
 }
 
-/// A packed 64-byte NVMe READ/WRITE submission queue entry.
+/// A packed 64-byte NVMe READ/WRITE/Zone Append submission queue entry.
 ///
 /// Multibyte members are explicitly little-endian byte arrays so this packed
 /// layout can be inspected without creating unaligned references.
@@ -51,6 +55,26 @@ impl NvmeRwSqe {
     /// Build an NVMe WRITE command. `nlb` is the spec's zero-based block count.
     pub fn write(nsid: u32, command_id: u16, slba: u64, nlb: u16, data: NvmeDataPointer) -> Self {
         Self::rw(NVME_OPC_WRITE, nsid, command_id, slba, nlb, data)
+    }
+
+    /// Build a Zone Append to the zone starting at `zone_start_lba`. The
+    /// controller picks the LBA and returns it in the completion. `nlb` is
+    /// the spec's zero-based block count.
+    pub fn zone_append(
+        nsid: u32,
+        command_id: u16,
+        zone_start_lba: u64,
+        nlb: u16,
+        data: NvmeDataPointer,
+    ) -> Self {
+        Self::rw(
+            NVME_OPC_ZONE_APPEND,
+            nsid,
+            command_id,
+            zone_start_lba,
+            nlb,
+            data,
+        )
     }
 
     fn rw(
@@ -88,40 +112,66 @@ impl NvmeRwSqe {
         }
     }
 
-    /// Starting LBA encoded in CDW10/11.
+    /// Starting LBA encoded in CDW10/11; for a Zone Append, the zone's.
     pub fn slba(self) -> u64 {
         u64::from_le_bytes(self.cdw10_15[..8].try_into().expect("fixed layout"))
     }
 
     /// Zero-based logical block count encoded in CDW12.
     pub fn nlb(self) -> u16 {
-        u16::from_le_bytes(self.cdw10_15[8..10].try_into().expect("fixed layout"))
+        self.cdw12() as u16
     }
 
-    /// Set CDW13 directive type + DSPEC (streams / FDP).
+    /// Complete this write only once its data is on non-volatile media,
+    /// rather than possibly in the drive's volatile write cache.
     #[must_use]
-    pub fn with_directive(mut self, dtype: super::NvmeDirective, dspec: u16) -> Self {
-        let packed = super::fdp::pack_directive(dtype, dspec).to_le_bytes();
-        self.cdw10_15[12..16].copy_from_slice(&packed);
-        self
+    pub fn with_fua(self) -> Self {
+        self.or_cdw(12, CDW12_FUA)
     }
 
-    /// Convenience: FDP placement identifier in CDW13.
+    /// Set a write's directive type and DSPEC (streams / FDP).
+    #[must_use]
+    pub fn with_directive(self, dtype: super::NvmeDirective, dspec: u16) -> Self {
+        self.or_cdw(12, super::fdp::directive_type_bits(dtype))
+            .or_cdw(13, super::fdp::directive_specific_bits(dspec))
+    }
+
+    /// Convenience: direct a write to an FDP placement identifier.
     #[must_use]
     pub fn with_fdp_placement(self, placement: super::FdpPlacementId) -> Self {
         self.with_directive(super::NvmeDirective::FlexibleDataPlacement, placement.0)
     }
 
+    /// CDW12 as packed u32.
+    pub fn cdw12(self) -> u32 {
+        self.cdw(12)
+    }
+
     /// CDW13 as packed u32.
     pub fn cdw13(self) -> u32 {
-        u32::from_le_bytes(self.cdw10_15[12..16].try_into().expect("fixed layout"))
+        self.cdw(13)
+    }
+
+    /// Command dword `n`, in 10..=15.
+    fn cdw(self, n: usize) -> u32 {
+        let at = (n - 10) * 4;
+        u32::from_le_bytes(self.cdw10_15[at..at + 4].try_into().expect("fixed layout"))
+    }
+
+    fn or_cdw(mut self, n: usize, bits: u32) -> Self {
+        let at = (n - 10) * 4;
+        let word = (self.cdw(n) | bits).to_le_bytes();
+        self.cdw10_15[at..at + 4].copy_from_slice(&word);
+        self
     }
 }
 
 // BaM path: [`super::bam::BamController`]. FDP: [`Self::with_fdp_placement`].
 // TODO(HARDWARE): On the bare-metal ConnectX + sacrificial-NVMe rig, map BAR0
 // and VRAM SQ/CQ rings, ring the controller doorbell, and verify BaM READ/WRITE
-// completion and data integrity without the host NVMe driver bound.
+// completion and data integrity without the host NVMe driver bound. Submit
+// concurrent Zone Appends on a ZNS drive or QEMU ZNS namespace and verify each
+// completion's LBA advances within its zone and matches written data.
 
 #[cfg(test)]
 mod tests {
@@ -160,16 +210,32 @@ mod tests {
     }
 
     #[test]
-    fn write_with_fdp_sets_cdw13() {
+    fn fdp_placement_sets_the_directive_and_leaves_the_hints_clear() {
         use super::super::NvmeDirective;
         use super::super::fdp::{FdpPlacementId, directive_specific, directive_type};
-        let sqe = NvmeRwSqe::write(1, 2, 3, 0, NvmeDataPointer::Prp { prp1: 0, prp2: 0 })
+        let sqe = NvmeRwSqe::write(1, 2, 3, 7, NvmeDataPointer::Prp { prp1: 0, prp2: 0 })
             .with_fdp_placement(FdpPlacementId(0xAB));
         assert_eq!(
-            directive_type(sqe.cdw13()),
+            directive_type(sqe.cdw12()),
             NvmeDirective::FlexibleDataPlacement as u8
         );
         assert_eq!(directive_specific(sqe.cdw13()), 0xAB);
+        assert_eq!(sqe.cdw13() & 0xffff, 0, "no Dataset Management hint");
+        assert_eq!(sqe.nlb(), 7, "the block count shares CDW12");
+    }
+
+    #[test]
+    fn zone_append_encodes_the_zone_and_data_size() {
+        let data = NvmeDataPointer::Prp {
+            prp1: 0x4000,
+            prp2: 0x5000,
+        };
+        let sqe = NvmeRwSqe::zone_append(9, 4, 0x1_0000_0200, 31, data);
+        assert_eq!(sqe.opcode, NVME_OPC_ZONE_APPEND);
+        assert_eq!(u32::from_le_bytes(sqe.nsid), 9);
+        assert_eq!((sqe.slba(), sqe.nlb()), (0x1_0000_0200, 31));
+        assert_eq!(sqe.cdw12(), 31);
+        assert_eq!(sqe.with_fua().cdw12(), 1 << 30 | 31);
     }
 
     #[test]

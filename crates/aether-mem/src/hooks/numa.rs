@@ -1,15 +1,14 @@
 //! NUMA placement hooks — steer ring allocations onto specific nodes.
 //!
-//! Ring allocations pre-fault before hooks run, so both hooks rely on
-//! `MPOL_MF_MOVE` migration inside [`crate::numa`]; the one-time move at
-//! allocation is what buys every later access its local-node latency.
-//!
-//! Both cover the whole mapping ([`HookSpan::Mapping`]): `mbind` splits the
-//! VMA at its range's ends, which a hugetlb VMA refuses inside a huge page.
+//! Both are [`HookSpan::Mapping`] hooks: the policy is in place before any
+//! page is faulted in, so the first touch puts each page on its node. That
+//! span also covers whole pages, which `mbind` needs — it splits the VMA at
+//! its range's ends, and a hugetlb VMA refuses that inside a huge page.
 
 use crate::{HookError, HookSpan, MemoryHook, numa};
 
-/// Binds the region to one NUMA node.
+/// Places the region on one NUMA node, spilling to others once that node is
+/// full.
 ///
 /// The canonical use is DMA locality: memory served by a NIC (RDMA MRs,
 /// AF_XDP UMEM) belongs on the NIC's node so device reads never cross
@@ -27,7 +26,9 @@ impl NumaBindHook {
 
 impl MemoryHook for NumaBindHook {
     fn on_alloc(&self, ptr: *mut u8, size: usize) -> Result<(), HookError> {
-        numa::bind_region(ptr, size, self.node)
+        // A strict bind would send an oversized region to the OOM killer
+        // while it is populated.
+        numa::prefer_region(ptr, size, self.node)
     }
 
     fn on_dealloc(&self, _ptr: *mut u8, _size: usize) {
@@ -46,11 +47,11 @@ pub struct NumaInterleaveHook {
 }
 
 impl NumaInterleaveHook {
-    /// Interleave across every online node. On single-node machines the
-    /// hook is a no-op.
+    /// Interleave across every node that has both CPUs and memory
+    /// ([`numa::placement_nodes`]).
     pub fn all_nodes() -> Self {
         Self {
-            nodes: numa::nodes_online(),
+            nodes: numa::placement_nodes(),
         }
     }
 
@@ -62,9 +63,9 @@ impl NumaInterleaveHook {
 
 impl MemoryHook for NumaInterleaveHook {
     fn on_alloc(&self, ptr: *mut u8, size: usize) -> Result<(), HookError> {
-        // One node means interleaving degenerates to default placement;
-        // skip the syscall rather than report a meaningless success.
-        if self.nodes.len() <= 1 {
+        // With one node there is nowhere else to place a page; skip the
+        // syscall rather than report a meaningless success or refusal.
+        if numa::num_nodes() == 1 {
             return Ok(());
         }
         numa::interleave_region(ptr, size, &self.nodes)

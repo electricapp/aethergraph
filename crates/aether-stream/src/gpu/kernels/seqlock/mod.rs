@@ -1,12 +1,10 @@
 //! PTX-acquire seqlock snapshot reader (K5.3).
 //!
-//! Unlike [`super::validate::SeqlockValidator`], this reads one device-resident
-//! FeatureTable image. Callers that need protection from independently DMAed
-//! snapshots should continue to use the two-snapshot validator.
+//! Reads slots a writer may be working on, relying on the order it publishes
+//! them in; [`super::validate::SeqlockValidator`] is for slots an RDMA READ has
+//! staged, which no longer change. Both check the row's stamp.
 
-use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
-};
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, PushKernelArg};
 use std::sync::Arc;
 
 pub(super) const KERNEL_SRC: &str = concat!(
@@ -16,12 +14,11 @@ pub(super) const KERNEL_SRC: &str = concat!(
 );
 const KERNEL_NAME: &str = "seqlock_snapshot_rows";
 
+/// Ceiling on the grid; the kernel grid-strides past it.
+const MAX_SNAPSHOT_BLOCKS: u32 = 4096;
+
 /// Alignment the kernel's `.v4` payload loads need from every slot base.
 const SLOT_ALIGN: usize = 16;
-
-/// Portable acceptance oracle; implemented in aethergraph-core so it is
-/// available on hosts where this Linux/GPU module is not compiled.
-pub use aethergraph_core::cpu_seqlock_accept;
 
 /// Compiled K5.3 snapshot reader and its output buffers.
 ///
@@ -67,8 +64,7 @@ impl SeqlockSnapshotReader {
         let output_len = max_rows
             .checked_mul(feature_dim)
             .ok_or("max_rows * feature_dim overflows")?;
-        let module = ctx.load_module(super::compile_for_device(ctx, KERNEL_SRC)?)?;
-        let func = module.load_function(KERNEL_NAME)?;
+        let func = super::load_unit(ctx, KERNEL_SRC)?.load_function(KERNEL_NAME)?;
         Ok(Self {
             stream: stream.clone(),
             func,
@@ -106,16 +102,6 @@ impl SeqlockSnapshotReader {
             .into());
         }
         let row_count_i32 = i32::try_from(row_count)?;
-        // One warp per row; the kernel grid-strides past the cap.
-        let threads = 256u32;
-        let blocks = u32::try_from(row_count.div_ceil((threads / 32) as usize))
-            .unwrap_or(u32::MAX)
-            .clamp(1, 4096);
-        let cfg = LaunchConfig {
-            grid_dim: (blocks, 1, 1),
-            block_dim: (threads, 1, 1),
-            shared_mem_bytes: 0,
-        };
         let (slots_ptr, _record) = slots.device_ptr(&self.stream);
         if !slots_ptr.is_multiple_of(SLOT_ALIGN as u64) {
             return Err(
@@ -135,7 +121,7 @@ impl SeqlockSnapshotReader {
                 .arg(&self.feature_dim)
                 .arg(&row_count_i32)
                 .arg(&self.slot_stride)
-                .launch(cfg)?;
+                .launch(super::warp_per_row(row_count, MAX_SNAPSHOT_BLOCKS))?;
         }
         Ok(())
     }

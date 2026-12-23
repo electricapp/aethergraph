@@ -11,14 +11,14 @@ const NV: u32 = 64;
 
 type Model = Vec<BTreeSet<u32>>;
 
-fn assert_matches(g: &DynamicGraph, snap: &Snapshot, model: &Model) {
+fn assert_matches(snap: &Snapshot<&DynamicGraph>, model: &Model) {
     let mut buf = Vec::new();
     let mut total = 0u64;
     for v in 0..NV {
-        snap.neighbors_into(g, v, &mut buf);
+        snap.neighbors_into(v, &mut buf);
         let want: Vec<u32> = model[v as usize].iter().copied().collect();
         assert_eq!(buf, want, "vertex {v} diverged from model");
-        assert_eq!(snap.degree(g, v), want.len());
+        assert_eq!(snap.degree(v), want.len());
         total += want.len() as u64;
     }
     assert_eq!(snap.num_edges(), total);
@@ -38,7 +38,7 @@ proptest! {
     ) {
         let g = DynamicGraph::new(NV as usize, 8 << 20);
         let mut model: Model = vec![BTreeSet::new(); NV as usize];
-        let mut held: Vec<(Snapshot, Model)> = vec![(g.acquire(), model.clone())];
+        let mut held: Vec<(Snapshot<&DynamicGraph>, Model)> = vec![(g.acquire(), model.clone())];
 
         for batch in &batches {
             {
@@ -52,11 +52,11 @@ proptest! {
             // Re-verify a prefix mid-run so pinned state is checked while
             // later commits are still churning.
             let (old_snap, old_model) = &held[held.len() / 2];
-            assert_matches(&g, old_snap, old_model);
+            assert_matches(old_snap, old_model);
         }
 
         for (snap, m) in &held {
-            assert_matches(&g, snap, m);
+            assert_matches(snap, m);
         }
     }
 }

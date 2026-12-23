@@ -1,14 +1,15 @@
 //! K1.3 zone-append WAL: device-assigned LBAs replace host offset counters.
 //!
-//! Writers build [`super::ZoneAppendSqe`] commands against a fixed zone start.
+//! Writers build [`NvmeRwSqe::zone_append`] commands against a fixed zone start.
 //! Completions carry the LBA the controller assigned; [`ZoneAppendWal`] records
 //! those LBAs without a shared bump allocator.
 //!
 //! `durable_high_water` advances only over a **contiguous** prefix of completed
 //! ranges starting at the previous durable cursor, so out-of-order CQEs cannot
-//! expose unfinished LBAs to readers.
+//! expose unfinished LBAs to readers. Every append carries Force Unit Access,
+//! so a completion means the record is on media, not in a volatile cache.
 
-use super::ZoneAppendSqe;
+use super::{NvmeDataPointer, NvmeRwSqe};
 use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -49,10 +50,12 @@ impl ZoneAppendWal {
         }
     }
 
-    /// Allocate a command id and build a Zone Append SQE for `nlb` blocks.
-    pub fn prepare_append(&self, nlb: u16, prp1: u64, prp2: u64) -> (u16, ZoneAppendSqe) {
+    /// Allocate a command id and build a Zone Append SQE for `nlb` blocks
+    /// (zero-based), durable on completion.
+    pub fn prepare_append(&self, nlb: u16, prp1: u64, prp2: u64) -> (u16, NvmeRwSqe) {
         let cid = self.next_cid.fetch_add(1, Ordering::Relaxed);
-        let sqe = ZoneAppendSqe::new(self.nsid, cid, self.zone_start_lba, nlb, prp1, prp2);
+        let data = NvmeDataPointer::Prp { prp1, prp2 };
+        let sqe = NvmeRwSqe::zone_append(self.nsid, cid, self.zone_start_lba, nlb, data).with_fua();
         (cid, sqe)
     }
 
@@ -81,12 +84,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prepare_uses_zone_start_not_host_offset() {
+    fn appends_target_the_zone_start_and_force_media_writes() {
         let wal = ZoneAppendWal::new(3, 0x1_0000);
         let (cid, sqe) = wal.prepare_append(7, 0x1000, 0);
         assert_eq!(cid, 1);
-        assert_eq!(sqe.zone_start_lba(), 0x1_0000);
-        assert_eq!(sqe.nlb(), 7);
+        assert_eq!((sqe.slba(), sqe.nlb()), (0x1_0000, 7));
+        assert_ne!(sqe.cdw12() & 1 << 30, 0, "FUA");
     }
 
     #[test]

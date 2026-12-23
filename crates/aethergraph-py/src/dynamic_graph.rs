@@ -1,10 +1,12 @@
+use aether_graph::{DynamicGraph, InsertError, Snapshot, WalError, Writer};
 use aethergraph_core::Graph;
-use numpy::{PyArray1, PyReadonlyArray1};
-use parking_lot::Mutex;
+use numpy::PyArray1;
+use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::error::NodeIds;
 use crate::graph::PyCsrGraph;
 
 /// Python wrapper for the lock-free DynamicGraph.
@@ -13,119 +15,131 @@ use crate::graph::PyCsrGraph;
 /// GNN training on evolving graphs.
 ///
 /// At the Rust level, only one writer may exist at a time; Python callers
-/// are serialized via the internal `write_lock` so multiple threads can
-/// call `insert_edge*` without observing the underlying single-writer
-/// contention error.
+/// wait for each other, so multiple threads can call `insert_edge*`.
 #[pyclass(name = "DynamicGraph")]
 pub struct PyDynamicGraph {
-    inner: Arc<aether_graph::DynamicGraph>,
-    /// Serializes Python-side writes when the GIL is released.
-    write_lock: Mutex<()>,
-    /// Reusable buffer for neighbor collection (avoids per-call allocation).
-    buf: Mutex<Vec<u32>>,
+    inner: Arc<DynamicGraph>,
 }
 
 impl PyDynamicGraph {
-    fn map_insert_err(err: aether_graph::InsertError) -> PyErr {
+    fn map_insert_err(err: InsertError) -> PyErr {
         match err {
-            aether_graph::InsertError::ArenaFull => {
-                pyo3::exceptions::PyRuntimeError::new_err("C-tree arena is full")
+            InsertError::ArenaFull => {
+                PyRuntimeError::new_err("C-tree arena is full; compact(arena_mb=...) can make room")
             }
-            aether_graph::InsertError::VertexOutOfRange { src, dst } => {
-                pyo3::exceptions::PyValueError::new_err(format!(
-                    "edge ({src}, {dst}) references a vertex out of range for this graph"
-                ))
-            }
-            aether_graph::InsertError::WalAppend => pyo3::exceptions::PyOSError::new_err(
-                "WAL append failed; the edge was not published and the graph is \
-                 poisoned — rebuild from a checkpoint (see logs for the I/O error)",
-            ),
+            InsertError::VertexOutOfRange { src, dst } => PyValueError::new_err(format!(
+                "edge ({src}, {dst}) references a vertex out of range for this graph"
+            )),
+            InsertError::WalAppend => PyOSError::new_err("WAL append failed; edge not inserted"),
         }
     }
 
-    fn map_writer_err(err: aether_graph::WriterError) -> PyErr {
+    fn map_wal_err(err: WalError) -> PyErr {
         match err {
-            aether_graph::WriterError::Busy => pyo3::exceptions::PyRuntimeError::new_err(
-                "DynamicGraph: writer slot already held by another path (likely an \
-                 internal helper that took an Arc<DynamicGraph> clone). Drop the \
-                 other writer before calling insert_edge*.",
-            ),
-            aether_graph::WriterError::Poisoned => pyo3::exceptions::PyRuntimeError::new_err(
-                "DynamicGraph: poisoned by a previous panicking writer. The graph's \
-                 internal state may be inconsistent — rebuild from a checkpoint.",
-            ),
-        }
-    }
-
-    fn map_wal_err(err: aether_graph::WalError) -> PyErr {
-        use aether_graph::WalError;
-        match err {
-            WalError::Io(e) => pyo3::exceptions::PyOSError::new_err(format!("WAL io error: {e}")),
-            WalError::BadMagic { found } => pyo3::exceptions::PyValueError::new_err(format!(
+            WalError::Io(e) => PyOSError::new_err(format!("WAL io error: {e}")),
+            WalError::BadMagic { found } => PyValueError::new_err(format!(
                 "WAL bad magic header: {found:?} — file is not an AetherGraph WAL"
             )),
-            WalError::UnknownVersion(v) => pyo3::exceptions::PyValueError::new_err(format!(
-                "WAL version {v} not supported by this build"
-            )),
-            WalError::Locked => pyo3::exceptions::PyOSError::new_err(
+            WalError::UnknownVersion(v) => {
+                PyValueError::new_err(format!("WAL version {v} not supported"))
+            }
+            WalError::Locked => PyOSError::new_err(
                 "WAL file is exclusively locked by another writer (this process \
                  or another); close the other DynamicGraph before reopening",
             ),
+            WalError::Corrupt { .. } => PyRuntimeError::new_err(err.to_string()),
             WalError::RecordOutOfRange {
                 src,
                 dst,
                 num_vertices,
-            } => pyo3::exceptions::PyValueError::new_err(format!(
+            } => PyValueError::new_err(format!(
                 "WAL record ({src}, {dst}) exceeds num_vertices {num_vertices}; \
                  reopen with the num_vertices the log was written against"
             )),
-            WalError::ReplayArenaFull => pyo3::exceptions::PyRuntimeError::new_err(
+            WalError::ReplayArenaFull => PyRuntimeError::new_err(
                 "arena filled during WAL replay; reopen with a larger arena_mb",
             ),
         }
     }
 
-    /// Parse the graph dimensions at the edge: vertex ids are u32, and the
-    /// arena is 1 MiB up to [`aether_graph::Arena::MAX_CAPACITY`].
-    fn parse_dims(num_vertices: usize, arena_mb: usize) -> PyResult<usize> {
-        if num_vertices > u32::MAX as usize {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "num_vertices {num_vertices} exceeds the u32 vertex id range"
-            )));
-        }
-        let max_mb = aether_graph::Arena::MAX_CAPACITY >> 20;
+    /// Run `insert` in one writer guard and commit it. The commit counts
+    /// even when `insert` failed part-way, and its failure outranks: then
+    /// nothing at all is durable.
+    fn write<T: Send>(
+        &self,
+        py: Python<'_>,
+        insert: impl FnOnce(&mut Writer<'_>) -> Result<T, InsertError> + Send,
+    ) -> PyResult<T> {
+        py.detach(|| {
+            let mut writer = self
+                .inner
+                .wait_writer()
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            let inserted = insert(&mut writer);
+            writer
+                .commit()
+                .map_err(|e| PyOSError::new_err(format!("{e}; the graph takes no more writes")))?;
+            inserted.map_err(Self::map_insert_err)
+        })
+    }
+
+    /// Parse an arena size: 1 MiB up to [`DynamicGraph::MAX_ARENA_BYTES`].
+    fn parse_arena(arena_mb: usize) -> PyResult<usize> {
+        let max_mb = DynamicGraph::MAX_ARENA_BYTES >> 20;
         if arena_mb == 0 || arena_mb > max_mb {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            return Err(PyValueError::new_err(format!(
                 "arena_mb must be in 1..={max_mb}, got {arena_mb}"
             )));
         }
         Ok(arena_mb << 20)
     }
 
+    /// Parse the graph dimensions at the edge: vertex ids are u32.
+    fn parse_dims(num_vertices: usize, arena_mb: usize) -> PyResult<usize> {
+        if num_vertices > u32::MAX as usize {
+            return Err(PyValueError::new_err(format!(
+                "num_vertices {num_vertices} exceeds the u32 vertex id range"
+            )));
+        }
+        Self::parse_arena(arena_mb)
+    }
+
     /// Pair two equal-length id arrays into edges.
-    fn edge_pairs(src: &[u32], dst: &[u32]) -> PyResult<Vec<(u32, u32)>> {
+    fn edge_pairs(src: NodeIds, dst: NodeIds) -> PyResult<Vec<(u32, u32)>> {
+        let (src, dst) = (src.into_vec(), dst.into_vec());
         if src.len() != dst.len() {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            return Err(PyValueError::new_err(format!(
                 "src and dst must have the same length, got {} and {}",
                 src.len(),
                 dst.len()
             )));
         }
-        Ok(src.iter().copied().zip(dst.iter().copied()).collect())
+        Ok(src.into_iter().zip(dst).collect())
     }
+}
 
-    /// Bounds-check a vertex id against `num_vertices` so out-of-range reads
-    /// raise `ValueError` instead of panicking inside the Rust core.
-    fn check_vertex(&self, vertex: u32) -> PyResult<()> {
-        let num_vertices = self.inner.num_vertices();
-        if (vertex as usize) < num_vertices {
-            Ok(())
-        } else {
-            Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "vertex {vertex} out of range for graph with {num_vertices} vertices"
-            )))
-        }
+/// Bounds-check a vertex id so out-of-range reads raise `ValueError` instead
+/// of reading as empty.
+fn check_vertex(vertex: u32, num_vertices: usize) -> PyResult<()> {
+    if (vertex as usize) < num_vertices {
+        return Ok(());
     }
+    Err(PyValueError::new_err(format!(
+        "vertex {vertex} out of range for graph with {num_vertices} vertices"
+    )))
+}
+
+/// Freeze one commit into a static CSR graph. Runs without the GIL, so other
+/// Python threads (e.g. concurrent inserters) keep going.
+fn freeze(py: Python<'_>, snap: &Snapshot<Arc<DynamicGraph>>) -> PyResult<PyCsrGraph> {
+    let graph = crate::compute(py, || {
+        let (offsets, edges) = snap.snapshot_csr();
+        Graph::from_csr_arrays(snap.num_vertices(), offsets, edges, None)
+    })
+    .map_err(|e| crate::error::graph_load_error(format!("snapshot failed: {e}")))?;
+    Ok(PyCsrGraph {
+        inner: Arc::new(graph),
+    })
 }
 
 #[pymethods]
@@ -140,9 +154,7 @@ impl PyDynamicGraph {
     fn new(num_vertices: usize, arena_mb: usize) -> PyResult<Self> {
         let arena_bytes = Self::parse_dims(num_vertices, arena_mb)?;
         Ok(Self {
-            inner: Arc::new(aether_graph::DynamicGraph::new(num_vertices, arena_bytes)),
-            write_lock: Mutex::new(()),
-            buf: Mutex::new(Vec::new()),
+            inner: Arc::new(DynamicGraph::new(num_vertices, arena_bytes)),
         })
     }
 
@@ -150,8 +162,8 @@ impl PyDynamicGraph {
     ///
     /// Args:
     ///     num_vertices: Number of vertices.
-    ///     src: Source vertex array (uint32).
-    ///     dst: Destination vertex array (uint32).
+    ///     src: Source vertex IDs, integers of any width.
+    ///     dst: Destination vertex IDs, integers of any width.
     ///     arena_mb: Arena capacity in megabytes (default 256).
     ///
     /// Returns:
@@ -166,31 +178,26 @@ impl PyDynamicGraph {
     fn from_edges(
         py: Python<'_>,
         num_vertices: usize,
-        src: PyReadonlyArray1<u32>,
-        dst: PyReadonlyArray1<u32>,
+        src: NodeIds,
+        dst: NodeIds,
         arena_mb: usize,
     ) -> PyResult<Self> {
         let arena_bytes = Self::parse_dims(num_vertices, arena_mb)?;
-        let mut edges = Self::edge_pairs(src.as_slice()?, dst.as_slice()?)?;
+        let mut edges = Self::edge_pairs(src, dst)?;
         let graph = py
-            .detach(move || {
-                aether_graph::DynamicGraph::try_from_edges(num_vertices, &mut edges, arena_bytes)
-            })
+            .detach(move || DynamicGraph::try_from_edges(num_vertices, &mut edges, arena_bytes))
             .map_err(Self::map_insert_err)?;
         Ok(Self {
             inner: Arc::new(graph),
-            write_lock: Mutex::new(()),
-            buf: Mutex::new(Vec::new()),
         })
     }
 
     /// Open a DynamicGraph backed by an append-only write-ahead log.
     ///
     /// If the WAL at ``path`` already contains records from a previous run,
-    /// they are replayed before this returns; if the file ends in a torn
-    /// record (mid-write crash), the trailing bytes are truncated. Every
-    /// subsequent ``insert_edge*`` call appends to the log and fsyncs at
-    /// writer-guard close.
+    /// they are replayed before this returns. If a crash left an unfinished
+    /// commit at the end, it is cut off. Every subsequent ``insert_edge*``
+    /// call appends to the log and returns once its edges are durable.
     ///
     /// Args:
     ///     path: WAL file path. Created if it does not exist.
@@ -198,10 +205,13 @@ impl PyDynamicGraph {
     ///     arena_mb: Arena capacity in megabytes (default 256).
     ///
     /// Raises:
-    ///     OSError: I/O failure opening, reading, or writing the WAL.
+    ///     OSError: I/O failure opening, reading, or writing the WAL, or
+    ///         another writer has it open.
     ///     ValueError: File exists but is not a valid AetherGraph WAL
-    ///         (bad magic or unsupported version).
-    ///     RuntimeError: WAL is corrupt past the recoverable prefix.
+    ///         (bad magic or unsupported version), or a record exceeds
+    ///         num_vertices.
+    ///     RuntimeError: Records that were already durable are damaged (the
+    ///         file is left as it is), or the arena filled up.
     #[staticmethod]
     #[pyo3(signature = (path, num_vertices, arena_mb = 256))]
     fn open_with_wal(
@@ -212,39 +222,31 @@ impl PyDynamicGraph {
     ) -> PyResult<Self> {
         let arena_bytes = Self::parse_dims(num_vertices, arena_mb)?;
         let graph = py
-            .detach(|| aether_graph::DynamicGraph::open_with_wal(&path, num_vertices, arena_bytes))
+            .detach(|| DynamicGraph::open_with_wal(&path, num_vertices, arena_bytes))
             .map_err(Self::map_wal_err)?;
         Ok(Self {
             inner: Arc::new(graph),
-            write_lock: Mutex::new(()),
-            buf: Mutex::new(Vec::new()),
         })
     }
 
-    /// Insert a directed edge from src to dst.
+    /// Insert a directed edge from src to dst and commit it.
     ///
     /// Returns True if the edge was new, False if it already existed.
-    /// Raises RuntimeError if the arena is full or the underlying writer slot
-    /// is held by another path.
+    ///
+    /// Raises:
+    ///     ValueError: src or dst is >= num_vertices.
+    ///     RuntimeError: The arena is full, or an earlier commit failed.
+    ///     OSError: The WAL could not make the edge durable. The graph takes
+    ///         no more writes; reopen it from the WAL.
     fn insert_edge(&self, py: Python<'_>, src: u32, dst: u32) -> PyResult<bool> {
-        let inner = Arc::clone(&self.inner);
-        // The closure runs without the GIL but still under `write_lock`,
-        // so concurrent Python callers serialize at the wrapper layer. The
-        // underlying `inner.writer()` can still fail if anyone else holds an
-        // `Arc<DynamicGraph>` clone with an outstanding writer guard — we
-        // surface that as a clean Python error instead of a Rust panic.
-        py.detach(move || {
-            let _guard = self.write_lock.lock();
-            let mut writer = inner.writer().map_err(Self::map_writer_err)?;
-            writer.insert_edge(src, dst).map_err(Self::map_insert_err)
-        })
+        self.write(py, |w| w.insert_edge(src, dst))
     }
 
-    /// Batch-insert edges from numpy arrays.
+    /// Batch-insert edges from numpy arrays, in one commit.
     ///
     /// Args:
-    ///     src: Source vertex array (uint32).
-    ///     dst: Destination vertex array (uint32).
+    ///     src: Source vertex IDs, integers of any width.
+    ///     dst: Destination vertex IDs, integers of any width.
     ///
     /// Returns:
     ///     Number of new edges inserted (duplicates are skipped).
@@ -252,33 +254,48 @@ impl PyDynamicGraph {
     /// Raises:
     ///     ValueError: Mismatched lengths, or an edge referencing a vertex
     ///         >= num_vertices (nothing is inserted).
-    ///     RuntimeError: If the arena is full.
-    fn insert_edges(
-        &self,
-        py: Python<'_>,
-        src: PyReadonlyArray1<u32>,
-        dst: PyReadonlyArray1<u32>,
-    ) -> PyResult<usize> {
-        let mut edges = Self::edge_pairs(src.as_slice()?, dst.as_slice()?)?;
-        let inner = Arc::clone(&self.inner);
-        // The writer groups the batch by source, so each source's tree is
-        // updated once — merged and rebuilt, or path-copied when the batch
-        // is small next to the tree.
-        py.detach(move || {
-            let _guard = self.write_lock.lock();
-            let mut writer = inner.writer().map_err(Self::map_writer_err)?;
-            let count = writer
-                .insert_edges(&mut edges)
-                .map_err(Self::map_insert_err)?;
-            Ok(count as usize)
+    ///     RuntimeError: The arena is full: the edges of some sources are in,
+    ///         the rest are not, and inserting the batch again is safe. Or an
+    ///         earlier commit failed.
+    ///     OSError: The WAL could not make the batch durable. The graph takes
+    ///         no more writes; reopen it from the WAL.
+    fn insert_edges(&self, py: Python<'_>, src: NodeIds, dst: NodeIds) -> PyResult<u64> {
+        let mut edges = Self::edge_pairs(src, dst)?;
+        self.write(py, |w| w.insert_edges(&mut edges))
+    }
+
+    /// Repack every neighbor list into a fresh arena, optionally of another
+    /// size: the way to keep inserting once the arena is full.
+    ///
+    /// Needs the graph to itself. Release every GraphSnapshot first, and make
+    /// no other call on this graph until it returns.
+    ///
+    /// Args:
+    ///     arena_mb: New arena capacity in megabytes (default: unchanged).
+    ///
+    /// Raises:
+    ///     ValueError: arena_mb out of range.
+    ///     RuntimeError: A GraphSnapshot is alive, another call is running,
+    ///         the edges do not fit arena_mb, or an earlier commit failed.
+    ///         The graph is unchanged.
+    #[pyo3(signature = (arena_mb = None))]
+    fn compact(&mut self, py: Python<'_>, arena_mb: Option<usize>) -> PyResult<()> {
+        let bytes = arena_mb.map(Self::parse_arena).transpose()?;
+        let graph = Arc::get_mut(&mut self.inner).ok_or_else(|| {
+            PyRuntimeError::new_err("cannot compact while a GraphSnapshot is alive")
+        })?;
+        py.detach(|| match bytes {
+            Some(bytes) => graph.compact_with_capacity(bytes),
+            None => graph.compact(),
         })
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 
     /// Degree (number of outgoing edges) for a vertex.
     ///
     /// Raises ValueError if the vertex is out of range.
     fn degree(&self, vertex: u32) -> PyResult<usize> {
-        self.check_vertex(vertex)?;
+        check_vertex(vertex, self.inner.num_vertices())?;
         Ok(self.inner.degree(vertex))
     }
 
@@ -286,8 +303,8 @@ impl PyDynamicGraph {
     ///
     /// Raises ValueError if src or dst is out of range.
     fn has_edge(&self, src: u32, dst: u32) -> PyResult<bool> {
-        self.check_vertex(src)?;
-        self.check_vertex(dst)?;
+        check_vertex(src, self.inner.num_vertices())?;
+        check_vertex(dst, self.inner.num_vertices())?;
         Ok(self.inner.has_edge(src, dst))
     }
 
@@ -295,14 +312,15 @@ impl PyDynamicGraph {
     ///
     /// Raises ValueError if the vertex is out of range.
     fn neighbors<'py>(&self, py: Python<'py>, vertex: u32) -> PyResult<Bound<'py, PyArray1<i64>>> {
-        self.check_vertex(vertex)?;
-        let mut buf = self.buf.lock();
-        self.inner.neighbors_into(vertex, &mut buf);
-        let i64_vec: Vec<i64> = buf.iter().map(|&v| i64::from(v)).collect();
-        Ok(PyArray1::from_vec(py, i64_vec))
+        check_vertex(vertex, self.inner.num_vertices())?;
+        let mut out = Vec::with_capacity(self.inner.degree(vertex));
+        self.inner.for_each_chunk(vertex, |chunk| {
+            out.extend(chunk.as_slice().iter().map(|&v| i64::from(v)));
+        });
+        Ok(PyArray1::from_vec(py, out))
     }
 
-    /// Get sorted neighbor array for a vertex as uint32 (zero-copy convertible).
+    /// Get sorted neighbor array for a vertex as uint32.
     ///
     /// Raises ValueError if the vertex is out of range.
     fn neighbors_u32<'py>(
@@ -310,10 +328,10 @@ impl PyDynamicGraph {
         py: Python<'py>,
         vertex: u32,
     ) -> PyResult<Bound<'py, PyArray1<u32>>> {
-        self.check_vertex(vertex)?;
-        let mut buf = self.buf.lock();
-        self.inner.neighbors_into(vertex, &mut buf);
-        Ok(PyArray1::from_slice(py, &buf))
+        check_vertex(vertex, self.inner.num_vertices())?;
+        let mut out = Vec::new();
+        self.inner.neighbors_into(vertex, &mut out);
+        Ok(PyArray1::from_vec(py, out))
     }
 
     /// Number of vertices (fixed at construction).
@@ -341,7 +359,7 @@ impl PyDynamicGraph {
     }
 
     /// Current epoch — the monotonic version counter advanced once per
-    /// successful writer-guard drop (panic-poisoned drops are skipped).
+    /// successful commit.
     /// Pin this before a multi-source read to coordinate consistency with
     /// other subsystems sharing the same `EpochClock`.
     #[getter]
@@ -357,29 +375,17 @@ impl PyDynamicGraph {
     /// Holding it defers arena recycling of its state — drop it when done.
     fn acquire(&self) -> PyGraphSnapshot {
         PyGraphSnapshot {
-            graph: Arc::clone(&self.inner),
-            snap: self.inner.acquire(),
-            buf: Mutex::new(Vec::new()),
+            snap: self.inner.acquire_owned(),
         }
     }
 
-    /// Create a frozen CSR snapshot for use with NeighborSampler/NeighborLoader.
+    /// Create a frozen CSR snapshot for use with NeighborSampler/NeighborLoader:
+    /// ``acquire().to_static()``.
     ///
-    /// Collects all edges from the C-tree neighbor lists into a static CSR
-    /// graph. O(V + E) time — call once per epoch, not per batch.
+    /// Reflects exactly the commits up to one epoch, however many inserts run
+    /// meanwhile. O(V + E) time — call once per epoch, not per batch.
     fn snapshot(&self, py: Python<'_>) -> PyResult<PyCsrGraph> {
-        let inner = Arc::clone(&self.inner);
-        // The O(V + E) collection touches no Python state; release the GIL so
-        // other Python threads (e.g. concurrent inserters) keep running.
-        let graph = py
-            .detach(move || {
-                let (offsets, edges) = inner.snapshot_csr();
-                Graph::from_csr_arrays(inner.num_vertices(), offsets, edges, None)
-            })
-            .map_err(|e| crate::error::graph_load_error(format!("snapshot failed: {e}")))?;
-        Ok(PyCsrGraph {
-            inner: Arc::new(graph),
-        })
+        freeze(py, &self.inner.acquire_owned())
     }
 
     fn __len__(&self) -> usize {
@@ -405,25 +411,9 @@ impl PyDynamicGraph {
 ///
 /// Reads are lock-free and gate-free; concurrent inserts never move it.
 /// Holding it defers arena recycling of its state.
-#[pyclass(name = "GraphSnapshot")]
+#[pyclass(name = "GraphSnapshot", frozen)]
 pub struct PyGraphSnapshot {
-    graph: Arc<aether_graph::DynamicGraph>,
-    snap: aether_graph::Snapshot,
-    /// Reusable neighbor buffer (avoids per-call allocation).
-    buf: Mutex<Vec<u32>>,
-}
-
-impl PyGraphSnapshot {
-    fn check_vertex(&self, vertex: u32) -> PyResult<()> {
-        let num_vertices = self.snap.num_vertices();
-        if (vertex as usize) < num_vertices {
-            Ok(())
-        } else {
-            Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "vertex {vertex} out of range for graph with {num_vertices} vertices"
-            )))
-        }
-    }
+    snap: Snapshot<Arc<DynamicGraph>>,
 }
 
 #[pymethods]
@@ -449,31 +439,32 @@ impl PyGraphSnapshot {
     ///
     /// Raises ValueError if the vertex is out of range.
     fn degree(&self, vertex: u32) -> PyResult<usize> {
-        self.check_vertex(vertex)?;
-        Ok(self.snap.degree(&self.graph, vertex))
+        check_vertex(vertex, self.snap.num_vertices())?;
+        Ok(self.snap.degree(vertex))
     }
 
     /// Check whether edge (src -> dst) existed at this snapshot's epoch.
     ///
     /// Raises ValueError if src or dst is out of range.
     fn has_edge(&self, src: u32, dst: u32) -> PyResult<bool> {
-        self.check_vertex(src)?;
-        self.check_vertex(dst)?;
-        Ok(self.snap.has_edge(&self.graph, src, dst))
+        check_vertex(src, self.snap.num_vertices())?;
+        check_vertex(dst, self.snap.num_vertices())?;
+        Ok(self.snap.has_edge(src, dst))
     }
 
     /// Sorted neighbor array as int64 (PyTorch compatible).
     ///
     /// Raises ValueError if the vertex is out of range.
     fn neighbors<'py>(&self, py: Python<'py>, vertex: u32) -> PyResult<Bound<'py, PyArray1<i64>>> {
-        self.check_vertex(vertex)?;
-        let mut buf = self.buf.lock();
-        self.snap.neighbors_into(&self.graph, vertex, &mut buf);
-        let i64_vec: Vec<i64> = buf.iter().map(|&v| i64::from(v)).collect();
-        Ok(PyArray1::from_vec(py, i64_vec))
+        check_vertex(vertex, self.snap.num_vertices())?;
+        let mut out = Vec::with_capacity(self.snap.degree(vertex));
+        self.snap.for_each_chunk(vertex, |chunk| {
+            out.extend(chunk.as_slice().iter().map(|&v| i64::from(v)));
+        });
+        Ok(PyArray1::from_vec(py, out))
     }
 
-    /// Sorted neighbor array as uint32 (zero-copy convertible).
+    /// Sorted neighbor array as uint32.
     ///
     /// Raises ValueError if the vertex is out of range.
     fn neighbors_u32<'py>(
@@ -481,26 +472,15 @@ impl PyGraphSnapshot {
         py: Python<'py>,
         vertex: u32,
     ) -> PyResult<Bound<'py, PyArray1<u32>>> {
-        self.check_vertex(vertex)?;
-        let mut buf = self.buf.lock();
-        self.snap.neighbors_into(&self.graph, vertex, &mut buf);
-        Ok(PyArray1::from_slice(py, &buf))
+        check_vertex(vertex, self.snap.num_vertices())?;
+        let mut out = Vec::new();
+        self.snap.neighbors_into(vertex, &mut out);
+        Ok(PyArray1::from_vec(py, out))
     }
 
-    /// Freeze this snapshot into a static CSR graph — an atomic cut at
-    /// its commit, unlike DynamicGraph.snapshot() which reads live roots.
+    /// Freeze this snapshot into a static CSR graph.
     fn to_static(&self, py: Python<'_>) -> PyResult<PyCsrGraph> {
-        let graph = Arc::clone(&self.graph);
-        let snap = self.snap.clone();
-        let built = py
-            .detach(move || {
-                let (offsets, edges) = snap.snapshot_csr(&graph);
-                Graph::from_csr_arrays(graph.num_vertices(), offsets, edges, None)
-            })
-            .map_err(|e| crate::error::graph_load_error(format!("snapshot failed: {e}")))?;
-        Ok(PyCsrGraph {
-            inner: Arc::new(built),
-        })
+        freeze(py, &self.snap)
     }
 
     fn __len__(&self) -> usize {

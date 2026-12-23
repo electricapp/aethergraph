@@ -1,36 +1,38 @@
-//! Loom model of the arena's two-phase reader gate.
+//! Loom check of the arena's reader gate, compiled from the shipped
+//! `src/gate.rs`.
 //!
-//! Models the gate in isolation (loom's primitives are not std's): readers
-//! enter the bucket named by the phase, load the published root, read the
-//! slot it names through an UnsafeCell, and leave the bucket they entered.
-//! The writer publishes a fresh slot, then rewrites the superseded one only
-//! once the phase has advanced twice past the unpublishing store. Loom
-//! flags any read the rewrite races.
+//! Readers enter the gate, load the published root and read the slot it
+//! names through an UnsafeCell. The writer publishes a fresh slot, then
+//! rewrites the superseded one once the gate reaches its grace phase. Loom
+//! explores the interleavings and flags any read the rewrite races.
 //!
-//! Every reader shares one stripe — the case an anonymous entry/exit count
-//! gets wrong, since a later reader's exit can pay off an earlier reader's
-//! entry. Loom treats SeqCst accesses as AcqRel, so the model spells the
-//! production code's SeqCst entry RMW + SeqCst root load as a SeqCst fence
-//! between them; the two are equivalent for the store-buffer pairing with
-//! the writer's fence.
+//! One stripe, so every reader shares it — the case where one reader's exit
+//! could be mistaken for another's.
 //!
 //! Run with:
 //!     cargo test -p aether-graph --features loom --test loom_read_gate
 
 #![cfg(feature = "loom")]
 
+#[path = "../src/gate.rs"]
+mod gate;
+#[path = "../src/pad.rs"]
+mod pad;
+#[path = "loom_support/mod.rs"]
+#[allow(dead_code, unused_imports)]
+mod sync;
+
+use gate::ReadGate;
 use loom::cell::UnsafeCell;
 use loom::sync::Arc;
-use loom::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+use loom::sync::atomic::{AtomicU32, Ordering};
 use loom::thread;
 
 const LIVE: u32 = 7;
 const DEAD: u32 = 0xDEAD;
 
 struct World {
-    phase: AtomicU64,
-    /// One stripe's live-reader counts, one per phase bucket.
-    active: [AtomicU64; 2],
+    gate: ReadGate<1>,
     root: AtomicU32,
     slots: [UnsafeCell<u32>; 2],
 }
@@ -38,45 +40,20 @@ struct World {
 impl World {
     fn new() -> Self {
         Self {
-            phase: AtomicU64::new(0),
-            active: [AtomicU64::new(0), AtomicU64::new(0)],
+            gate: ReadGate::new(),
             root: AtomicU32::new(0),
             slots: [UnsafeCell::new(LIVE), UnsafeCell::new(0)],
         }
     }
 
-    fn enter(&self) -> usize {
-        let bucket = (self.phase.load(Ordering::Relaxed) & 1) as usize;
-        self.active[bucket].fetch_add(1, Ordering::AcqRel);
-        fence(Ordering::SeqCst);
-        bucket
-    }
-
-    fn exit(&self, bucket: usize) {
-        self.active[bucket].fetch_sub(1, Ordering::Release);
-    }
-
-    fn read_published(&self) {
-        let r = self.root.load(Ordering::Acquire) as usize;
-        self.slots[r].with(|p| {
+    /// Read the slot named by an already loaded root.
+    fn read(&self, root: u32) {
+        self.slots[root as usize].with(|p| {
             // SAFETY: the gate keeps the slot from being rewritten while
             // this reader is inside it. Loom verifies this claim.
             let v = unsafe { *p };
             assert_eq!(v, LIVE, "reader observed a recycled slot");
         });
-    }
-
-    /// Writer-only phase advance, as in `ReadGate::advance`.
-    fn advance(&self, phase: &mut u64) {
-        fence(Ordering::SeqCst);
-        for _ in 0..2 {
-            let next = ((*phase + 1) & 1) as usize;
-            if self.active[next].load(Ordering::Acquire) != 0 {
-                break;
-            }
-            *phase += 1;
-            self.phase.store(*phase, Ordering::Relaxed);
-        }
     }
 
     /// Publish slot 1, retire slot 0, and rewrite it if the gate clears
@@ -87,14 +64,13 @@ impl World {
             unsafe { *p = LIVE };
         });
         self.root.store(1, Ordering::Release);
-        let mut phase = self.phase.load(Ordering::Relaxed);
-        let grace = phase + 2;
+        let grace = self.gate.phase().grace();
         for _ in 0..3 {
-            self.advance(&mut phase);
-            if phase >= grace {
+            if self.gate.advance() >= grace {
                 self.slots[0].with_mut(|p| {
-                    // SAFETY: two advances drained every reader that could
-                    // have loaded the old root. Loom verifies this claim.
+                    // SAFETY: the grace phase drained every reader that
+                    // could have loaded the old root. Loom verifies this
+                    // claim.
                     unsafe { *p = DEAD };
                 });
                 return;
@@ -117,17 +93,13 @@ fn later_reader_exit_does_not_release_earlier_reader() {
         let early = {
             let world = Arc::clone(&world);
             thread::spawn(move || {
-                let b = world.enter();
-                world.read_published();
-                world.exit(b);
+                let _guard = world.gate.enter();
+                world.read(world.root.load(Ordering::Acquire));
             })
         };
         let late = {
             let world = Arc::clone(&world);
-            thread::spawn(move || {
-                let b = world.enter();
-                world.exit(b);
-            })
+            thread::spawn(move || drop(world.gate.enter()))
         };
         world.write();
         early.join().unwrap();
@@ -142,17 +114,10 @@ fn nested_guard_exit_does_not_release_outer_guard() {
         let reader = {
             let world = Arc::clone(&world);
             thread::spawn(move || {
-                let outer = world.enter();
-                let r = world.root.load(Ordering::Acquire) as usize;
-                let inner = world.enter();
-                world.exit(inner);
-                world.slots[r].with(|p| {
-                    // SAFETY: the outer guard is still live. Loom
-                    // verifies this claim.
-                    let v = unsafe { *p };
-                    assert_eq!(v, LIVE, "outer guard observed a recycled slot");
-                });
-                world.exit(outer);
+                let _outer = world.gate.enter();
+                let root = world.root.load(Ordering::Acquire);
+                drop(world.gate.enter());
+                world.read(root);
             })
         };
         world.write();

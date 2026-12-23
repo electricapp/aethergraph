@@ -21,14 +21,12 @@
 
 #![cfg(target_os = "linux")]
 
-use aether_stream::umem::Umem;
-use aether_stream::xdp::socket::XdpSocket;
+use aether_stream::umem::{FRAME_SIZE, Umem};
+use aether_stream::xdp::{BindMode, XdpSocket};
 use std::ffi::CString;
+use std::sync::Arc;
 
 const VETH_RX: &str = "veth-rx";
-
-/// XDP_COPY bind flag from <linux/if_xdp.h>.
-const XDP_COPY: u16 = 1 << 1;
 
 fn ifindex_of(name: &str) -> Option<u32> {
     let cname = CString::new(name).ok()?;
@@ -56,58 +54,38 @@ fn t1_7_umem_allocation_4096() {
     // 4096 is the safer frame size: matches page alignment exactly, so
     // SharedMemoryRing's rounding doesn't shift the kernel-visible chunk
     // stride away from what we register via XDP_UMEM_REG.
-    let umem = Umem::new(256, 4096, vec![]).expect("UMEM alloc");
-    assert_eq!(umem.frame_size(), 4096);
+    let umem = Umem::new(256, vec![]).expect("UMEM alloc");
+    assert_eq!(FRAME_SIZE, 4096);
     assert_eq!(umem.frame_count(), 256);
-    // `total_size` is the actual mmap backing — on hosts with 2 MiB huge pages
-    // enabled (e.g. EFA instances via `efa-config`) the ring rounds up to a
-    // huge-page boundary, so the hard equality would fail. What matters for
-    // correctness is ≥ requested bytes and the frame stride below.
-    let requested = 256 * 4096;
-    assert!(
-        umem.total_size() >= requested,
-        "total_size {} < requested {requested}",
-        umem.total_size()
-    );
+    // Only the frames are registered, whatever the mapping behind them
+    // rounds up to (2 MiB huge pages on EFA instances via `efa-config`).
+    assert_eq!(umem.total_size(), 256 * 4096);
     assert_eq!(umem.base_addr() as usize % 4096, 0);
-    let p0 = umem.frame_ptr(0) as usize;
-    let p1 = umem.frame_ptr(1) as usize;
+    let p0 = umem.ring().slot_ptr_for_ffi(0) as usize;
+    let p1 = umem.ring().slot_ptr_for_ffi(1) as usize;
     assert_eq!(p1 - p0, 4096, "stride must match registered chunk_size");
 }
 
 #[test]
-#[should_panic(expected = "supports only 4096-byte frames")]
-fn t1_7_umem_rejects_2048_frame_size() {
-    // Non-4096 frame sizes hit a kernel-vs-userspace stride mismatch
-    // (kernel registers the caller's chunk_size but lays frames out at
-    // 4096B). Umem::new rejects them up front instead.
-    let _ = Umem::new(256, 2048, vec![]);
-}
-
-#[test]
-#[should_panic(expected = "supports only 4096-byte frames")]
-fn t1_7_umem_rejects_arbitrary_size() {
-    let _ = Umem::new(256, 1024, vec![]);
-}
-
-#[test]
 fn t1_7_umem_acquire_release_roundtrip() {
-    let umem = Umem::new(8, 4096, vec![]).expect("alloc");
+    let umem = Umem::new(8, vec![]).expect("alloc");
     // Drain the pool.
     let mut taken = Vec::new();
-    while let Some(idx) = umem.acquire_frame() {
-        taken.push(idx);
+    while let Some(frame) = umem.acquire() {
+        taken.push(frame);
     }
     assert_eq!(
         taken.len(),
         8,
         "pool should yield exactly frame_count frames"
     );
-    assert!(umem.acquire_frame().is_none(), "pool must be exhausted");
-    // Return one and re-acquire.
-    umem.release_frame(taken[0]);
-    let reacquired = umem.acquire_frame().expect("reacquire after release");
-    assert_eq!(reacquired, taken[0], "Treiber stack is LIFO");
+    assert!(umem.acquire().is_none(), "pool must be exhausted");
+    // Return one and re-acquire. Lending names the frame by its address.
+    let address = umem.lend(taken.swap_remove(0));
+    let (returned, _) = umem.claim(address, 0).expect("a frame of this pool");
+    umem.release(returned);
+    let reacquired = umem.acquire().expect("reacquire after release");
+    assert_eq!(umem.lend(reacquired), address, "Treiber stack is LIFO");
 }
 
 #[test]
@@ -119,8 +97,8 @@ fn t1_7_xdp_socket_create_on_veth() {
     // Need locked-memory limit raised — bootstrap.sh sets * memlock unlimited
     // but that requires a fresh login. Fall back gracefully if test harness
     // didn't get the limit (otherwise UMEM mlock fails).
-    let umem = match Umem::new(256, 4096, vec![]) {
-        Some(u) => u,
+    let umem = match Umem::new(256, vec![]) {
+        Some(u) => Arc::new(u),
         None => {
             eprintln!(
                 "skipping: UMEM alloc failed (likely RLIMIT_MEMLOCK too low — re-login or `ulimit -l unlimited`)"
@@ -129,18 +107,13 @@ fn t1_7_xdp_socket_create_on_veth() {
         }
     };
 
-    // SAFETY: umem points to a valid mlock'd region of total_size bytes.
-    let socket_result = unsafe {
-        XdpSocket::create(
-            umem.base_addr() as *mut u8,
-            umem.total_size(),
-            umem.frame_size(),
-            64, // ring size — power of two
-            ifindex,
-            0,        // queue id
-            XDP_COPY, // veth doesn't support ZEROCOPY
-        )
-    };
+    let socket_result = XdpSocket::create(
+        umem,
+        64, // ring size — power of two
+        ifindex,
+        0,              // queue id
+        BindMode::Copy, // veth doesn't support ZeroCopy
+    );
 
     match socket_result {
         Ok(mut socket) => {

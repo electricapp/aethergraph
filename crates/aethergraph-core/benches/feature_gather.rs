@@ -9,6 +9,8 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::hint::black_box;
+use std::path::Path;
+use std::time::Instant;
 use tempfile::TempDir;
 
 /// Payload bytes per store, held constant across feature dimensions so the
@@ -77,17 +79,75 @@ fn bench_gather(c: &mut Criterion) {
     group.finish();
 }
 
-/// The positional-read path taken wherever io_uring is unavailable, so the
-/// per-row decode sits behind one `pread` per row.
+/// Drop `path`'s pages from the page cache. No store may have it mapped.
+#[cfg(target_os = "linux")]
+fn evict(path: &Path) {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::open(path).unwrap();
+    // SAFETY: fadvise on an open descriptor touches no memory.
+    let rc = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    assert_eq!(rc, 0);
+}
+
+/// macOS cannot drop a file's cached pages, so replace the file with a copy
+/// written around the cache.
+#[cfg(target_os = "macos")]
+fn evict(path: &Path) {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    let bytes = std::fs::read(path).unwrap();
+    let copy = path.with_extension("uncached");
+    let mut file = std::fs::File::create(&copy).unwrap();
+    // SAFETY: F_NOCACHE takes an int flag and touches no memory.
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
+    assert_eq!(rc, 0);
+    file.write_all(&bytes).unwrap();
+    file.sync_all().unwrap();
+    std::fs::rename(&copy, path).unwrap();
+}
+
+/// The same gather with nothing resident: every row is a page fault, so
+/// this measures how many reads the gather keeps in flight.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn bench_cold_gather(c: &mut Criterion) {
+    let dir = TempDir::new().unwrap();
+
+    let mut group = c.benchmark_group("feature_gather_cold");
+    group.sample_size(10);
+    let feature_dim = 128usize;
+    let path = store_path(&dir, feature_dim);
+    for batch in [256usize, BATCH] {
+        let nodes = random_nodes(batch, num_nodes(feature_dim));
+        group.throughput(Throughput::Elements(batch as u64));
+        group.bench_with_input(BenchmarkId::new("get_batch", batch), &batch, |b, _| {
+            b.iter_custom(|iters| {
+                (0..iters)
+                    .map(|_| {
+                        evict(&path);
+                        let store = FeatureStore::load(&path).unwrap();
+                        let start = Instant::now();
+                        black_box(store.get_batch(black_box(&nodes)).unwrap());
+                        start.elapsed()
+                    })
+                    .sum()
+            });
+        });
+    }
+    group.finish();
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn bench_cold_gather(_: &mut Criterion) {}
+
+/// The store loader workers gather through: io_uring where the host has it,
+/// the mapped file elsewhere.
 fn bench_sync_store(c: &mut Criterion) {
     let dir = TempDir::new().unwrap();
 
     let mut group = c.benchmark_group("sync_store_gather");
-    // One row per pread makes this syscall-heavy; a smaller batch keeps the
-    // benchmark's wall clock reasonable without changing what it measures.
-    let batch = 512;
+    let batch = BATCH;
     for feature_dim in [128usize, 1024] {
-        let mut store = SyncFeatureStore::load(store_path(&dir, feature_dim)).unwrap();
+        let store = SyncFeatureStore::load(store_path(&dir, feature_dim)).unwrap();
         let nodes = random_nodes(batch, num_nodes(feature_dim));
         group.throughput(Throughput::Bytes((batch * feature_dim * 4) as u64));
         group.bench_with_input(
@@ -99,5 +159,5 @@ fn bench_sync_store(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_gather, bench_sync_store);
+criterion_group!(benches, bench_gather, bench_cold_gather, bench_sync_store);
 criterion_main!(benches);

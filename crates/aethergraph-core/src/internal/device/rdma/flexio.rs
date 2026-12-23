@@ -47,7 +47,8 @@ impl DpaDeltaHeader {
     }
 }
 
-/// Field order encoded as a bit mask for the DPA program.
+/// The set of fields to extract, as a bit mask for the DPA program. A mask
+/// carries no order: the program emits fields in bit order.
 pub fn field_mask(fields: &[EdgeField]) -> u32 {
     let mut m = 0u32;
     for f in fields {
@@ -71,8 +72,11 @@ pub struct FlexIoHost {
 }
 
 impl FlexIoHost {
+    /// Pair a pipeline with the staging region its program writes: one
+    /// 16-byte `DpaDeltaHeader`, then up to `csr_delta_bytes` of deltas.
     pub fn plan(pipeline: DpaParsePipeline, staging: DpaStagingRegion) -> Option<Self> {
-        if staging.bytes < pipeline.csr_delta_bytes {
+        let needed = size_of::<DpaDeltaHeader>() as u64 + u64::from(pipeline.csr_delta_bytes);
+        if u64::from(staging.bytes) < needed {
             return None;
         }
         let mask = field_mask(&pipeline.fields);
@@ -119,5 +123,25 @@ mod tests {
         let host = FlexIoHost::plan(pipe, ok).unwrap();
         assert!(host.field_mask & 1 != 0);
         assert_eq!(host.control_block()[3] as u32, DPA_DELTA_MAGIC);
+    }
+
+    #[test]
+    fn staging_must_also_hold_the_header() {
+        let plan = |delta, staging| {
+            let pipe = DpaParsePipeline::new(vec![EdgeField::SourceNode], true, delta).unwrap();
+            FlexIoHost::plan(pipe, DpaStagingRegion::new(0x1000, staging).unwrap())
+        };
+        assert!(plan(4096, 4096).is_none());
+        assert!(plan(4096, 4096 + 16).is_some());
+    }
+
+    #[test]
+    fn control_block_keeps_the_largest_delta_size() {
+        let delta = DpaParsePipeline::MAX_CSR_DELTA_BYTES;
+        let pipe = DpaParsePipeline::new(vec![EdgeField::SourceNode], true, delta).unwrap();
+        let staging = DpaStagingRegion::new(0x1000, u32::MAX).unwrap();
+        let meta = FlexIoHost::plan(pipe, staging).unwrap().control_block()[2];
+        assert_eq!(meta >> 33, u64::from(delta));
+        assert_eq!(meta >> 32 & 1, 1, "dedup flag");
     }
 }

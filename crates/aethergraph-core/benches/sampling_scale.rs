@@ -12,7 +12,7 @@
 //! Graph construction dominates the runtime of this file; the graph is built
 //! once and shared by every benchmark in it.
 
-use aethergraph_core::{Graph, NeighborSampler, NodeId, SamplingConfig};
+use aethergraph_core::{Graph, NeighborSampler, NodeId, SamplingConfig, Seeds};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -47,10 +47,9 @@ fn build_graph() -> Graph {
     Graph::from_src_dst(NUM_NODES, &src, &dst, None).expect("csr build")
 }
 
-fn seed_batch(rng: &mut StdRng) -> Vec<NodeId> {
-    (0..BATCH)
-        .map(|_| rng.random_range(0..NUM_NODES as NodeId))
-        .collect()
+fn seed_batch(rng: &mut StdRng, size: usize) -> Seeds {
+    let ids = (0..size).map(|_| rng.random_range(0..NUM_NODES as NodeId));
+    Seeds::new(ids.collect(), NUM_NODES).unwrap()
 }
 
 /// Random `neighbor_range` probes with no sampling work attached — the raw
@@ -82,7 +81,7 @@ fn bench_cold_probe(c: &mut Criterion, graph: &Graph) {
 /// frontier past any cache.
 fn bench_scale_sampling(c: &mut Criterion, graph: &Graph) {
     let mut rng = StdRng::seed_from_u64(0xC0FFEE);
-    let seeds = seed_batch(&mut rng);
+    let seeds = seed_batch(&mut rng, BATCH);
 
     let mut group = c.benchmark_group("scale_sampling");
     group.sample_size(20);
@@ -96,7 +95,6 @@ fn bench_scale_sampling(c: &mut Criterion, graph: &Graph) {
             .join("x");
         let config = SamplingConfig {
             fanout: fanout.clone(),
-            replace: false,
             seed: Some(42),
             ..Default::default()
         };
@@ -104,8 +102,8 @@ fn bench_scale_sampling(c: &mut Criterion, graph: &Graph) {
             BenchmarkId::new("multi_hop", &label),
             &config,
             |b, config| {
-                let mut sampler = NeighborSampler::new(graph, config.clone());
-                b.iter(|| black_box(sampler.sample_neighbors(black_box(&seeds))));
+                let mut sampler = NeighborSampler::new(graph, config.clone()).unwrap();
+                b.iter(|| black_box(sampler.sample(black_box(&seeds)).unwrap()));
             },
         );
     }
@@ -118,13 +116,10 @@ fn bench_scale_sampling(c: &mut Criterion, graph: &Graph) {
 /// reserves eight bytes for every node in the graph to track a few hundred.
 fn bench_sparse_batch(c: &mut Criterion, graph: &Graph) {
     let mut rng = StdRng::seed_from_u64(0xD00D);
-    let seeds: Vec<NodeId> = (0..16)
-        .map(|_| rng.random_range(0..NUM_NODES as NodeId))
-        .collect();
+    let seeds = seed_batch(&mut rng, 16);
 
     let config = SamplingConfig {
         fanout: vec![10],
-        replace: false,
         seed: Some(42),
         ..Default::default()
     };
@@ -132,8 +127,8 @@ fn bench_sparse_batch(c: &mut Criterion, graph: &Graph) {
     let mut group = c.benchmark_group("scale_sparse");
     group.sample_size(30);
     group.bench_function("sixteen_seeds_one_hop", |b| {
-        let mut sampler = NeighborSampler::new(graph, config.clone());
-        b.iter(|| black_box(sampler.sample_neighbors(black_box(&seeds))));
+        let mut sampler = NeighborSampler::new(graph, config.clone()).unwrap();
+        b.iter(|| black_box(sampler.sample(black_box(&seeds)).unwrap()));
     });
     group.finish();
 }

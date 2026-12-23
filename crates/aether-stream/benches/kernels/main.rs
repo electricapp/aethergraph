@@ -3,7 +3,7 @@
 #![cfg(all(target_os = "linux", feature = "gpudirect"))]
 
 use aether_stream::gpu::kernels::harness::cuda_or_skip;
-use aether_stream::gpu::kernels::validate::StagingRegions;
+use aether_stream::gpu::kernels::validate::StagingRegion;
 use aether_stream::gpu::kernels::{
     DeviceCsr, FeatureDequantizer, PersistentWork, PersistentWorkKind, PersistentWorker,
     QuantizedRowsDevice, SampleBatch, SampleRequest, SeqlockValidator, WarpSampler,
@@ -13,7 +13,9 @@ use aethergraph_core::BlockScaledI8;
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use cudarc::driver::DevicePtrMut;
 
-fn validate_graph_replay(c: &mut Criterion) {
+/// One batch validated by a direct launch and by replaying the captured
+/// graph: which is cheaper is what decides the default.
+fn validate_launch_and_replay(c: &mut Criterion) {
     let Some((ctx, _)) = cuda_or_skip() else {
         eprintln!("bench skip: no CUDA");
         return;
@@ -26,31 +28,34 @@ fn validate_graph_replay(c: &mut Criterion) {
     const SLOT_SIZE: usize = aethergraph_core::feature_slot_stride(FEATURE_DIM);
     const TAIL: usize = aethergraph_core::feature_slot_tail_offset(FEATURE_DIM);
     const BATCH: usize = 256;
-    let mut host = vec![0u8; SLOT_SIZE * BATCH * 2];
-    for slot in 0..BATCH * 2 {
-        let base = slot * SLOT_SIZE;
-        host[base..base + 8].copy_from_slice(&2u64.to_le_bytes());
-        host[base + TAIL..base + TAIL + 8].copy_from_slice(&2u64.to_le_bytes());
+    // Zero payloads, stamped: every row is accepted and compacted.
+    let sum = aethergraph_core::feature_payload_sum(std::iter::repeat_n(0, FEATURE_DIM / 2));
+    let stamp = aethergraph_core::feature_stamp(2, sum);
+    let mut host = vec![0u8; SLOT_SIZE * BATCH];
+    for slot in host.as_chunks_mut::<SLOT_SIZE>().0 {
+        slot[..8].copy_from_slice(&2u64.to_le_bytes());
+        slot[TAIL..TAIL + 8].copy_from_slice(&stamp.to_le_bytes());
     }
     let mut staging = stream.alloc_zeros::<u8>(host.len()).unwrap();
     stream.memcpy_htod(&host, &mut staging).unwrap();
-    let s1 = {
+    let base = {
         let (p, _) = staging.device_ptr_mut(&stream);
         p
     };
-    let s2 = s1 + (SLOT_SIZE * BATCH) as u64;
     let geometry = SlotGeometry::new(FEATURE_DIM, SLOT_SIZE).unwrap();
-    // SAFETY: `staging` holds both regions of BATCH slots and outlives the bench.
-    let regions = unsafe { StagingRegions::new(s1, s2, BATCH, geometry) }.unwrap();
+    // SAFETY: `staging` holds BATCH slots and outlives the bench.
+    let region = unsafe { StagingRegion::new(base, BATCH, geometry) }.unwrap();
     let mut v = SeqlockValidator::new(&ctx, &stream, BATCH, &geometry).unwrap();
-    // Capture once outside the bench.
-    let _ = v.validate(&regions, BATCH).unwrap();
-    c.bench_function("validate_graph_replay", |b| {
-        b.iter(|| {
-            let n = v.validate(&regions, BATCH).unwrap();
-            std::hint::black_box(n);
-        })
-    });
+    let mut out = stream.alloc_zeros::<f32>(BATCH * FEATURE_DIM).unwrap();
+    for (name, graph) in [("validate_launch", false), ("validate_graph_replay", true)] {
+        v.set_use_graph(graph).unwrap();
+        c.bench_function(name, |b| {
+            b.iter(|| {
+                let n = v.validate(&region, BATCH, &mut out).unwrap();
+                std::hint::black_box(n);
+            })
+        });
+    }
 }
 
 fn sampler_reservoir(c: &mut Criterion) {
@@ -96,15 +101,14 @@ fn persistent_drain(c: &mut Criterion) {
         eprintln!("bench skip: no CUDA");
         return;
     };
-    // The ring is single-shot, so each iteration needs a fresh worker, and
-    // building one runs NVRTC — which dwarfs the drain unless it is setup.
+    // A worker is single-shot, so each iteration needs a fresh one, and
+    // launching it runs NVRTC — which dwarfs the drain unless it is setup.
     c.bench_function("persistent_drain_64", |b| {
         b.iter_batched(
-            || PersistentWorker::new(&ctx, 128).unwrap(),
+            || PersistentWorker::launch(&ctx, 128).unwrap(),
             |mut w| {
-                w.start().unwrap();
                 for i in 0..64u64 {
-                    let _ = w.post(PersistentWork::new(PersistentWorkKind::Complete, i, 1));
+                    w.post(PersistentWork::new(PersistentWorkKind::Complete, i, 1));
                 }
                 let n = w.stop_and_join().unwrap();
                 std::hint::black_box(n);
@@ -115,7 +119,7 @@ fn persistent_drain(c: &mut Criterion) {
 }
 
 /// Decode a batch-sized block of quantized rows. Against
-/// `validate_graph_replay` the number to watch is bytes moved, not wall
+/// `validate_launch` the number to watch is bytes moved, not wall
 /// clock: 1.125 B/feature here against 4 B/feature there.
 fn feature_dequant(c: &mut Criterion) {
     let Some((ctx, stream)) = cuda_or_skip() else {
@@ -138,7 +142,7 @@ fn feature_dequant(c: &mut Criterion) {
 
 criterion_group!(
     kernels,
-    validate_graph_replay,
+    validate_launch_and_replay,
     sampler_reservoir,
     persistent_drain,
     feature_dequant

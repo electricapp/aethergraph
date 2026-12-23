@@ -1,53 +1,48 @@
 #![no_main]
-//! Fuzz target: drive `CTree::insert` with arbitrary u32 sequences and
-//! assert the post-conditions hold for every prefix of inserts:
-//!   - tree.count == |unique values seen|
-//!   - tree.collect_into is strictly sorted
-//!   - tree.contains is true for every value inserted with `Inserted`
-//!     and false for never-inserted sentinels
+//! Fuzz target: feed arbitrary u32 sequences to a C-tree, one value at a
+//! time and in sorted batches, against a `BTreeSet` model:
+//!   - an insert reports exactly the values that were new
+//!   - an insert the arena has no room for changes nothing
+//!   - contents, length and membership match the model
 //!
 //! Run:  cargo +nightly fuzz run ctree_insert_sequences
 
 use libfuzzer_sys::fuzz_target;
 use std::collections::BTreeSet;
 
-use aether_graph::{Arena, CTree, InsertResult};
+use aether_graph::{CTreeSet, InsertError};
+
+/// Insert `values` in sorted batches of `size` into an arena of `bytes`.
+fn check(values: &[u32], size: usize, bytes: usize) {
+    let mut set = CTreeSet::new(bytes);
+    let mut model: BTreeSet<u32> = BTreeSet::new();
+    for batch in values.chunks(size) {
+        let mut batch = batch.to_vec();
+        batch.sort_unstable();
+        batch.dedup();
+        let new = batch.iter().filter(|v| !model.contains(v)).count();
+        match set.extend_sorted(&batch) {
+            Ok(added) => {
+                assert_eq!(added, new, "wrong count of new values");
+                model.extend(&batch);
+            }
+            Err(e) => assert_eq!(e, InsertError::ArenaFull),
+        }
+        assert_eq!(set.len(), model.len(), "length mismatch");
+    }
+    assert!(set.to_vec().iter().eq(&model), "contents differ");
+    for v in values {
+        assert_eq!(set.contains(*v), model.contains(v), "membership of {v}");
+    }
+}
 
 fuzz_target!(|values: Vec<u32>| {
     // Cap to keep individual fuzz iterations under ~ms.
     if values.len() > 2048 {
         return;
     }
-    // Adequate arena for 2k inserts including path-copy node overhead.
-    let arena = Arena::new(1 << 20);
-    // SAFETY: this is the only write handle ever constructed for `arena`,
-    // and no RegionWriter or region commit exists — the fuzz body is the
-    // arena's sole user.
-    let mut aw = unsafe { arena.writer() };
-    let mut tree = CTree::empty();
-    let mut seen: BTreeSet<u32> = BTreeSet::new();
-
-    for v in &values {
-        match tree.insert(&mut aw, *v) {
-            InsertResult::Inserted(t) => {
-                tree = t;
-                seen.insert(*v);
-            }
-            InsertResult::Duplicate => {
-                assert!(seen.contains(v), "duplicate reported for unseen value");
-            }
-            InsertResult::ArenaFull => return, // arena exhausted, stop
-        }
-    }
-
-    assert_eq!(tree.count(&arena), seen.len(), "count mismatch");
-
-    let mut buf = Vec::new();
-    tree.collect_into(&arena, &mut buf);
-    let expected: Vec<u32> = seen.iter().copied().collect();
-    assert_eq!(buf, expected, "collect_into not sorted-unique");
-
-    for v in &seen {
-        assert!(tree.contains(&arena, *v), "missing value {v}");
-    }
+    check(&values, 1, 1 << 20);
+    check(&values, 40, 1 << 20);
+    // Too small for most inputs: slots are recycled, then run out.
+    check(&values, 7, 4 << 10);
 });
