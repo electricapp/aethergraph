@@ -632,6 +632,8 @@ for expected in (OSError, RuntimeError):
         g.insert_edge(2, 3)
     except expected as e:
         print(type(e).__name__)
+# Whatever writes a file at exit, such as a profiler, still can.
+resource.setrlimit(resource.RLIMIT_FSIZE, (resource.RLIM_INFINITY,) * 2)
 assert g.acquire().num_edges == 1
 """
         wal = tmp_path / "graph.wal"
