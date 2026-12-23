@@ -23,7 +23,20 @@ float sb[12288];
 #include "tma/tma_wgmma.cu"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
+
+// Field offsets of the structs shared with the host and the NIC. They are
+// checked here because NVRTC has no `offsetof`.
+static_assert(offsetof(Mlx5RdmaReadWqe, remote_address) == 16, "mlx5 WQE layout");
+static_assert(offsetof(Mlx5RdmaReadWqe, byte_count) == 32, "mlx5 WQE layout");
+static_assert(offsetof(Mlx5RdmaReadWqe, local_address) == 40, "mlx5 WQE layout");
+static_assert(offsetof(PersistentWork, payload) == 8, "host layout");
+static_assert(offsetof(PersistentWork, len) == 16, "host layout");
+static_assert(offsetof(PersistentControl, head) == 8, "host layout");
+static_assert(offsetof(PersistentControl, completed) == 16, "host layout");
+static_assert(offsetof(ValidateControl, row_state) == 16, "host layout");
+static_assert(offsetof(ValidateControl, rejected) == 28, "host layout");
 
 namespace {
 

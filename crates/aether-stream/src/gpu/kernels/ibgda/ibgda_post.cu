@@ -32,9 +32,6 @@ struct Mlx5RdmaReadWqe {
     unsigned long long local_address;
 };
 static_assert(sizeof(Mlx5RdmaReadWqe) == 48, "mlx5 WQE layout");
-static_assert(__builtin_offsetof(Mlx5RdmaReadWqe, remote_address) == 16, "mlx5 WQE layout");
-static_assert(__builtin_offsetof(Mlx5RdmaReadWqe, byte_count) == 32, "mlx5 WQE layout");
-static_assert(__builtin_offsetof(Mlx5RdmaReadWqe, local_address) == 40, "mlx5 WQE layout");
 
 __device__ __forceinline__ unsigned int bswap32(unsigned int x) {
     return __byte_perm(x, 0, 0x0123);

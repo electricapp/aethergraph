@@ -33,8 +33,6 @@ struct PersistentWork {
     unsigned int len;
 };
 static_assert(sizeof(PersistentWork) == 24, "host layout");
-static_assert(__builtin_offsetof(PersistentWork, payload) == 8, "host layout");
-static_assert(__builtin_offsetof(PersistentWork, len) == 16, "host layout");
 
 // Mirrors `PersistentControl` in persistent/mod.rs.
 struct PersistentControl {
@@ -45,8 +43,6 @@ struct PersistentControl {
     unsigned long long completed;    // device → host: items finished
 };
 static_assert(sizeof(PersistentControl) == 24, "host layout");
-static_assert(__builtin_offsetof(PersistentControl, head) == 8, "host layout");
-static_assert(__builtin_offsetof(PersistentControl, completed) == 16, "host layout");
 
 #define LOCAL_CAP 64u                // power of two
 

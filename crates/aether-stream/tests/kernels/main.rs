@@ -35,15 +35,15 @@ fn toolkit_missing(what: &str) {
     eprintln!("skipping: {what}");
 }
 
-/// Compile one unit at [`NVRTC_ARCH_FLOOR`]; `None` when this box has no
-/// NVRTC to compile with.
-fn compile_at_floor(name: &str, src: &str) -> Option<Ptx> {
+/// Compile one unit at [`NVRTC_ARCH_FLOOR`], or say why NVRTC rejects it;
+/// `None` when this box has no NVRTC to compile with.
+fn compile_at_floor(name: &str, src: &str) -> Option<Result<Ptx, String>> {
     let opts = CompileOptions {
         options: vec![format!("--gpu-architecture={NVRTC_ARCH_FLOOR}")],
         ..Default::default()
     };
     match cudarc::nvrtc::compile_ptx_with_opts(src, opts) {
-        Ok(ptx) => Some(ptx),
+        Ok(ptx) => Some(Ok(ptx)),
         Err(e) => {
             let text = e.to_string();
             // No toolkit on this box: skip rather than fail, the same way
@@ -55,7 +55,11 @@ fn compile_at_floor(name: &str, src: &str) -> Option<Ptx> {
                 toolkit_missing(&format!("no nvrtc ({text})"));
                 return None;
             }
-            panic!("nvrtc rejected {name} at {NVRTC_ARCH_FLOOR}: {text}");
+            // The compiler's log arrives debug-escaped.
+            let text = text.replace("\\n", "\n");
+            Some(Err(format!(
+                "nvrtc rejected {name} at {NVRTC_ARCH_FLOOR}: {text}"
+            )))
         }
     }
 }
@@ -78,12 +82,15 @@ fn nvrtc_compiles_every_unit() {
     if !nvrtc_present() {
         return;
     }
+    let mut rejected = Vec::new();
     for (name, src) in nvrtc_units() {
-        if compile_at_floor(name, src).is_none() {
-            return;
+        match compile_at_floor(name, src) {
+            None => return,
+            Some(Ok(_)) => eprintln!("nvrtc ok: {name}"),
+            Some(Err(why)) => rejected.push(why),
         }
-        eprintln!("nvrtc ok: {name}");
     }
+    assert!(rejected.is_empty(), "{}", rejected.join("\n"));
 }
 
 /// Assemble every unit's PTX with `ptxas`.
@@ -104,9 +111,15 @@ fn ptxas_assembles_every_unit() {
     }
     let dir = std::env::temp_dir().join("aethergraph-ptxas");
     std::fs::create_dir_all(&dir).expect("ptxas scratch dir");
+    let mut rejected = Vec::new();
     for (name, src) in nvrtc_units() {
-        let Some(ptx) = compile_at_floor(name, src) else {
-            return;
+        let ptx = match compile_at_floor(name, src) {
+            None => return,
+            Some(Ok(ptx)) => ptx,
+            Some(Err(why)) => {
+                rejected.push(why);
+                continue;
+            }
         };
         let path = dir.join(format!("{name}.ptx"));
         std::fs::write(&path, ptx.to_src()).expect("write ptx");
@@ -117,11 +130,14 @@ fn ptxas_assembles_every_unit() {
             .arg(&path)
             .output()
             .expect("run ptxas");
-        assert!(
-            out.status.success(),
-            "ptxas rejected {name} at {arch}:\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        eprintln!("ptxas ok: {name}");
+        if out.status.success() {
+            eprintln!("ptxas ok: {name}");
+        } else {
+            rejected.push(format!(
+                "ptxas rejected {name} at {arch}:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
     }
+    assert!(rejected.is_empty(), "{}", rejected.join("\n"));
 }

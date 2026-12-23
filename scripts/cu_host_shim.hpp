@@ -34,6 +34,9 @@ static inline uint4 make_uint4(unsigned int x, unsigned int y, unsigned int z, u
 
 #ifndef AETHER_HOST_EXEC
 
+// clang has it, NVRTC does not.
+#pragma GCC poison __builtin_offsetof
+
 #define __forceinline__ inline
 #define __shared__
 

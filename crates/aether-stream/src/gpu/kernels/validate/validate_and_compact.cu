@@ -24,8 +24,6 @@ struct ValidateControl {
     int rejected;                    // device -> host
 };
 static_assert(sizeof(ValidateControl) == 32, "host layout");
-static_assert(__builtin_offsetof(ValidateControl, row_state) == 16, "host layout");
-static_assert(__builtin_offsetof(ValidateControl, rejected) == 28, "host layout");
 
 __device__ __forceinline__ void validate_rows(
     const char* staging,
