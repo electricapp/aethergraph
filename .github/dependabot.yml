@@ -16,8 +16,8 @@ updates:
         patterns: ["*"]
         update-types: ["patch", "minor", "major"]
 
-  # Python packaging — build-system + dev/test requirements under /python.
-  - package-ecosystem: pip
+  # Python dependencies (pyproject.toml / uv.lock).
+  - package-ecosystem: uv
     directory: "/python"
     schedule:
       interval: daily
