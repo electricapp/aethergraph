@@ -146,7 +146,7 @@ dev = [
     "opentelemetry-sdk==1.46.1",
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
-    "ruff==0.17.7",
+    "ruff==0.17.8",
 ]
 test = [
     "torch==2.15.0; python_version >= '3.11'",
