@@ -5,6 +5,8 @@ updates:
     directory: "/"
     schedule:
       interval: daily
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 99
     commit-message:
       prefix: "deps(rust)"
@@ -19,6 +21,8 @@ updates:
     directory: "/python"
     schedule:
       interval: daily
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 99
     commit-message:
       prefix: "deps(python)"
@@ -34,6 +38,8 @@ updates:
     directory: "/"
     schedule:
       interval: daily
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 99
     commit-message:
       prefix: "deps(actions)"
