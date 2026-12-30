@@ -87,7 +87,7 @@ anyhow = "1.0"
 # can yield-spin forever when the main thread frees buffers allocated by
 # an already-exited sampler thread — the loader pool does exactly that on
 # every shutdown. v2's segment abandonment has no such wait loop.
-mimalloc = { version = "0.1", default-features = false, features = ["v2"] }
+mimalloc = { version = "3.7", default-features = false, features = ["v2"] }
 
 # Other utilities
 parking_lot = "0.13"
